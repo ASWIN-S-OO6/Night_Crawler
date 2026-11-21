@@ -1,18 +1,12 @@
-use night_crawler::{ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, state, types};
+use night_crawler::{ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, state, tui, types};
 use anyhow::Result;
 use clap::{Parser, ValueHint};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 fn log_verbose(verbose: bool, msg: &str) {
     if verbose {
-        eprintln!("[VERBOSE] {}", msg);
-    }
-}
-
-fn log_debug(verbose: bool, msg: &str) {
-    if verbose {
-        eprintln!("[DEBUG] {}", msg);
+        eprintln!("\x1b[2m[verbose] {}\x1b[0m", msg);
     }
 }
 
@@ -27,12 +21,99 @@ fn read_wordlist(p: Option<&PathBuf>) -> Option<Vec<String>> {
     })
 }
 
+fn sev_color(sev: &types::Severity) -> &'static str {
+    match sev {
+        types::Severity::Critical => "\x1b[1;31m",
+        types::Severity::High => "\x1b[0;31m",
+        types::Severity::Medium => "\x1b[0;33m",
+        types::Severity::Low => "\x1b[0;36m",
+        types::Severity::Info => "\x1b[2m",
+    }
+}
+
+/// Strip ANSI escape sequences so visible width can be measured correctly.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // consume a CSI/ESC sequence up to its final byte
+            for c2 in chars.by_ref() {
+                if ('@'..='~').contains(&c2) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Print a bordered panel row, truncating overlong content so the border stays aligned.
+fn panel_row(text: &str, color: &str, width: usize) {
+    let plain = strip_ansi(text);
+    let count = plain.chars().count();
+    let (body, pad) = if count > width {
+        let mut t: String = plain.chars().take(width.saturating_sub(1)).collect();
+        t.push('…');
+        let p = width - t.chars().count();
+        (t, p)
+    } else {
+        (plain.clone(), width - count)
+    };
+    eprintln!(
+        "\x1b[1;35m  ║\x1b[0m{color}{body}\x1b[0m\x1b[1;35m{}║\x1b[0m",
+        " ".repeat(pad)
+    );
+}
+
+/// Print a pre-colored panel row. Unlike [`panel_row`] this preserves the
+/// ANSI styling inside `text` and only uses the visible width for padding,
+/// so severity counts keep their colors.
+fn panel_row_ansi(text: &str, width: usize) {
+    let visible = strip_ansi(text).chars().count();
+    let pad = width.saturating_sub(visible);
+    eprintln!(
+        "\x1b[1;35m  ║\x1b[0m{text}\x1b[1;35m{}║\x1b[0m",
+        " ".repeat(pad)
+    );
+}
+
+/// Keep the tail (the informative part) of a long path.
+fn ellipsis_left(s: &str, width: usize) -> String {
+    let n = s.chars().count();
+    if n <= width {
+        s.to_string()
+    } else {
+        let keep = width.saturating_sub(1);
+        let tail: String = s.chars().skip(n - keep).collect();
+        format!("…{}", tail)
+    }
+}
+
+fn print_banner() {
+    const W: usize = 62;
+    let bar = "═".repeat(W);
+    eprintln!();
+    eprintln!("\x1b[1;35m  ╔{}╗\x1b[0m", bar);
+    let row = |s: &str| {
+        let pad = W.saturating_sub(s.chars().count());
+        eprintln!("\x1b[1;35m  ║{}{}║\x1b[0m", s, " ".repeat(pad));
+    };
+    row("   NIGHT CRAWLER");
+    row("   Autonomous Adversary Simulation Agent");
+    row("   AI: NVIDIA NIM (nemotron)  ·  output: intelligence report");
+    eprintln!("\x1b[1;35m  ╚{}╝\x1b[0m", bar);
+    eprintln!();
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "night-crawler",
     version,
-    about = "Night Crawler — autonomous recon agent (NightCrawler)",
-    long_about = "Night Crawler is a fully autonomous recon agent: connect your NVIDIA NIM provider, enter a target, and the NightCrawler agent decides the port strategy, selects enumeration modules, chains follow-up tasks from combined results, and writes the final report.\n\nOnly use against systems you are authorized to test."
+    about = "Night Crawler — autonomous adversary simulation agent (NightCrawler)",
+    long_about = "Night Crawler is a fully autonomous adversary simulation agent: connect your NVIDIA NIM provider, enter a target, and the NightCrawler agent decides the port strategy, selects enumeration modules, chains follow-up tasks from combined results, and writes a Palantir-style intelligence report.\n\nOnly use against systems you are authorized to test."
 )]
 struct Cli {
     /// Target: IP address or domain name
@@ -51,7 +132,7 @@ struct Cli {
     #[arg(short = 'k', long)]
     api_key: Option<String>,
 
-    /// NVIDIA NIM model, e.g. meta/llama-3.3-70b-instruct
+    /// NVIDIA NIM model, e.g. nvidia/nemotron-3.5-lightning-30b-a3b
     #[arg(short = 'm', long)]
     model: Option<String>,
 
@@ -95,17 +176,27 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// List models available for the given API key and exit
+    /// List NVIDIA models available for the given API key and exit
     #[arg(long)]
     list_models: bool,
-
-    /// Force the setup wizard: re-enter the provider key and model
-    #[arg(long)]
-    setup: bool,
 
     /// Use the recursive adaptive AI agent (OODA loop) instead of fixed phases
     #[arg(long)]
     recursive: bool,
+
+    /// Red-team operation module(s) to run against the discovered web
+    /// surface. Repeatable. One of: full, sqli, xss, access_control,
+    /// enumeration, injection.
+    ///
+    /// When omitted, the full red-team operation set runs automatically
+    /// against any web surface that recon discovers.
+    #[arg(long = "module", value_name = "MODULE")]
+    modules: Vec<String>,
+
+    /// Launch the interactive full-terminal operator console (TUI).
+    /// Equivalent to running the binary with no target argument.
+    #[arg(long)]
+    tui: bool,
 }
 
 async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<ai::NvClient> {
@@ -128,12 +219,9 @@ async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<
             }
         }
     } else {
-        log_verbose(verbose, "Checking CLI --api-key flag...");
         let key = config::resolve_nvidia_key(cli.api_key.as_deref(), cfg);
         if key.is_some() {
-            log_verbose(verbose, "Found API key from CLI flag");
-        } else {
-            log_verbose(verbose, "No CLI key, checking environment variables...");
+            log_verbose(verbose, "Found API key from CLI flag/env");
         }
         key.map(|key| config::ProviderSetup {
             api_key: key,
@@ -151,53 +239,65 @@ async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<
     };
 
     let setup = match setup {
-        Some(s) => {
-            log_verbose(verbose, &format!("Provider setup resolved: base_url={}, model={:?}", s.base_url, s.model));
-            s
-        }
+        Some(s) => s,
         None => {
             log_verbose(verbose, "No provider setup found - continuing without AI agent");
             return None;
         }
     };
-    
+
     let model = setup.model.clone().unwrap_or_else(config::default_model);
     log_verbose(verbose, &format!("Creating NVIDIA NIM client: base_url={}, model={}", setup.base_url, model));
     let mut client = ai::NvClient::new(&setup.base_url, &setup.api_key, &model);
-    
+
     // find a model that actually works with this key (preferred first,
-    // then auto-selected from the account's list)
+    // then auto-selected from the account's list — NVIDIA models only)
     log_verbose(verbose, "Connecting to NVIDIA NIM and verifying model availability...");
     match client.connect_and_select(setup.model.clone()).await {
         Ok((_, sel)) => {
             log_verbose(verbose, &format!("Model connected and verified: {}", sel.note));
-            eprintln!("\x1b[1;32m[*] {}\x1b[0m", sel.note);
+            eprintln!("\x1b[1;32m  ✔ {}\x1b[0m", sel.note);
             Some(client)
         }
         Err(e) => {
             log_verbose(verbose, &format!("Model connection failed: {}", e));
-            eprintln!("\x1b[33m[!] NightCrawler agent unavailable: {}\x1b[0m", e);
+            eprintln!("\x1b[33m  ⚠ NightCrawler agent unavailable: {}\x1b[0m", e);
             eprintln!("\x1b[2m    continuing without the agent (evidence-based defaults)\x1b[0m");
             None
         }
     }
 }
 
-fn list_models_mode(cli: &Cli, cfg: &config::Config) -> Result<()> {
-    let rt = tokio::runtime::Runtime::new()?;
+async fn list_models_mode(cli: &Cli, cfg: &config::Config) -> Result<()> {
     let (key, base) = if let Some(path) = &cli.provider_config {
         let setup = config::resolve_provider_input(&path.to_string_lossy())?;
         (setup.api_key, setup.base_url)
     } else {
-        let key = config::resolve_nvidia_key(cli.api_key.as_deref(), cfg)
-            .ok_or_else(|| anyhow::anyhow!("no API key: pass --api-key / --provider-config, set NVIDIA_API_KEY, or configure nightcrawler.toml"))?;
-        (key, cli.base_url.clone().unwrap_or_else(config::default_base_url))
+        // Resolution order: explicit flag → environment → config file →
+        // the provider the operator verified in the TUI and saved to
+        // ~/.config/nightcrawler/provider.toml.
+        if let Some(key) = config::resolve_nvidia_key(cli.api_key.as_deref(), cfg) {
+            let base = cli
+                .base_url
+                .clone()
+                .or_else(|| cfg.nvidia.base_url.clone())
+                .unwrap_or_else(config::default_base_url);
+            (key, base)
+        } else if let Some(saved) = config::load_saved_provider() {
+            (saved.api_key, saved.base_url)
+        } else {
+            return Err(anyhow::anyhow!(
+                "no API key: pass --api-key / --provider-config, set NVIDIA_API_KEY, \
+                 or configure nightcrawler.toml (or verify a provider in the TUI, which \
+                 saves it to ~/.config/nightcrawler/provider.toml)"
+            ));
+        }
     };
     let client = ai::NvClient::new(&base, &key, "");
-    let models = rt.block_on(client.list_models())?;
-    println!("Available models ({}):", models.len());
+    let models = client.list_models().await?;
+    println!("\x1b[1mAvailable NVIDIA models ({}):\x1b[0m", models.len());
     for m in models {
-        println!("  {}", m);
+        println!("  \x1b[0;36m●\x1b[0m {}", m);
     }
     Ok(())
 }
@@ -211,27 +311,39 @@ async fn main() -> Result<()> {
     let mut cfg = config::Config::load(cli.config.as_ref());
     cfg.scan.max_concurrency = cli.concurrency;
 
-    log_verbose(cli.verbose, "Starting Night Crawler with verbose logging enabled");
-    log_debug(cli.verbose, &format!("CLI args: target={:?}, no_ai={}, recursive={}, verbose={}", 
-        cli.target, cli.no_ai, cli.recursive, cli.verbose));
-
     // --list-models mode
     if cli.list_models {
-        return list_models_mode(&cli, &cfg);
+        return list_models_mode(&cli, &cfg).await;
     }
 
-    // Resolve target
-    let target = match &cli.target {
-        Some(t) => t.clone(),
-        None => {
-            eprintln!("no target provided");
-            eprintln!("usage: night-crawler <ip|domain>");
-            return Ok(());
+    // --tui mode or no target provided → launch interactive TUI
+    if cli.tui || cli.target.as_deref().map(str::trim).is_none_or(|t| t.is_empty()) {
+        let opts = orchestrator::Opts {
+            ports_spec: cli.ports.clone(),
+            wordlist_subs: read_wordlist(cli.subdomains_list.as_ref()),
+            wordlist_dirs: read_wordlist(cli.dirs_list.as_ref()),
+            snmp_communities: read_wordlist(cli.snmp_communities.as_ref()),
+            enable_ai: !cli.no_ai,
+            allow_pivot: !cli.no_pivot,
+            output_dir: cli.output.clone(),
+            modules: cli.modules.clone(),
+        };
+        return tui::run_tui(cli.target.clone(), opts, cfg).await;
+    }
+
+    // Resolve target (CLI is the only interface)
+    let target = match cli.target.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => {
+            eprintln!("\x1b[0;31m[!] no target provided\x1b[0m");
+            eprintln!("\x1b[2m    usage: night-crawler <ip|domain> [options]\x1b[0m");
+            eprintln!("\x1b[2m    run `night-crawler --help` for all options\x1b[0m");
+            std::process::exit(2);
         }
     };
 
+    print_banner();
     log_verbose(cli.verbose, &format!("Target: {}", target));
-
     let nv = build_cli_ai(&cli, &cfg, cli.verbose).await;
 
     let opts = orchestrator::Opts {
@@ -242,65 +354,77 @@ async fn main() -> Result<()> {
         enable_ai: !cli.no_ai,
         allow_pivot: !cli.no_pivot,
         output_dir: cli.output.clone(),
+        modules: cli.modules.clone(),
     };
 
     let shared = state::SharedState::new(target.clone());
     let shared_scan = shared.clone();
-
-    let use_recursive = cli.recursive && opts.enable_ai && nv.is_some();
-
-    log_verbose(cli.verbose, &format!("Starting scan (recursive: {}, ai: {})", use_recursive, !cli.no_ai));
-    
-    let scan_shared = shared.clone();
-    let scan_nv = nv.clone();
+    let shared_task = shared.clone();
+    let use_recursive = cli.recursive;
+    let scan_nv = nv;
     let scan_target = target.clone();
-    let scan_opts = orchestrator::Opts {
-        ports_spec: opts.ports_spec.clone(),
-        wordlist_subs: opts.wordlist_subs.clone(),
-        wordlist_dirs: opts.wordlist_dirs.clone(),
-        snmp_communities: opts.snmp_communities.clone(),
-        enable_ai: opts.enable_ai,
-        allow_pivot: opts.allow_pivot,
-        output_dir: opts.output_dir.clone(),
-    };
     let cfg_clone = config::Config {
         nvidia: cfg.nvidia.clone(),
         dorking: cfg.dorking.clone(),
         scan: cfg.scan.clone(),
     };
 
+    log_verbose(
+        cli.verbose,
+        &format!("Starting scan (mode: {}, ai: {})", if use_recursive { "recursive-agent" } else { "fixed-phases" }, opts.enable_ai),
+    );
+
+    let scan_opts = opts;
     let handle = tokio::spawn(async move {
-        let scan_shared = scan_shared;
-        let scan_nv = scan_nv;
-        let scan_target = scan_target;
-        let scan_opts = scan_opts;
-        let cfg_clone = cfg_clone;
-        let use_recursive = use_recursive;
-        
-        if use_recursive && scan_opts.enable_ai && scan_nv.is_some() {
-            run_recursive_agent(&scan_target, &scan_opts, &cfg_clone, scan_shared, scan_nv).await
+        if use_recursive {
+            // Recursive OODA agent — uses the NVIDIA model when connected,
+            // otherwise falls back to its deterministic evidence-based planner.
+            run_recursive_agent(&scan_target, &scan_opts, &cfg_clone, shared_task, scan_nv).await
         } else {
-            orchestrator::run_scan(&scan_target, &scan_opts, &cfg_clone, scan_shared, scan_nv).await
+            orchestrator::run_scan(&scan_target, &scan_opts, &cfg_clone, shared_task, scan_nv).await
         }
     });
 
-    // Wait for scan to complete with progress updates
-    let mut last_phase_count = 0;
+    // ---- live phase progress -------------------------------------------------
+    let mut announced: HashSet<usize> = HashSet::new();
+    let mut reported: HashSet<usize> = HashSet::new();
     loop {
         if handle.is_finished() {
             break;
         }
         {
             let s = shared_scan.state.lock().unwrap();
-            let done_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Done)).count();
-            if done_count != last_phase_count {
-                if let Some(phase) = s.phases.iter().find(|p| matches!(p.status, state::PhaseStatus::Running)) {
-                    eprintln!("\x1b[1;35m[*] Phase: {} - {}\x1b[0m", phase.name, phase.summary);
+            let total = s.phases.len();
+            for (i, p) in s.phases.iter().enumerate() {
+                match &p.status {
+                    state::PhaseStatus::Running => {
+                        if announced.insert(i) {
+                            eprintln!("\x1b[1;35m  ▶ [{:>2}/{}] {}\x1b[0m", i + 1, total, p.name);
+                        }
+                    }
+                    state::PhaseStatus::Done => {
+                        if reported.insert(i) {
+                            announced.insert(i);
+                            eprintln!("  \x1b[1;32m✔ [{:>2}/{}] {}\x1b[0m \x1b[2m{}\x1b[0m", i + 1, total, p.name, p.summary);
+                        }
+                    }
+                    state::PhaseStatus::Skipped(r) => {
+                        if reported.insert(i) {
+                            announced.insert(i);
+                            eprintln!("  \x1b[2m– [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                        }
+                    }
+                    state::PhaseStatus::Failed(r) => {
+                        if reported.insert(i) {
+                            announced.insert(i);
+                            eprintln!("  \x1b[0;31m✖ [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                        }
+                    }
+                    state::PhaseStatus::Pending => {}
                 }
-                last_phase_count = done_count;
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     }
 
     let scan_result = handle.await.unwrap_or_else(|e| {
@@ -313,34 +437,115 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Final summary
-    println!();
-    println!("\x1b[1;35m  ╭──────────────────────────────────────────────╮\x1b[0m");
-    println!("\x1b[1;35m  │          NIGHT CRAWLER — COMPLETE           │\x1b[0m");
-    println!("\x1b[1;35m  ╰──────────────────────────────────────────────╯\x1b[0m");
+    // ---- final intelligence briefing ----------------------------------------
+    const W: usize = 62;
+    let bar = "═".repeat(W);
+
+    // The findings register is the authoritative source for the vulnerability
+    // counts: it is the exact set the HTML report's findings table lists.
+    //
+    // The live feed is a *narrative* of the engagement — it also carries
+    // observations (open ports, discovered paths, scanner alerts, the agent's
+    // own status). Counting the feed produced a banner that claimed 20
+    // findings while the report listed 11: the operator saw two different
+    // numbers for the same engagement and had no way to tell which was
+    // right. The register wins; the feed's remainder is reported separately
+    // as observations.
+    let register: Vec<types::VulnFinding> = match &scan_result {
+        Ok(r) => r.vulns.clone(),
+        Err(_) => Vec::new(),
+    };
 
     {
         let s = shared_scan.state.lock().unwrap();
+        let elapsed = chrono::Local::now().signed_duration_since(s.started).num_seconds();
+
         let done_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Done)).count();
         let skip_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Skipped(_))).count();
         let fail_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Failed(_))).count();
-        println!(
-            "  phases: {} done, {} skipped, {} failed",
-            done_count, skip_count, fail_count
+
+        let (c_crit, c_high, c_med, c_low, c_info) = {
+            let mut c = (0usize, 0usize, 0usize, 0usize, 0usize);
+            for v in &register {
+                match v.severity {
+                    types::Severity::Critical => c.0 += 1,
+                    types::Severity::High => c.1 += 1,
+                    types::Severity::Medium => c.2 += 1,
+                    types::Severity::Low => c.3 += 1,
+                    types::Severity::Info => c.4 += 1,
+                }
+            }
+            c
+        };
+
+        // Observations are everything in the live feed that is evidence about
+        // the attack surface rather than a validated vulnerability.
+        let observations = s
+            .findings
+            .iter()
+            .filter(|f| f.kind == state::FindingKind::Signal)
+            .count();
+
+        eprintln!();
+        eprintln!("\x1b[1;35m  ╔{}╗\x1b[0m", bar);
+        panel_row("   MISSION COMPLETE", "\x1b[1;35m", W);
+        eprintln!("\x1b[1;35m  ╠{}╣\x1b[0m", "─".repeat(W));
+        panel_row(&format!("   Target     {}", s.target_label), "\x1b[0m", W);
+        panel_row(&format!("   Duration   {}s", elapsed), "\x1b[0m", W);
+        if let Some(note) = &s.ai_note {
+            panel_row(&format!("   Agent      {}", note), "\x1b[1;32m", W);
+        }
+        panel_row(
+            &format!(
+                "   Phases     {} done · {} skipped · {} failed",
+                done_count, skip_count, fail_count
+            ),
+            "\x1b[0m",
+            W,
         );
-        println!("  findings: {}", s.findings.len());
-        if let Some(model) = &s.ai_note {
-            println!("  agent:   \x1b[1;32m{}\x1b[0m", model);
+        panel_row_ansi(
+            &format!(
+                "   Findings   {} total   \x1b[1;31m{} crit\x1b[0m   \x1b[0;31m{} high\x1b[0m   \x1b[0;33m{} med\x1b[0m   \x1b[0;36m{} low\x1b[0m   \x1b[0;37m{} info\x1b[0m",
+                register.len(),
+                c_crit,
+                c_high,
+                c_med,
+                c_low,
+                c_info
+            ),
+            W,
+        );
+        panel_row(
+            &format!(
+                "   Observed   {} signal(s) — attack-surface evidence, not findings",
+                observations
+            ),
+            "\x1b[0;37m",
+            W,
+        );
+
+        // severity breakdown — colored dots (single bordered row)
+        if !register.is_empty() {
+            let dots_plain = format!(
+                "   ● critical {}   ● high {}   ● medium {}   ● low {}   ● info {}",
+                c_crit, c_high, c_med, c_low, c_info
+            );
+            let dots_colored = format!(
+                "   \x1b[1;31m●\x1b[0m \x1b[2mcritical {}\x1b[0m   \x1b[0;31m●\x1b[0m \x1b[2mhigh {}\x1b[0m   \x1b[0;33m●\x1b[0m \x1b[2mmedium {}\x1b[0m   \x1b[0;36m●\x1b[0m \x1b[2mlow {}\x1b[0m   \x1b[0;37m●\x1b[0m \x1b[2minfo {}\x1b[0m",
+                c_crit, c_high, c_med, c_low, c_info
+            );
+            eprintln!(
+                "\x1b[1;35m  ║\x1b[0m{}\x1b[1;35m{}║\x1b[0m",
+                dots_colored,
+                " ".repeat(W.saturating_sub(dots_plain.chars().count()))
+            );
         }
-        if let Some(path) = &s.report_path {
-            println!("  report:   \x1b[1m{}\x1b[0m (graphical dashboard)", path);
-        }
-        if let Some(err) = &s.error {
-            println!("  \x1b[31merror: {}\x1b[0m", err);
-        }
-        let mut top: Vec<&state::Finding> = s.findings.iter().collect();
-        top.sort_by_key(|f| f.severity.rank());
-        let notable: Vec<&state::Finding> = top
+
+        // Top findings — taken from the same register the report lists, so
+        // the terminal and the deliverable can never disagree.
+        let mut ranked: Vec<&types::VulnFinding> = register.iter().collect();
+        ranked.sort_by_key(|f| f.severity.rank());
+        let notable: Vec<&types::VulnFinding> = ranked
             .into_iter()
             .filter(|f| {
                 matches!(
@@ -351,25 +556,65 @@ async fn main() -> Result<()> {
             .take(8)
             .collect();
         if !notable.is_empty() {
-            println!("\n  \x1b[1mTop findings:\x1b[0m");
+            eprintln!("\x1b[1;35m  ╠{}╣\x1b[0m", "─".repeat(W));
+            panel_row("   TOP FINDINGS", "\x1b[1;35m", W);
             for f in notable {
-                let color = match f.severity {
-                    types::Severity::Critical => "\x1b[1;31m",
-                    types::Severity::High => "\x1b[0;31m",
-                    types::Severity::Medium => "\x1b[0;33m",
-                    _ => "\x1b[0m",
-                };
-                println!("  {}  ● [{}] {}\x1b[0m", color, f.severity.label(), f.title);
+                let c = sev_color(&f.severity);
+                let prefix = format!("   ● [{}] ", f.severity.label());
+                let room = W.saturating_sub(prefix.chars().count() + 1);
+                let mut title: String = f.title.chars().take(room).collect();
+                if f.title.chars().count() > room {
+                    title.push('…');
+                }
+                let shown = format!("{}{}", prefix, title);
+                eprintln!(
+                    "\x1b[1;35m  ║\x1b[0m{severity}{shown}\x1b[0m\x1b[1;35m{}║\x1b[0m",
+                    " ".repeat(W.saturating_sub(shown.chars().count())),
+                    severity = c
+                );
             }
         }
+
+        // intelligence products
+        if let Some(rp) = &s.report_path {
+            eprintln!("\x1b[1;35m  ╠{}╣\x1b[0m", "─".repeat(W));
+            panel_row("   INTELLIGENCE PRODUCTS", "\x1b[1;35m", W);
+            let p = std::path::Path::new(rp);
+            let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+            for (label, path) in [
+                ("dashboard ", rp.clone()),
+                ("markdown  ", dir.join("report.md").display().to_string()),
+                ("evidence  ", dir.join("findings.json").display().to_string()),
+                ("link-graph", dir.join("link_analysis.mmd").display().to_string()),
+            ] {
+                panel_row(
+                    &format!("   {} {}", label, ellipsis_left(&path, W.saturating_sub(15))),
+                    "\x1b[0;36m",
+                    W,
+                );
+            }
+        }
+
+        if let Some(err) = &s.error {
+            eprintln!("\x1b[1;35m  ╠{}╣\x1b[0m", "─".repeat(W));
+            panel_row("   ERROR", "\x1b[0;31m", W);
+            panel_row(&format!("   {}", err), "\x1b[0;31m", W);
+        }
+
+        eprintln!("\x1b[1;35m  ╚{}╝\x1b[0m", bar);
+        eprintln!();
     }
 
     match scan_result {
-        Ok(_results) => println!("\n  \x1b[2mopen report.html in a browser · raw data in findings.json\x1b[0m\n"),
+        Ok(_results) => {
+            eprintln!("\x1b[2m  graphical intelligence dashboard written · open report.html to explore\x1b[0m\n");
+            Ok(())
+        }
         Err(e) => {
-            println!("  \x1b[31mscan error: {}\x1b[0m\n", e);
+            eprintln!("  \x1b[0;31mscan error: {}\x1b[0m\n", e);
+            // A failed engagement must be distinguishable from a clean run in
+            // CI/CD pipelines and shell scripting.
+            std::process::exit(1);
         }
     }
-
-    Ok(())
 }

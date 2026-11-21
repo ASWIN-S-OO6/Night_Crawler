@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Severity {
     Critical,
     High,
@@ -340,6 +340,61 @@ pub struct ReconResults {
     pub api_endpoints: Vec<crate::modules::api_discovery::ApiEndpoint>,
     pub attack_paths: Vec<AttackPath>,
     pub exploitation_recommendations: Vec<ExploitationRecommendation>,
+    /// Red-team operation results (SQLi, XSS, broken access control, enumeration).
+    pub redteam: RedTeamResults,
+    /// Attack hypotheses derived from the observed evidence and closed out
+    /// against the red-team operation results (doctrine §27.3 / §27.4).
+    pub hypotheses: Vec<AttackHypothesis>,
+    /// Coverage ledger — what was actually examined, per surface and risk
+    /// class (ARTEX `coverage_ledger.go`). An *absent* finding must never
+    /// be read as a clean target: this records which surfaces were actually
+    /// probed against which risk classes, and which gaps remain.
+    pub coverage: Vec<crate::coverage::CoverageEntry>,
+    /// Scope-enforcement evidence: requests refused because their
+    /// destination (or a redirect target) fell outside the authorised
+    /// perimeter.
+    pub scope_denials: Vec<String>,
+    /// The egress noise profile in force for this engagement.
+    pub egress_profile: String,
+    /// Per-host request counters from the egress governor.
+    pub egress_hosts: Vec<(String, u64)>,
+}
+
+/// An evidence-backed attack hypothesis (doctrine §27.3).
+///
+/// A hypothesis is *not* a finding. It records what was observed, what
+/// weakness that observation might indicate, what must be true for the
+/// weakness to be exploitable, how it could be validated and what evidence
+/// the validation would produce. Its `status` records whether the engine
+/// actually performed that validation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttackHypothesis {
+    /// Stable identifier assigned by the hypothesis engine (`H-001` …).
+    pub id: String,
+    /// The asset the hypothesis applies to.
+    pub target: String,
+    /// The concrete observation that produced the hypothesis.
+    pub observation: String,
+    /// The weakness the observation might indicate.
+    pub potential_weakness: String,
+    /// Preconditions that must hold for the weakness to be exploitable.
+    pub preconditions: Vec<String>,
+    /// The relevant technique (with MITRE ATT&CK identifier where known).
+    pub technique: String,
+    /// How the hypothesis should be validated.
+    pub validation_method: String,
+    /// The evidence that validation would produce.
+    pub expected_evidence: String,
+    /// The impact if the hypothesis holds.
+    pub potential_impact: String,
+    /// CONFIRMED / LIKELY / POSSIBLE / UNCONFIRMED (doctrine §5).
+    pub confidence: String,
+    /// What authorization the validation would require.
+    pub authorization_required: String,
+    /// CONFIRMED / REJECTED / OPEN / UNVERIFIED.
+    pub status: String,
+    /// The evidence collected against this hypothesis.
+    pub evidence: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,4 +429,127 @@ pub struct ExploitationRecommendation {
     pub validates: String,
     pub evidence: Vec<String>,
     pub risk: String,
+}
+
+/// Category identifiers used by the red-team operation modules.
+pub mod redteam_cat {
+    pub const SQLI: &str = "SQL Injection";
+    pub const XSS: &str = "Cross-Site Scripting";
+    pub const ACCESS_CONTROL: &str = "Broken Access Control";
+    pub const ENUMERATION: &str = "Enumeration";
+    pub const INJECTION: &str = "Server-Side Injection";
+}
+
+/// One validated red-team operation test.
+///
+/// `confidence` follows the doctrine §5 scale:
+/// CONFIRMED / LIKELY / POSSIBLE / UNCONFIRMED.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedTeamTest {
+    /// Category label (`SQL Injection`, `Cross-Site Scripting`, …).
+    pub category: String,
+    /// Specific technique exercised (e.g. `boolean-based differential`).
+    pub technique: String,
+    /// The exact URL that was probed.
+    pub target_url: String,
+    /// The parameter under test, when the test targeted one.
+    pub parameter: Option<String>,
+    /// The payload that was sent.
+    pub payload: String,
+    pub severity: Severity,
+    pub confidence: String,
+    /// Raw evidence backing the finding (status codes, body deltas, markers).
+    pub evidence: String,
+    pub description: String,
+    pub remediation: String,
+    /// MITRE ATT&CK technique identifier where one applies.
+    pub mitre: Option<String>,
+    /// CWE identifier where one applies.
+    pub cwe: Option<String>,
+    /// Rough CVSS-style score used for heatmap weighting.
+    pub cvss: Option<f64>,
+}
+
+impl RedTeamTest {
+    /// Convert a red-team test into the report's primary findings type so it
+    /// shows up in the findings table, severity counts, risk score and heatmaps.
+    pub fn to_vuln(&self) -> VulnFinding {
+        let cve = None;
+        VulnFinding {
+            title: format!("{} — {}", self.category, self.technique),
+            severity: self.severity,
+            confidence: self.confidence.clone(),
+            cve,
+            affected: match &self.parameter {
+                Some(p) => format!("{} [{}]", self.target_url, p),
+                None => self.target_url.clone(),
+            },
+            evidence: self.evidence.clone(),
+            description: self.description.clone(),
+            reference: self.cwe.as_ref().map(|c| format!("https://cwe.mitre.org/data/definitions/{}.html", c.trim_start_matches("CWE-"))),
+            exploit_available: None,
+            exploit_sources: Vec::new(),
+            remediation_priority: Some(match self.severity {
+                Severity::Critical => 1,
+                Severity::High => 2,
+                Severity::Medium => 4,
+                Severity::Low => 6,
+                Severity::Info => 8,
+            }),
+            next_steps: vec![self.remediation.clone()],
+        }
+    }
+}
+
+/// Aggregated results of every red-team operation module.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RedTeamResults {
+    pub sqli: Vec<RedTeamTest>,
+    pub xss: Vec<RedTeamTest>,
+    pub access_control: Vec<RedTeamTest>,
+    pub enumeration: Vec<RedTeamTest>,
+    pub injection: Vec<RedTeamTest>,
+    /// Number of distinct endpoints that were probed.
+    pub endpoints_tested: usize,
+    /// Number of distinct parameters that were probed.
+    pub parameters_tested: usize,
+    /// Number of HTTP requests issued by the suite.
+    pub requests_issued: usize,
+    pub duration_secs: u64,
+    /// Coverage ledger entries produced by the suites: which surface was
+    /// examined against which risk class, and the outcome.
+    pub coverage: Vec<crate::coverage::CoverageEntry>,
+    /// Requests refused by the scope gate during this run.
+    pub scope_denials: Vec<String>,
+    /// The egress noise profile in force.
+    pub egress_profile: String,
+    /// Per-host request counters (`scheme://host:port` -> requests sent).
+    pub egress_hosts: Vec<(String, u64)>,
+}
+
+impl RedTeamResults {
+    /// Every test across every category.
+    pub fn all(&self) -> Vec<&RedTeamTest> {
+        self.sqli
+            .iter()
+            .chain(self.xss.iter())
+            .chain(self.access_control.iter())
+            .chain(self.enumeration.iter())
+            .chain(self.injection.iter())
+            .collect()
+    }
+
+    /// Total number of recorded tests.
+    pub fn count(&self) -> usize {
+        self.sqli.len()
+            + self.xss.len()
+            + self.access_control.len()
+            + self.enumeration.len()
+            + self.injection.len()
+    }
+
+    /// True when at least one category produced a finding.
+    pub fn has_findings(&self) -> bool {
+        self.count() > 0
+    }
 }

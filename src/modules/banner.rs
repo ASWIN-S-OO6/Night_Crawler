@@ -57,7 +57,11 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
         };
 
         // 1. Passive banner (SSH, FTP, SMTP, POP3, IMAP, Redis-ish, etc.)
-        let banner = read_banner(ip, port).await;
+        // Use a short timeout for banner grabbing
+        let banner = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_banner(ip, port)
+        ).await.unwrap_or(None);
         let mut banner_text = banner.clone();
 
         // 2. HTTP probe when no banner or known HTTP-ish port
@@ -67,6 +71,18 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
                 | 4443 | 4444 | 5000 | 5601 | 7000 | 7070 | 7777 | 8000..=8010 | 8080..=8090
                 | 8443 | 8444 | 8888 | 9000 | 9090 | 10000
         );
+
+        // A service that stays silent until it is spoken to is the HTTP
+        // signature: the server never sends a greeting banner. Relying on a
+        // fixed list of well-known web ports therefore missed every web
+        // service published on a non-standard port - the single biggest
+        // blind spot in the recon chain. Probe any port that gave us no
+        // banner, and any port whose banner already looks like HTTP.
+        let banner_looks_http = banner_text
+            .as_deref()
+            .map(|b| b.starts_with("HTTP/") || b.contains("HTTP/1."))
+            .unwrap_or(false);
+        let probe_http = is_http_port || banner_looks_http || banner_text.is_none();
 
         if let Some(b) = &banner_text {
             let (product, version) = parse_product(b);
@@ -80,7 +96,7 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
         } else {
             // Active probes
             if port == 6379 {
-                if let Some(resp) = send_recv(ip, port, b"PING\r\n", http_timeout_ms).await {
+                if let Some(resp) = send_recv(ip, port, b"PING\r\n", 2000).await {
                     if resp.trim().starts_with('+') {
                         banner_text = Some(format!("Redis-like response: {}", one_line(&resp)));
                         pr.service = "redis".into();
@@ -92,14 +108,18 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
                 pr.service = "mongodb".into();
             }
 
-            if pr.product.is_none() && is_http_port || (banner_text.is_none() && is_http_port) {
-                // plain HTTP first
-                if let Some(h) = http_probe(ip, &host_header, port, false, http_timeout_ms).await {
+            // Cap HTTP timeout at 10 seconds to prevent hanging
+            let http_timeout = http_timeout_ms.min(10000);
+
+            if probe_http && pr.product.is_none() && pr.service != "redis" && pr.service != "mongodb" {
+                // plain HTTP first - with timeout
+                let http_future = http_probe(ip, &host_header, port, false, http_timeout);
+                if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_future).await.ok().flatten() {
                     pr.service = "http".into();
                     pr.http = Some(h.clone());
                     let b = synth_banner(&h);
                     banner_text = Some(b);
-                } else if let Some(h) = http_probe(ip, &host_header, port, true, http_timeout_ms).await {
+                } else if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_probe(ip, &host_header, port, true, http_timeout)).await.ok().flatten() {
                     pr.service = "https".into();
                     pr.http = Some(h.clone());
                     let b = synth_banner(&h);
@@ -123,7 +143,8 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
 
         // HTTPS catch-up for TLS-only ports that had no plain HTTP
         if pr.http.is_none() && (port == 443 || port == 8443 || port == 4443) {
-            if let Some(h) = http_probe(ip, &host_header, port, true, http_timeout_ms).await {
+            let http_timeout = http_timeout_ms.min(10000);
+            if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_probe(ip, &host_header, port, true, http_timeout)).await.ok().flatten() {
                 pr.service = "https".into();
                 pr.http = Some(h);
             }
@@ -181,7 +202,7 @@ async fn read_banner(ip: IpAddr, port: u16) -> Option<String> {
         .ok()?;
     let _ = sock.set_nodelay(true);
     let mut buf = [0u8; 512];
-    let n = tokio::time::timeout(Duration::from_millis(2500), sock.read(&mut buf))
+    let n = tokio::time::timeout(Duration::from_millis(1500), sock.read(&mut buf))
         .await
         .ok()?
         .ok()?;
@@ -197,13 +218,13 @@ async fn read_banner(ip: IpAddr, port: u16) -> Option<String> {
 
 /// Send bytes, read whatever comes back.
 async fn send_recv(ip: IpAddr, port: u16, payload: &[u8], timeout_ms: u64) -> Option<String> {
-    let mut sock = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((ip, port)))
+    let mut sock = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((ip, port)))
         .await
         .ok()?
         .ok()?;
     let _ = sock.write_all(payload).await.ok()?;
     let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1500)), sock.read(&mut buf))
+    let n = tokio::time::timeout(Duration::from_millis(timeout_ms.min(2000)), sock.read(&mut buf))
         .await
         .ok()?
         .ok()?;

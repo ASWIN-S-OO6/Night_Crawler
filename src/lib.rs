@@ -4,14 +4,19 @@
 
 pub mod agent;
 pub mod ai;
+pub mod assessment;
 pub mod config;
+pub mod coverage;
+pub mod doctrine;
+pub mod egress;
 pub mod graph;
-pub mod gui;
 pub mod modules;
 pub mod orchestrator;
 pub mod report;
 pub mod report_html;
+pub mod scope;
 pub mod state;
+pub mod tui;
 pub mod types;
 pub mod util;
 
@@ -21,3 +26,6 @@ pub use crate::modules::recursive_agent::run_recursive_agent;
 pub use crate::types::*;
 pub use crate::config::Config;
 pub use crate::state::SharedState;
+pub use crate::coverage::{CoverageEntry, CoverageGap, CoverageLedger, CoverageOutcome};
+pub use crate::scope::{ScopePolicy, ScopeViolation};
+pub use crate::egress::{EgressGovernor, EgressProfile};

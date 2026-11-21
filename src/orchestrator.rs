@@ -26,6 +26,10 @@ pub struct Opts {
     pub enable_ai: bool,
     pub allow_pivot: bool,
     pub output_dir: std::path::PathBuf,
+    /// Red-team operation suites to execute (`sqli`, `xss`,
+    /// `access_control`, `enumeration`, `injection`, `full`).
+    /// Empty = the autonomous agent decides whether to run them.
+    pub modules: Vec<String>,
 }
 
 impl Default for Opts {
@@ -38,6 +42,7 @@ impl Default for Opts {
             enable_ai: true,
             allow_pivot: true,
             output_dir: std::path::PathBuf::from("./reports"),
+            modules: Vec::new(),
         }
     }
 }
@@ -189,7 +194,7 @@ async fn run_scan_inner(
         match tokio::time::timeout(Duration::from_secs(60), nv.ping(&nv.model)).await {
             Ok(Ok(())) => shared.log("chat verified — NightCrawler agent online"),
             Ok(Err(e)) => {
-                shared.finding(
+                shared.signal(
                     Severity::Medium,
                     "nc",
                     &format!("Model chat check failed — agent degraded: {}", e),
@@ -324,13 +329,13 @@ async fn run_scan_inner(
     }
     if alive {
         let rtt_s = rtt.map(|r| format!(" rtt {:.1}ms", r)).unwrap_or_default();
-        shared.finding(Severity::Info, "host", &format!("Host is up ({}){}", method, rtt_s));
+        shared.signal(Severity::Info, "host", &format!("Host is up ({}){}", method, rtt_s));
         if let Some(os) = &target.ttl_guess_os {
-            shared.finding(Severity::Info, "host", &format!("OS fingerprint: {}", os));
+            shared.signal(Severity::Info, "host", &format!("OS fingerprint: {}", os));
         }
         shared.done("Host Liveness", &format!("up ({}){}", method, rtt_s));
     } else {
-        shared.finding(
+        shared.signal(
             Severity::Medium,
             "host",
             "Host did not respond to ICMP or TCP ping — scan may still find filtered services",
@@ -353,7 +358,7 @@ async fn run_scan_inner(
                 geo.isp.clone().unwrap_or_default(),
                 geo.asn.clone().unwrap_or_default()
             ));
-            shared.finding(
+            shared.signal(
                 Severity::Info,
                 "host",
                 &format!(
@@ -402,7 +407,7 @@ async fn run_scan_inner(
                         "Port strategy → {} · because: {}",
                         ps.ports, ps.reason
                     ));
-                    shared.finding(
+                    shared.signal(
                         Severity::Info,
                         "nc",
                         &format!("Port strategy: {} — {}", ps.ports, ps.reason),
@@ -480,7 +485,7 @@ async fn run_scan_inner(
                 let _ = &results;
                 port_results = results;
                 for pr in &port_results {
-                    shared.finding(
+                    shared.signal(
                         Severity::Info,
                         "port",
                         &format!("{}/{} {} — {} {} [nmap+NSE]", pr.port, pr.proto, pr.service,
@@ -523,7 +528,7 @@ async fn run_scan_inner(
     if !nmap_used {
         shared.log(format!("open ports: {:?}", open_ports));
         for p in &open_ports {
-            shared.finding(
+            shared.signal(
                 Severity::Info,
                 "port",
                 &format!("{}/tcp open — {}", p, crate::config::service_for_port(*p)),
@@ -534,7 +539,7 @@ async fn run_scan_inner(
     }
     shared.log(format!("open ports: {:?}", open_ports));
     for p in &open_ports {
-        shared.finding(
+        shared.signal(
             Severity::Info,
             "port",
             &format!("{}/tcp open — {}", p, crate::config::service_for_port(*p)),
@@ -568,7 +573,7 @@ async fn run_scan_inner(
             .as_deref()
             .map(|v| format!(" v{}", v))
             .unwrap_or_default();
-        shared.finding(
+        shared.signal(
             Severity::Info,
             "service",
             &format!(
@@ -694,7 +699,7 @@ async fn run_scan_inner(
                 } else {
                     Severity::Low
                 };
-                shared.finding(
+                shared.signal(
                     sev,
                     "cve",
                     &format!(
@@ -709,6 +714,57 @@ async fn run_scan_inner(
                 g.relate("service", &e.product, "affected-by", "cve", &e.id);
             }
             results_cves = nvd;
+
+            // Promote NVD product/version matches into the primary findings
+            // set so the report's findings table, severity counts, risk score
+            // and heatmaps all include the CVEs we actually matched.
+            for e in results_cves.iter().filter(|e| e.id != "NVD-UNAVAILABLE").take(20) {
+                if vulns.iter().any(|v| v.cve.as_deref() == Some(e.id.as_str())) {
+                    continue; // already reported by local fingerprint matching
+                }
+                let sev = if e.score >= 9.0 {
+                    Severity::Critical
+                } else if e.score >= 7.0 {
+                    Severity::High
+                } else if e.score >= 4.0 {
+                    Severity::Medium
+                } else {
+                    Severity::Low
+                };
+                let prio = match sev {
+                    Severity::Critical => 10u8,
+                    Severity::High => 8,
+                    Severity::Medium => 5,
+                    _ => 3,
+                };
+                vulns.push(VulnFinding {
+                    title: format!(
+                        "{} — {}",
+                        e.id,
+                        crate::util::truncate_chars(&e.description, 110)
+                    ),
+                    severity: sev,
+                    confidence: "LIKELY".to_string(),
+                    cve: Some(e.id.clone()),
+                    affected: format!("{} ({})", target.input, e.product),
+                    evidence: format!(
+                        "NVD product/version match: {} — CVSS {:.1} ({})",
+                        e.product, e.score, e.severity
+                    ),
+                    description: e.description.clone(),
+                    reference: Some(e.url.clone()),
+                    exploit_available: Some(e.exploit_available),
+                    exploit_sources: e.exploit_sources.clone(),
+                    remediation_priority: Some(prio),
+                    next_steps: vec![
+                        format!("Review and patch/upgrade {} on the affected service", e.product),
+                        format!(
+                            "Validate exploitability of {} against a staging replica before production changes",
+                            e.id
+                        ),
+                    ],
+                });
+            }
 
             // Google CSE exploit references on top (when a key exists)
             if crate::config::resolve_cse_key(cfg).is_some() {
@@ -748,7 +804,7 @@ async fn run_scan_inner(
             geo.isp.clone().unwrap_or_default(),
             geo.asn.clone().unwrap_or_default()
         ));
-        shared.finding(
+        shared.signal(
             Severity::Info,
             "host",
             &format!(
@@ -842,6 +898,12 @@ async fn run_scan_inner(
                 api_endpoints: vec![],
                 attack_paths: vec![],
                 exploitation_recommendations: vec![],
+                redteam: Default::default(),
+                hypotheses: Vec::new(),
+                coverage: Vec::new(),
+                scope_denials: Vec::new(),
+                egress_profile: String::new(),
+                egress_hosts: Vec::new(),
             });
             let decision =
                 tokio::time::timeout(Duration::from_secs(300), agent::plan_modules(client, &snap)).await;
@@ -864,7 +926,7 @@ async fn run_scan_inner(
                         priorities: plan.priorities,
                         model: client.model.clone(),
                     };
-                    shared.finding(
+                    shared.signal(
                         Severity::Info,
                         "nc",
                         &format!(
@@ -954,6 +1016,19 @@ async fn run_scan_inner(
                     dr.axfr_records.len()
                 ),
             );
+            // Promote the zone transfer into the findings register. Without
+            // this the live feed showed a Critical AXFR success while the
+            // report — the operator's actual deliverable — omitted it
+            // entirely: a Critical finding that existed only in the
+            // terminal scrollback.
+            if let Some(v) = axfr_vuln(&domain, &dr) {
+                if !vulns
+                    .iter()
+                    .any(|e| e.title == v.title && e.affected == v.affected)
+                {
+                    vulns.push(v);
+                }
+            }
             for rec in dr.axfr_records.iter().take(50) {
                 if rec.rtype == "A" {
                     g.relate("domain", &rec.name, "axfr->", "ip", &rec.value);
@@ -967,7 +1042,10 @@ async fn run_scan_inner(
             shared.done("Zone Transfer (AXFR)", "refused on all NS (good)");
         }
         if let Some(w) = &dr.wildcard {
-            shared.finding(
+            // A wildcard is an observation about how the zone behaves — it
+            // tells the operator that brute-force results are unreliable.
+            // It is not a vulnerability, so it must not be counted as one.
+            shared.signal(
                 Severity::Info,
                 "dns",
                 &format!("DNS wildcard detected ({}) — brute results filtered", w),
@@ -996,7 +1074,7 @@ async fn run_scan_inner(
         {
             Ok(subs) => {
                 for s in &subs {
-                    shared.finding(
+                    shared.signal(
                         Severity::Info,
                         "subdomain",
                         &format!("{} [{}] {}", s.name, s.source, s.ips.join(",")),
@@ -1026,7 +1104,18 @@ async fn run_scan_inner(
     if has_web {
         shared.agent_task_status("subdirs", PhaseStatus::Running);
         shared.running("Web & Directory Discovery");
-        let bases = modules::subdir::web_bases(&host_header, &open_ports);
+        let mut bases = modules::subdir::web_bases(&host_header, &open_ports);
+        // Services that actually answered an HTTP request are authoritative:
+        // they cover web servers published on non-standard ports, which no
+        // fixed port list can enumerate. Without this the red-team suites
+        // silently ran against http://<ip>:80 on a target whose only web
+        // service lived on :8766.
+        for h in &http_infos {
+            let root = h.url.trim_end_matches('/').to_string();
+            if !root.is_empty() && !bases.contains(&root) {
+                bases.push(root);
+            }
+        }
         web_bases = if bases.is_empty() {
             vec![format!("http://{}", ip), format!("https://{}", ip)]
         } else {
@@ -1051,7 +1140,7 @@ async fn run_scan_inner(
                     } else {
                         Severity::Info
                     };
-                    shared.finding(sev, "web-path", &format!("{} ({} {})", d.url, d.status, d.note));
+                    shared.signal(sev, "web-path", &format!("{} ({} {})", d.url, d.status, d.note));
                     // keep the graph meaningful: only notable paths become entities
                     let notable = d.status == 200
                         && (d.url.contains("admin")
@@ -1106,7 +1195,7 @@ async fn run_scan_inner(
                             "Low" => Severity::Low,
                             _ => Severity::Info,
                         };
-                        shared.finding(
+                        shared.signal(
                             sev,
                             "zap",
                             &format!("[{}] {} — {}", a.risk, a.plugin, a.url),
@@ -1146,7 +1235,7 @@ async fn run_scan_inner(
                 ));
                 for ep in &api_result.endpoints {
                     let sev = if ep.auth_required { Severity::Medium } else { Severity::Info };
-                    shared.finding(
+                    shared.signal(
                         sev,
                         "api",
                         &format!("{} {} [{:?}]", ep.method, ep.path, ep.api_type),
@@ -1166,6 +1255,135 @@ async fn run_scan_inner(
     }
 
     // ------------------------------------------------------------------
+    // Phase 13b: Red Team Operations
+    //
+    // Real, evidence-driven validation against the discovered web surface:
+    // SQL injection, cross-site scripting, broken access control / IDOR,
+    // enumeration and server-side injection (SSTI / SSRF / command
+    // injection / CRLF / open redirect).
+    //
+    // Safety rails (doctrine §1/§7): every probe is read-only, bounded by
+    // a global request budget and an inter-request delay, and no destructive
+    // SQL, credential spraying or external SSRF pivoting is performed.
+    // ------------------------------------------------------------------
+    let mut redteam_results = RedTeamResults::default();
+    let requested_suites: Vec<modules::redteam::Suite> = if opts.modules.is_empty() {
+        // No explicit selection: run the full red-team operation set.
+        vec![modules::redteam::Suite::Full]
+    } else {
+        opts.modules
+            .iter()
+            .filter_map(|m| modules::redteam::Suite::parse(m))
+            .collect()
+    };
+
+    if !has_web {
+        shared.skipped("Red Team Operations", "no web service");
+    } else if requested_suites.is_empty() {
+        shared.skipped("Red Team Operations", "no valid module selected");
+    } else {
+        // Build the probe surface from everything recon discovered.
+        let mut rt_bases: Vec<String> = web_bases.clone();
+        for h in &http_infos {
+            let root = h.url.trim_end_matches('/').to_string();
+            if !rt_bases.contains(&root) {
+                rt_bases.push(root);
+            }
+        }
+        let mut rt_urls: Vec<String> = subdirs.iter().map(|d| d.url.clone()).collect();
+        if let Some(api) = &api_discovery_results {
+            for ep in &api.endpoints {
+                rt_urls.push(ep.url.clone());
+            }
+        }
+        rt_urls.retain(|u| !rt_bases.contains(u));
+
+        let rt_api_endpoints = api_discovery_results
+            .as_ref()
+            .map(|r| r.endpoints.clone())
+            .unwrap_or_default();
+
+        for suite in requested_suites {
+            let phase = format!("Red Team Operations — {}", suite.name());
+            shared.running(&phase);
+            shared.log(format!(
+                "executing red-team suite '{}' against {} endpoint(s)…",
+                suite.name(),
+                rt_bases.len() + rt_urls.len()
+            ));
+
+            let rt_opts = match suite {
+                modules::redteam::Suite::Sqli => modules::redteam::RedTeamOptions::sqli_only(),
+                modules::redteam::Suite::Xss => modules::redteam::RedTeamOptions::xss_only(),
+                modules::redteam::Suite::AccessControl => {
+                    modules::redteam::RedTeamOptions::access_control_only()
+                }
+                modules::redteam::Suite::Enumeration => {
+                    modules::redteam::RedTeamOptions::enumeration_only()
+                }
+                _ => modules::redteam::RedTeamOptions::default(),
+            };
+
+            // The scope gate is built from the *operator's* target, never
+            // from the hosts that recon happened to discover: a discovered
+            // host must not be able to widen the authorised perimeter.
+            let scope = std::sync::Arc::new(crate::scope::ScopePolicy::for_target_info(
+                &target,
+                opts.allow_pivot,
+            ));
+
+            let ctx = match modules::redteam::RedTeamContext::new(
+                rt_bases.clone(),
+                rt_urls.clone(),
+                rt_api_endpoints.clone(),
+                http_infos.clone(),
+                rt_opts,
+                scope,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    shared.failed(&phase, &e.to_string());
+                    continue;
+                }
+            };
+
+            let suite_results = modules::redteam::run_suite(&ctx, suite).await;
+
+            // Promote every red-team test into the primary findings list
+            // and the live finding feed.
+            for t in suite_results.all() {
+                let v = t.to_vuln();
+                shared.finding(
+                    t.severity,
+                    &t.category.to_ascii_lowercase().replace(' ', "_"),
+                    &format!("{} — {}", t.technique, t.target_url),
+                );
+                if !vulns
+                    .iter()
+                    .any(|existing| existing.title == v.title && existing.affected == v.affected)
+                {
+                    vulns.push(v);
+                }
+            }
+
+            // Accumulate into the run-level red-team results.
+            modules::redteam::merge_into_vulns(&suite_results, &mut vulns);
+            merge_redteam_results(&mut redteam_results, suite_results);
+
+            shared.done(
+                &phase,
+                &format!(
+                    "{} finding(s) — {} endpoints / {} parameters probed, {} requests",
+                    redteam_results.count(),
+                    redteam_results.endpoints_tested,
+                    redteam_results.parameters_tested,
+                    redteam_results.requests_issued
+                ),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Phase 14: SNMP
     // ------------------------------------------------------------------
     let mut snmp_res: Option<SnmpResults> = None;
@@ -1175,7 +1393,7 @@ async fn run_scan_inner(
         shared.log("probing UDP/161 with common community strings…");
         match modules::snmp::snmp_enum(ip, 161, opts.snmp_communities.clone()).await {
             Ok(s) => {
-                shared.finding(
+                shared.signal(
                     Severity::High,
                     "snmp",
                     &format!(
@@ -1216,7 +1434,7 @@ async fn run_scan_inner(
         match modules::ldap::ldap_enum(ip, 389).await {
             Ok(l) => {
                 if l.anonymous_bind {
-                    shared.finding(Severity::High, "ldap", "LDAP anonymous bind allowed");
+                    shared.signal(Severity::High, "ldap", "LDAP anonymous bind allowed");
                 }
                 shared.done(
                     "LDAP Enumeration",
@@ -1249,7 +1467,7 @@ async fn run_scan_inner(
         shared.running("NetBIOS / SMB Enumeration");
         match modules::netbios::nbns_query(ip, 137).await {
             Ok(nb) => {
-                shared.finding(
+                shared.signal(
                     Severity::Medium,
                     "netbios",
                     &format!(
@@ -1268,7 +1486,7 @@ async fn run_scan_inner(
         match modules::smb::smb_enum(ip).await {
             Ok(s) => {
                 if !s.shares.is_empty() {
-                    shared.finding(
+                    shared.signal(
                         Severity::Medium,
                         "smb",
                         &format!("{} SMB shares visible via null session", s.shares.len()),
@@ -1340,7 +1558,7 @@ async fn run_scan_inner(
                     for d in &ds {
                         hits += d.results.len();
                         if !d.results.is_empty() {
-                            shared.finding(
+                            shared.signal(
                                 Severity::Low,
                                 "osint",
                                 &format!("dork '{}' -> {} results", d.query, d.results.len()),
@@ -1372,7 +1590,6 @@ async fn run_scan_inner(
     // Phase 17: NightCrawler Follow-up (autonomous chaining)
     // ------------------------------------------------------------------
     let mut pivots: Vec<PivotData> = Vec::new();
-    let mut ai_report: Option<String> = None;
     let mut final_decisions: Vec<AiDecision> = ai_decisions.clone();
 
     if nv.is_some() && opts.enable_ai {
@@ -1381,7 +1598,6 @@ async fn run_scan_inner(
 
         let mut rounds = 0;
         let mut rescan_done = false;
-        let mut rescan_pending: Option<String> = None;
         'followup: loop {
             rounds += 1;
             let inter = assemble_results(&cve_refs, &results_cves, &webscan_results, &started, &shared, nv.as_ref().map(|c| c.model.clone()), &target,
@@ -1438,7 +1654,7 @@ async fn run_scan_inner(
                 })
                 .map(|s| s.to_string())
                 .collect();
-            shared.finding(
+            shared.signal(
                 Severity::Info,
                 "nc",
                 &format!("Follow-up plan: [{}] — {}", action_names.join(", "), plan.reason),
@@ -1486,7 +1702,7 @@ async fn run_scan_inner(
                         {
                             for d in found.drain(..) {
                                 if !subdirs.iter().any(|x| x.url == d.url) {
-                                    shared.finding(
+                                    shared.signal(
                                         Severity::Info,
                                         "web-path",
                                         &format!("{} ({} {}) [AI follow-up]", d.url, d.status, d.note),
@@ -1516,7 +1732,7 @@ async fn run_scan_inner(
                                 )
                                 .await
                                 {
-                                    shared.finding(
+                                    shared.signal(
                                         Severity::Info,
                                         "web-probe",
                                         &format!(
@@ -1559,8 +1775,23 @@ async fn run_scan_inner(
                                     shared.finding(
                                         Severity::Critical,
                                         "dns",
-                                        &format!("AXFR success on pivot domain {}", d),
+                                        &format!(
+                                            "AXFR success on pivot domain {} — {} records leaked",
+                                            d,
+                                            dr.axfr_records.len()
+                                        ),
                                     );
+                                    // Promote it into the register for the
+                                    // same reason as the primary domain: a
+                                    // Critical finding that exists only in
+                                    // the feed is not a finding.
+                                    if let Some(v) = axfr_vuln(&d, &dr) {
+                                        if !vulns.iter().any(|e| {
+                                            e.title == v.title && e.affected == v.affected
+                                        }) {
+                                            vulns.push(v);
+                                        }
+                                    }
                                 }
                                 pd.dns = Some(dr);
                             }
@@ -1606,7 +1837,7 @@ async fn run_scan_inner(
                                     .await
                                     .unwrap_or_default();
                                     for pr in more {
-                                        shared.finding(
+                                        shared.signal(
                                             Severity::Info,
                                             "port",
                                             &format!("NightCrawler rescan found {}/tcp {} — {}", pr.port, pr.service, pr.product.clone().unwrap_or_default()),
@@ -1675,7 +1906,6 @@ async fn run_scan_inner(
     // Phase 20 (NEW): Attack Path Generation
     // ------------------------------------------------------------------
     let mut attack_paths: Vec<AttackPath> = Vec::new();
-    let mut exploitation_recommendations: Vec<ExploitationRecommendation> = Vec::new();
     if nv.is_some() && opts.enable_ai {
         shared.running("Attack Path Generation");
         shared.thinking(true);
@@ -1704,19 +1934,69 @@ async fn run_scan_inner(
             if let Ok(Ok(paths)) = tokio::time::timeout(Duration::from_secs(300), crate::agent::generate_attack_paths(client, &attack_snap)).await {
                 attack_paths = paths;
                 shared.log(format!("Generated {} attack paths", attack_paths.len()));
-                for path in &attack_paths {
-                    shared.finding(
-                        path.severity,
-                        "attack-path",
-                        &format!("{} — {}", path.name, path.description),
-                    );
-                }
             }
+        }
+        // The doctrine requires attack paths as a core deliverable. When the
+        // AI is unavailable (offline / unauthorized / no model) fall back to
+        // the deterministic evidence-based generator so the report's
+        // interactive attack-path graphs are never empty.
+        if attack_paths.is_empty() {
+            attack_paths = crate::agent::deterministic_attack_paths(
+                &target,
+                &port_results,
+                &vulns,
+                &web_bases,
+            );
+            shared.log(format!(
+                "Generated {} deterministic evidence-based attack paths",
+                attack_paths.len()
+            ));
+        }
+        for path in &attack_paths {
+            shared.signal(
+                path.severity,
+                "attack-path",
+                &format!("{} — {}", path.name, path.description),
+            );
         }
         shared.thinking(false);
         shared.done("Attack Path Generation", &format!("{} paths", attack_paths.len()));
     } else {
-        shared.skipped("Attack Path Generation", "no model / agent offline");
+        // No model configured: still produce evidence-grounded intelligence.
+        shared.running("Attack Path Generation");
+        attack_paths = crate::agent::deterministic_attack_paths(
+            &target,
+            &port_results,
+            &vulns,
+            &web_bases,
+        );
+        shared.log(format!(
+            "Generated {} deterministic evidence-based attack paths (no model)",
+            attack_paths.len()
+        ));
+        for path in &attack_paths {
+            shared.signal(
+                path.severity,
+                "attack-path",
+                &format!("{} — {}", path.name, path.description),
+            );
+        }
+        shared.done("Attack Path Generation", &format!("{} paths", attack_paths.len()));
+    }
+
+    // Exploitation recommendations are a doctrine deliverable too — derive
+    // them from the collected evidence and the generated attack paths.
+    let exploitation_recommendations = crate::agent::deterministic_exploitation_recs(
+        &target,
+        &port_results,
+        &vulns,
+        &attack_paths,
+    );
+    if !exploitation_recommendations.is_empty() {
+        shared.done(
+            "Exploitation Recommendations",
+            &format!("{} recommendations", exploitation_recommendations.len()),
+        );
     }
 
     let mut results = assemble_results(&cve_refs, &results_cves, &webscan_results, &started, &shared, nv.as_ref().map(|c| c.model.clone()), &target,
@@ -1727,6 +2007,7 @@ async fn run_scan_inner(
     results.graph = graph;
     results.attack_paths = attack_paths;
     results.exploitation_recommendations = exploitation_recommendations;
+    results.redteam = redteam_results.clone();
 
     // ------------------------------------------------------------------
     // Phase 21: NightCrawler analysis & report (doctrine §9 format)
@@ -1762,12 +2043,37 @@ async fn run_scan_inner(
     // ------------------------------------------------------------------
     shared.running("Final Report");
     results.meta.finished_at = crate::util::now_string();
-    match crate::report::write_reports(&results, &opts.output_dir) {
+
+    // ------------------------------------------------------------------
+    // Attack hypothesis engine (doctrine §27.3 / §27.4).
+    //
+    // The hypotheses are derived from the evidence gathered so far and
+    // closed out against the red-team operation results. This must run
+    // *before* the report is written so the report can render them.
+    // ------------------------------------------------------------------
+    results.hypotheses = crate::modules::hypotheses::generate(&results);
+    if !results.hypotheses.is_empty() {
+        let confirmed = results
+            .hypotheses
+            .iter()
+            .filter(|h| h.status == crate::modules::hypotheses::STATUS_CONFIRMED)
+            .count();
+        let rejected = results
+            .hypotheses
+            .iter()
+            .filter(|h| h.status == crate::modules::hypotheses::STATUS_REJECTED)
+            .count();
+        shared.log(format!(
+            "Attack hypotheses: {} derived ({} confirmed, {} rejected, {} open/unverified)",
+            results.hypotheses.len(),
+            confirmed,
+            rejected,
+            results.hypotheses.len() - confirmed - rejected
+        ));
+    }
+
+    match crate::report::write_reports(&results, &opts.output_dir, Some(&shared)) {
         Ok(path) => {
-            shared.with(|s| {
-                s.report_path = Some(path.display().to_string());
-            });
-            crate::gui::set_report_path(path.display().to_string());
             shared.done("Final Report", &format!("saved to {}", path.display()));
         }
         Err(e) => {
@@ -1779,6 +2085,80 @@ async fn run_scan_inner(
         s.done = true;
     });
     Ok(results)
+}
+
+/// Build a findings-register entry for a successful DNS zone transfer.
+///
+/// A zone transfer that succeeds is one of the most complete information
+/// disclosures available: it hands the attacker the *entire* zone — every
+/// host, every service record, every subdomain that exists, including the
+/// internal ones that were never meant to be published. It is also one of
+/// the easiest to verify: the records come back in the response, so the
+/// confidence is CONFIRMED, never inferred.
+///
+/// Returns `None` when no transfer succeeded — a refused AXFR is a clean
+/// surface, not a finding.
+pub(crate) fn axfr_vuln(domain: &str, dr: &DnsResults) -> Option<VulnFinding> {
+    if !dr.axfr_success {
+        return None;
+    }
+    let sample: Vec<String> = dr
+        .axfr_records
+        .iter()
+        .take(5)
+        .map(|r| format!("{} {} {}", r.rtype, r.name, r.value))
+        .collect();
+    let servers = if dr.axfr_servers.is_empty() {
+        "the authoritative nameserver".to_string()
+    } else {
+        dr.axfr_servers.join(", ")
+    };
+    Some(VulnFinding {
+        title: format!(
+            "DNS zone transfer (AXFR) permitted — {} record(s) exposed",
+            dr.axfr_records.len()
+        ),
+        severity: Severity::Critical,
+        confidence: "CONFIRMED".to_string(),
+        cve: None,
+        affected: domain.to_string(),
+        evidence: format!(
+            "AXFR accepted by {} — {} record(s) returned. {}",
+            servers,
+            dr.axfr_records.len(),
+            if sample.is_empty() {
+                String::new()
+            } else {
+                format!("Sample of the leaked zone: {}.", sample.join("; "))
+            }
+        ),
+        description: format!(
+            "The authoritative nameserver for {} answered an AXFR request with the complete \
+             zone file. {} record(s) were returned, covering hostnames, mail and service \
+             records — and any internal names that were never meant to be published. The \
+             whole zone is now readable by anyone who can reach the nameserver on port 53.",
+            domain,
+            dr.axfr_records.len()
+        ),
+        reference: Some(
+            "RFC 5936 §4.2 / RFC 1035 §4.2.2 — AXFR must be restricted to legitimate \
+             secondary servers only"
+                .to_string(),
+        ),
+        exploit_available: Some(true),
+        exploit_sources: vec!["dig AXFR <domain> @<nameserver>".to_string()],
+        remediation_priority: Some(10),
+        next_steps: vec![
+            "Restrict AXFR to the legitimate secondary nameservers via an allow-transfer ACL \
+             (named.conf / BIND / PowerDNS)."
+                .to_string(),
+            "Ensure the nameserver refuses AXFR from the internet entirely."
+                .to_string(),
+            "Audit what the leaked zone revealed — internal hostnames become a reconnaissance \
+             map for the next stage of the attack chain."
+                .to_string(),
+        ],
+    })
 }
 
 /// Candidate domains the AI may pivot to: cert SANs + wildcard-level siblings
@@ -1857,8 +2237,62 @@ pub fn is_ip_literal(s: &str) -> bool {
     s.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
-fn assemble_results(
-    cve_refs: &[DorkResult],
+/// Merge a red-team suite result into the accumulated run-level results.
+///
+/// De-duplicates on `(technique, target_url, parameter)` so that running
+/// two overlapping suites does not multiply the same finding.
+fn merge_redteam_results(into: &mut RedTeamResults, from: RedTeamResults) {
+    fn merge(dst: &mut Vec<RedTeamTest>, src: Vec<RedTeamTest>) {
+        for t in src {
+            let dup = dst.iter().any(|existing| {
+                existing.technique == t.technique
+                    && existing.target_url == t.target_url
+                    && existing.parameter == t.parameter
+            });
+            if !dup {
+                dst.push(t);
+            }
+        }
+    }
+    merge(&mut into.sqli, from.sqli);
+    merge(&mut into.xss, from.xss);
+    merge(&mut into.access_control, from.access_control);
+    merge(&mut into.enumeration, from.enumeration);
+    merge(&mut into.injection, from.injection);
+    into.endpoints_tested = into.endpoints_tested.max(from.endpoints_tested);
+    into.parameters_tested = into.parameters_tested.max(from.parameters_tested);
+    into.requests_issued += from.requests_issued;
+    into.duration_secs += from.duration_secs;
+    if into.egress_profile.is_empty() {
+        into.egress_profile = from.egress_profile.clone();
+    }
+    for d in from.scope_denials {
+        if !into.scope_denials.contains(&d) {
+            into.scope_denials.push(d);
+        }
+    }
+    for (host, sent) in from.egress_hosts {
+        match into.egress_hosts.iter_mut().find(|(h, _)| *h == host) {
+            Some(slot) => slot.1 = slot.1.max(sent),
+            None => into.egress_hosts.push((host, sent)),
+        }
+    }
+    // The coverage ledger is additive: every (surface, risk class) pair
+    // recorded by one suite must survive the merge into the run-level
+    // results.
+    for e in from.coverage {
+        let dup = into.coverage.iter().any(|existing| {
+            existing.surface == e.surface
+                && existing.risk_area == e.risk_area
+                && existing.outcome == e.outcome
+        });
+        if !dup {
+            into.coverage.push(e);
+        }
+    }
+}
+
+fn assemble_results(    cve_refs: &[DorkResult],
     cves: &[CveEntry],
     webscan: &[WebScanResult],
     started: &Instant,
@@ -1941,6 +2375,12 @@ fn assemble_results(
         api_endpoints: api_endpoints.to_vec(),
         attack_paths: attack_paths.to_vec(),
         exploitation_recommendations: exploitation_recommendations.to_vec(),
+        redteam: Default::default(),
+        hypotheses: Vec::new(),
+        coverage: Vec::new(),
+        scope_denials: Vec::new(),
+        egress_profile: String::new(),
+        egress_hosts: Vec::new(),
     }
 }
 
@@ -1955,5 +2395,92 @@ mod send_tests {
         let cfg = crate::config::Config::default();
         let shared = crate::state::SharedState::new("t".into());
         assert_send(super::run_scan("t", &opts, &cfg, shared, None));
+    }
+}
+
+#[cfg(test)]
+mod axfr_tests {
+    use crate::types::{DnsRecord, DnsResults, Severity};
+
+    fn dns_with(axfr: bool) -> DnsResults {
+        DnsResults {
+            records: vec![DnsRecord {
+                rtype: "A".into(),
+                name: "www.example.com".into(),
+                value: "203.0.113.10".into(),
+                ttl: Some(300),
+            }],
+            axfr_servers: vec!["ns1.example.com".into()],
+            axfr_records: if axfr {
+                vec![
+                    DnsRecord {
+                        rtype: "A".into(),
+                        name: "www.example.com".into(),
+                        value: "203.0.113.10".into(),
+                        ttl: Some(300),
+                    },
+                    DnsRecord {
+                        rtype: "A".into(),
+                        name: "internal-build.example.com".into(),
+                        value: "10.0.0.7".into(),
+                        ttl: Some(300),
+                    },
+                ]
+            } else {
+                vec![]
+            },
+            axfr_success: axfr,
+            axfr_note: if axfr {
+                "AXFR accepted".into()
+            } else {
+                "refused on all NS".into()
+            },
+            wildcard: Some("*.example.com".into()),
+            resolver_note: String::new(),
+        }
+    }
+
+    /// A successful zone transfer is a Critical, CONFIRMED finding.
+    ///
+    /// It used to live only in the live feed, so the operator's report — the
+    /// actual deliverable — omitted the most complete information disclosure
+    /// the engagement could have produced.
+    #[test]
+    fn a_successful_axfr_becomes_a_critical_confirmed_finding() {
+        let v = super::axfr_vuln("example.com", &dns_with(true))
+            .expect("a successful AXFR must produce a finding");
+        assert_eq!(v.severity, Severity::Critical);
+        assert_eq!(v.confidence, "CONFIRMED");
+        assert_eq!(v.affected, "example.com");
+        assert!(v.evidence.contains("ns1.example.com"), "evidence names the server");
+        assert!(
+            v.evidence.contains("2 record(s) returned"),
+            "evidence states the measured impact: {}",
+            v.evidence
+        );
+        assert!(
+            v.evidence.contains("internal-build.example.com"),
+            "evidence quotes a leaked record: {}",
+            v.evidence
+        );
+        assert_eq!(v.remediation_priority, Some(10));
+        assert!(!v.next_steps.is_empty());
+    }
+
+    /// A refused zone transfer is a clean surface, not a finding.
+    #[test]
+    fn a_refused_axfr_produces_no_finding() {
+        assert!(super::axfr_vuln("example.com", &dns_with(false)).is_none());
+    }
+
+    /// The finding must carry a reproduction command.
+    #[test]
+    fn the_axfr_finding_is_reproducible() {
+        let v = super::axfr_vuln("example.com", &dns_with(true)).unwrap();
+        assert!(
+            v.exploit_sources.iter().any(|s| s.contains("dig AXFR")),
+            "the finding must cite the exact command that proves it: {:?}",
+            v.exploit_sources
+        );
     }
 }

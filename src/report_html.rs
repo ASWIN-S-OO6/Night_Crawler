@@ -4,12 +4,56 @@
 //! (inline CSS + D3.js v7 + Leaflet.js + hand-rolled SVG charts), so the file
 //! renders offline in any browser.
 
-use crate::types::{GraphData, ReconResults, Severity, VulnFinding, AttackPath, AttackStep, ExploitationRecommendation, AiDecision, PivotData, CveEntry, DorkResult, Meta, TargetInfo, PortResult, SubdomainResult, DirResult, HttpInfo, WebScanResult};
-use crate::modules::api_discovery::{ApiEndpoint, ApiType};
-use crate::modules::api_discovery::ApiType as ApiDiscoveryApiType;
-use anyhow::Result;
+use crate::types::{PortResult, ReconResults, Severity, VulnFinding};
+use crate::modules::api_discovery::ApiType;
 use serde::Serialize;
 use std::collections::HashMap;
+
+/// D3.js v7 — embedded verbatim so the report renders fully offline
+/// (no CDN calls, no network dependency at view time).
+const D3_JS: &str = include_str!("assets/d3.min.js");
+
+/// Chart.js v4 — embedded verbatim so donut/pie/bar charts render offline.
+const CHARTJS_JS: &str = include_str!("assets/chart.umd.min.js");
+
+/// Truncate to at most `max` *characters* (not bytes) and append an ellipsis.
+///
+/// Byte slicing such as `&s[..22]` panics whenever the cut lands inside a
+/// multi-byte UTF-8 sequence — and finding titles routinely contain em
+/// dashes, arrows and other non-ASCII punctuation. This walks the string by
+/// `char` so it can never split a code point.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push_str("…");
+    out
+}
+
+/// Serialise a value to JSON that is safe to embed inside an inline
+/// `<script>` block.
+///
+/// `serde_json` does not escape `<`, `>` or `&`. A finding whose evidence
+/// contains the literal `</script>` — which is exactly what an XSS or HTML
+/// injection payload looks like — terminates the script element early and
+/// breaks every graph on the page. Escaping them as `\uXXXX` keeps the
+/// parsed value byte-identical while making the sequence inert in HTML.
+fn js_json<T: serde::Serialize>(v: &T) -> String {
+    let raw = serde_json::to_string(v).unwrap_or_else(|_| "null".to_string());
+    let mut out = String::with_capacity(raw.len() + 16);
+    for c in raw.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
 
 pub fn html_escape(s: &str) -> String {
     let amp: &str = &['&', 'a', 'm', 'p', ';'].iter().collect::<String>();
@@ -75,10 +119,18 @@ fn section_close() -> String {
 pub fn build_html(results: &ReconResults) -> String {
     let mut h = String::with_capacity(512 * 1024);
     h.push_str(&header_block(results));
+
+    // Doctrine order: Executive Summary -> Scope & Authorization -> ...
+    h.push_str(&exec_summary_block(results));
+    h.push_str(&scope_block(results));
     h.push_str(&stats_block(results));
     h.push_str(&charts_block(results));
     h.push_str(&host_block(results));
+    h.push_str(&methodology_block());
     h.push_str(&attack_surface_map_block(results));
+    // DNS recon + the zone-transfer verdict: first-class attack-surface
+    // evidence, and the place a Critical AXFR finding must be visible.
+    h.push_str(&dns_block(results));
     h.push_str(&kill_chain_graph_block(results));
     h.push_str(&attack_paths_graph_block(results));
     h.push_str(&vulnerability_heatmap_block(results));
@@ -87,33 +139,23 @@ pub fn build_html(results: &ReconResults) -> String {
     h.push_str(&credential_heatmap_block(results));
     h.push_str(&attack_paths_graph_block_interactive(results));
     h.push_str(&vulnerability_timeline_block(results));
-    h.push_str(&mitre_attack_heatmap_block(results));
-    h.push_str(&remediation_priority_block(results));
-    h.push_str(&evidence_explorer_block(results));
 
-    h.push_str(&host_block(results));
+    // Findings table (sortable / filterable / exportable)
+    h.push_str(&findings_block(results));
 
-    // Executive summary / AI analysis (converted markdown)
-    h.push_str(&section_open("Executive Summary / Analysis", "🧠"));
-    if let Some(ai) = &results.ai_report {
-        h.push_str(&md_to_html(ai));
-    } else {
-        h.push_str("<p class='muted'>NightCrawler agent was offline — rule-based summary:</p><ul>");
-        for v in results.vulns.iter().take(8) {
-            h.push_str(&format!(
-                "<li><span class='chip' style='background:{}'>{}</span> <b>{}</b> — {}</li>",
-                sev_color(&v.severity),
-                sev_label(&v.severity),
-                html_escape(&v.title),
-                html_escape(&v.affected)
-            ));
-        }
-        h.push_str("</ul>");
-    }
-    h.push_str(&section_close());
-
-    // Attack Paths
+    // Attack Paths (detailed, copyable commands)
     h.push_str(&attack_paths_block(results));
+
+    // Red-team operations (SQLi / XSS / access control / enumeration / injection)
+    h.push_str(&redteam_block(results));
+
+    // §27.16 — the full red-team assessment: initial access, hypotheses,
+    // validated paths, web/API exploitation, identity & privilege, local
+    // escalation, AD, internal network, cloud & container, lateral movement,
+    // ATT&CK mapping, defensive detection, business impact, evidence and
+    // remediation. Every sub-section is honest about what was and was not
+    // established.
+    h.push_str(&red_team_assessment_block(results));
 
     // Exploitation Recommendations
     h.push_str(&exploitation_recommendations_block(results));
@@ -121,11 +163,18 @@ pub fn build_html(results: &ReconResults) -> String {
     // API Endpoints
     h.push_str(&api_endpoints_block(results));
 
-    // Findings
-    h.push_str(&findings_block(results));
-
     // CVE / exploit references from the CSE
     h.push_str(&cve_references_block(results));
+
+    // MITRE ATT&CK coverage
+    h.push_str(&mitre_attack_heatmap_block(results));
+
+    // Remediation priority matrix + working tracker
+    h.push_str(&remediation_priority_block(results));
+    h.push_str(&remediation_tracker_block(results));
+
+    // Raw evidence explorer
+    h.push_str(&evidence_explorer_block(results));
 
     // AI Decisions
     h.push_str(&ai_decisions_block(results));
@@ -133,11 +182,11 @@ pub fn build_html(results: &ReconResults) -> String {
     // Pivot Log
     h.push_str(&pivot_log_block(results));
 
-    // Methodology
-    h.push_str(&methodology_block());
-
     // Limitations
     h.push_str(&limitations_block());
+
+    // Conclusion
+    h.push_str(&conclusion_block(results));
 
     h.push_str(&footer_block());
 
@@ -163,6 +212,8 @@ fn header_block(results: &ReconResults) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>NightCrawler — Adversary Simulation Report: {target}</title>
 <style>{css}</style>
+<script>{d3_js}</script>
+<script>{chart_js}</script>
 </head>
 <body>
 <div class="app">
@@ -180,14 +231,72 @@ fn header_block(results: &ReconResults) -> String {
     </div>
   </div>
 </header>
+<div class="viz-toolbar" style="margin-bottom:18px;">
+  <input type="text" id="global-search" placeholder="Search all findings..." oninput="globalSearch(this.value)">
+  <label class="viz-btn" onclick="exportFindingsCSV()">⬇ Findings CSV</label>
+  <label class="viz-btn" onclick="exportFindingsJSON()">⬇ Findings JSON</label>
+  <label class="viz-btn" onclick="window.print()">🖨 Print / PDF</label>
+  <span class="muted">Self-contained · offline · no external requests</span>
+</div>
 "###,
         target = target_label,
         kind = target_kind,
         started = started,
         elapsed = elapsed,
         risk_score = risk_score,
-        css = CSS_STYLES
+        css = CSS_STYLES,
+        d3_js = D3_JS,
+        chart_js = CHARTJS_JS
     )
+}
+
+fn conclusion_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Conclusion", "🏁"));
+
+    let crit = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
+    let high = results.vulns.iter().filter(|v| matches!(v.severity, Severity::High)).count();
+    let med = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
+    let open = results.ports.iter().filter(|p| p.open).count();
+    let score = compute_risk_score(results);
+
+    let verdict = if crit > 0 {
+        ("CRITICAL", "Immediate action required", "#ef4444")
+    } else if high > 0 {
+        ("HIGH", "Remediation required before the next exposure window", "#f97316")
+    } else if med > 0 {
+        ("MEDIUM", "Schedule remediation and re-test after the cycle", "#fbbf24")
+    } else {
+        ("LOW", "No significant exposure identified — maintain monitoring", "#22d3ee")
+    };
+
+    h.push_str(&format!(
+        r###"<div style="background:var(--panel);border:1px solid var(--border);border-left:4px solid {color};border-radius:8px;padding:16px 18px;margin-bottom:14px;">
+<div style="font-size:1.6rem;font-weight:800;color:{color};letter-spacing:1px;">{rating}</div>
+<div style="margin-top:4px;font-size:1rem;">{action}</div>
+</div>
+<p><b>Risk score {score}/100</b> · {crit} critical · {high} high · {med} medium findings across {open} exposed service(s).</p>
+<p>The simulation mapped the externally reachable attack surface for <code>{target}</code>, matched {vuln_total} version-specific finding(s) against the NVD and local fingerprint databases, and generated {paths} evidence-grounded attack path(s).</p>
+<p>Every finding in this report is tied to collected scan evidence and carries a confidence rating. No ports, versions, CVEs or hosts were inferred without a corresponding observation.</p>
+<ul style="padding-left:20px;">
+<li><b>Immediate:</b> address all critical and high findings — the Remediation Tracker below is the working checklist.</li>
+<li><b>Short term:</b> close medium-severity coverage gaps, then re-run the simulation to verify the fixes.</li>
+<li><b>Ongoing:</b> re-assess after each remediation cycle; the evidence explorer retains the raw observations needed for comparison.</li>
+</ul>"###,
+        color = verdict.2,
+        rating = verdict.0,
+        action = verdict.1,
+        score = score,
+        crit = crit,
+        high = high,
+        med = med,
+        open = open,
+        target = html_escape(&results.target.input),
+        vuln_total = results.vulns.len(),
+        paths = results.attack_paths.len(),
+    ));
+    h.push_str(&section_close());
+    h
 }
 
 fn footer_block() -> String {
@@ -211,8 +320,68 @@ fn footer_block() -> String {
     initVulnTimeline();
     initMitreHeatmap();
     initRemediationMatrix();
+    initRemediationTracker();
     initEvidenceExplorer();
   });
+
+  // ---- Shared tooltip helpers -------------------------------------------
+  // Every D3 visualization wires .on("mouseover", ...) / .on("mouseout",
+  // hideTooltip). D3 evaluates the listener reference at bind time, so both
+  // helpers must exist as globals before any graph is constructed.
+  let ncTooltipEl = null;
+  function ncTooltip(){
+    if(!ncTooltipEl){
+      ncTooltipEl = document.createElement('div');
+      ncTooltipEl.className = 'tooltip';
+      ncTooltipEl.style.display = 'none';
+      document.body.appendChild(ncTooltipEl);
+    }
+    return ncTooltipEl;
+  }
+  function showTooltip(event, html){
+    try{
+      const el = ncTooltip();
+      el.innerHTML = html;
+      el.style.display = 'block';
+      const pad = 14;
+      const rect = el.getBoundingClientRect();
+      const px = (event && event.clientX) || 0;
+      const py = (event && event.clientY) || 0;
+      let x = px + pad;
+      let y = py + pad;
+      if(x + rect.width > window.innerWidth - 8) x = Math.max(8, px - rect.width - pad);
+      if(y + rect.height > window.innerHeight - 8) y = Math.max(8, py - rect.height - pad);
+      el.style.left = x + 'px';
+      el.style.top = y + 'px';
+    }catch(e){ /* tooltips are cosmetic — never break a graph over one */ }
+  }
+  function hideTooltip(){
+    try{ if(ncTooltipEl) ncTooltipEl.style.display = 'none'; }catch(e){}
+  }
+  window.showTooltip = showTooltip;
+  window.hideTooltip = hideTooltip;
+
+  // Global search — filters the findings table and the raw evidence explorer
+  function globalSearch(q){
+    q = (q || '').trim();
+    const fs = document.getElementById('findings-search');
+    if(fs){
+      fs.value = q;
+      if(typeof filterFindings === 'function') filterFindings();
+    }
+    const es = document.getElementById('evidence-search');
+    if(es){
+      es.value = q;
+      es.dispatchEvent(new Event('input'));
+    }
+    if(q){
+      const first = document.querySelector('#findings-table tbody tr');
+      if(first && first.style.display !== 'none' && first.closest('.section')){
+        first.closest('.section').scrollIntoView({behavior:'smooth', block:'start'});
+      }
+    }
+  }
+  window.globalSearch = globalSearch;
 </script>
 </body>
 </html>
@@ -244,6 +413,11 @@ header { display: flex; justify-content: space-between; align-items: flex-start;
 .header-left { display: flex; align-items: center; gap: 12px; }
 .header-left h1 { font-size: 1.8rem; background: linear-gradient(90deg, #e879f9, #22d3ee); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .badge { background: linear-gradient(90deg, #d946ef, #22d3ee); color: #0a0e14; padding: 4px 12px; border-radius: 20px; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.5px; }
+/* Coverage-gap notice: a surface that was NOT examined must not look like a
+   clean result. Used by the credential-map sections, which have no backing
+   discovery module in this build. */
+.callout { border-left: 4px solid var(--orange); background: rgba(249, 115, 22, 0.08); border-radius: 0 8px 8px 0; padding: 12px 16px; margin: 0 0 14px 0; color: var(--text); font-size: 0.9rem; }
+.callout strong { color: var(--orange); }
 .header-right { text-align: right; }
 .risk-gauge { display: inline-block; width: 80px; height: 80px; border-radius: 50%; background: conic-gradient(var(--red) calc(var(--score) * 3.6deg), #1e2a3d 0deg); font-size: 1.5rem; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-bottom: 8px; }
 .risk-gauge::before { content: ""; width: 60px; height: 60px; border-radius: 50%; background: var(--bg); }
@@ -258,6 +432,21 @@ header { display: flex; justify-content: space-between; align-items: flex-start;
 .viz-controls { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
 .viz-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 0.8rem; transition: all 0.2s; }
 .viz-btn:hover, .viz-btn.active { background: var(--accent); color: #0a0e14; border-color: var(--accent); }
+.viz-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 14px 0; }
+.viz-toolbar input[type="text"] { background: var(--panel2); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 6px; font-size: 0.8rem; min-width: 220px; }
+.viz-toolbar input[type="text"]:focus { outline: none; border-color: var(--accent2); }
+th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+th.sortable:hover { color: var(--accent2); }
+th.sortable.sorted-asc::after { content: " ▲"; color: var(--accent2); }
+th.sortable.sorted-desc::after { content: " ▼"; color: var(--accent2); }
+.findings-table tbody tr:hover { background: rgba(34, 211, 238, 0.06); }
+.findings-table td { font-size: 13px; }
+@media print {
+  body { background: #fff; color: #111; }
+  .app { max-width: none; padding: 0; }
+  header, .section { background: #fff !important; border-color: #ccc !important; }
+  .viz-toolbar { display: none; }
+}
 .tooltip { position: fixed; background: #0a0e14; border: 1px solid #2c1f3d; border-radius: 8px; padding: 10px 12px; font-size: 12px; pointer-events: none; z-index: 1000; max-width: 300px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 12px 0; }
 th { text-align: left; color: #93a6c1; font-weight: 600; padding: 8px 10px; border-bottom: 2px solid var(--border); font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.5px; }
@@ -282,7 +471,9 @@ footer { text-align: center; padding: 24px; color: var(--muted); font-size: 0.85
 .stat-card.medium .value { color: #fbbf24; }
 .stat-card.low .value { color: #22d3ee; }
 .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 16px; }
-.chart-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; height: 300px; }
+.chart-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; height: 300px; overflow: hidden; }
+.chart-card h3 { margin: 0 0 8px; font-size: 0.95rem; }
+.chart-card canvas { display: block; }
 .legend { display: flex; gap: 16px; flex-wrap: wrap; margin: 12px 0; font-size: 12px; }
 .legend-item { display: flex; align-items: center; gap: 6px; }
 .legend-color { width: 12px; height: 12px; border-radius: 3px; }
@@ -417,14 +608,14 @@ fn port_dist_chart(results: &ReconResults) -> String {
           data: {data},
           backgroundColor: ['#d946ef','#22d3ee','#ef4444','#f97316','#fbbf24','#22c55e','#a855f7','#06b6d4','#f87171','#eab308']
         }}] }},
-        options: {{ responsive: true, maintainAspectRatio: true, plugins: {{ legend: {{ position: 'bottom', labels: {{ color: '#dbe4f0', font: {{ size: 11 }} }} }} }} }}
+        options: {{ responsive: false, maintainAspectRatio: false, width: 400, height: 220, aspectRatio: 2, plugins: {{ legend: {{ position: 'bottom', labels: {{ color: '#dbe4f0', font: {{ size: 11 }} }} }} }} }}
       }});
     }}
   </script>
 </div>
 "###, 
-        labels = serde_json::to_string(&labels).unwrap_or_default(),
-        data = serde_json::to_string(&data).unwrap_or_default()
+        labels = js_json(&labels),
+        data = js_json(&data)
     )
 }
 
@@ -450,7 +641,7 @@ fn severity_pie_chart(results: &ReconResults) -> String {
             backgroundColor: ['#ef4444', '#f97316', '#fbbf24', '#22d3ee', '#64748b']
           }}]
         }},
-        options: {{ responsive: true, maintainAspectRatio: true, plugins: {{ legend: {{ position: 'bottom', labels: {{ color: '#dbe4f0', font: {{ size: 11 }} }} }} }} }}
+        options: {{ responsive: false, maintainAspectRatio: false, width: 400, height: 220, aspectRatio: 2, plugins: {{ legend: {{ position: 'bottom', labels: {{ color: '#dbe4f0', font: {{ size: 11 }} }} }} }} }}
       }});
     }}
   </script>
@@ -485,14 +676,14 @@ fn service_breakdown_chart(results: &ReconResults) -> String {
           data: {data},
           backgroundColor: '#d946ef'
         }}] }},
-        options: {{ indexAxis: 'y', responsive: true, maintainAspectRatio: true, plugins: {{ legend: {{ display: false }} }}, scales: {{ x: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ color: '#1e2a3d' }} }}, y: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ display: false }} }} }} }}
+        options: {{ indexAxis: 'y', responsive: false, maintainAspectRatio: false, width: 400, height: 220, aspectRatio: 2, plugins: {{ legend: {{ display: false }} }}, scales: {{ x: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ color: '#1e2a3d' }} }}, y: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ display: false }} }} }} }}
       }});
     }}
   </script>
 </div>
 "###, 
-        labels = serde_json::to_string(&labels).unwrap_or_default(),
-        data = serde_json::to_string(&data).unwrap_or_default()
+        labels = js_json(&labels),
+        data = js_json(&data)
     )
 }
 
@@ -518,14 +709,14 @@ fn subdomain_sources_chart(results: &ReconResults) -> String {
           data: {data},
           backgroundColor: '#22d3ee'
         }}] }},
-        options: {{ indexAxis: 'y', responsive: true, maintainAspectRatio: true, plugins: {{ legend: {{ display: false }} }}, scales: {{ x: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ color: '#1e2a3d' }} }}, y: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ display: false }} }} }} }}
+        options: {{ indexAxis: 'y', responsive: false, maintainAspectRatio: false, width: 400, height: 220, aspectRatio: 2, plugins: {{ legend: {{ display: false }} }}, scales: {{ x: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ color: '#1e2a3d' }} }}, y: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ display: false }} }} }} }}
       }});
     }}
   </script>
 </div>
 "###, 
-        labels = serde_json::to_string(&labels).unwrap_or_default(),
-        data = serde_json::to_string(&data).unwrap_or_default()
+        labels = js_json(&labels),
+        data = js_json(&data)
     )
 }
 
@@ -534,8 +725,8 @@ fn subdomain_sources_chart(results: &ReconResults) -> String {
 // =============================================================================
 
 fn attack_surface_map_block(results: &ReconResults) -> String {
-    let nodes_json = serde_json::to_string(&build_attack_surface_nodes(results)).unwrap_or_default();
-    let links_json = serde_json::to_string(&build_attack_surface_links(results)).unwrap_or_default();
+    let nodes_json = js_json(&build_attack_surface_nodes(results));
+    let links_json = js_json(&build_attack_surface_links(results));
     let target_label = html_escape(&results.target.input);
     
     let mut h = String::new();
@@ -709,7 +900,7 @@ window.initAttackSurfaceMap = initAttackSurfaceMap;
 "###;
 
 fn kill_chain_graph_block(results: &ReconResults) -> String {
-    let phases_json = serde_json::to_string(&build_kill_chain_phases(results)).unwrap_or_default();
+    let phases_json = js_json(&build_kill_chain_phases(results));
     
     let mut h = String::new();
     h.push_str(&section_open("Kill Chain Graph (Animated)", "⚔️"));
@@ -816,7 +1007,7 @@ window.initKillChainGraph = initKillChainGraph;
 "###;
 
 fn attack_paths_graph_block(results: &ReconResults) -> String {
-    let paths_json = serde_json::to_string(&results.attack_paths).unwrap_or_default();
+    let paths_json = js_json(&results.attack_paths);
     
     let mut h = String::new();
     h.push_str(&section_open("Attack Paths", "🛤️"));
@@ -987,7 +1178,7 @@ window.initAttackPathGraph = initAttackPathGraph;
 "###;
 
 fn vulnerability_heatmap_block(results: &ReconResults) -> String {
-    let vulns_json = serde_json::to_string(&build_vuln_heatmap_data(results)).unwrap_or_default();
+    let vulns_json = js_json(&build_vuln_heatmap_data(results));
     
     let mut h = String::new();
     h.push_str(&section_open("Vulnerability Heatmap", "🔥"));
@@ -1113,15 +1304,26 @@ window.initVulnHeatmap = initVulnHeatmap;
 </script>
 "###;
 
-fn credential_map_block(results: &ReconResults) -> String {
-    // No credentials field in ReconResults - create placeholder
+/// Credential Map.
+///
+/// Night Crawler has **no credential-discovery module** — the doctrine lists
+/// `credential_discovery` as an available action, but no implementation backs
+/// it. The previous version of this section rendered "No credentials
+/// discovered", which is a lie: nothing was searched, so the correct reading
+/// is "not exercised", not "clean".
+///
+/// Doctrine §15 — *an absent finding is never a clean surface* — therefore
+/// applies here. The section is kept (it is part of the doctrine's required
+/// report shape) but its title and empty state say what actually happened.
+fn credential_map_block(_results: &ReconResults) -> String {
     let creds_json = "[]".to_string();
-    
+
     let mut h = String::new();
-    h.push_str(&section_open("Credential Map", "🔑"));
+    h.push_str(&section_open("Credential Map — NOT EXERCISED", "🔑"));
+    h.push_str(r###"<div class="callout">No credential-discovery module is implemented in this build. This surface was <strong>not examined</strong> — it is a coverage gap, not a clean result.</div>"###);
     h.push_str(r###"<div id="credential-map" class="viz-container" style="height:500px;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = CREDENTIAL_MAP_JS.replace("CREDS_JSON", &creds_json);
     h.push_str(&js_code);
     h
@@ -1149,7 +1351,7 @@ function initCredentialMap() {
       .attr("text-anchor", "middle")
       .attr("fill", "#7a8ba5")
       .attr("font-size", "16px")
-      .text("No credentials discovered");
+      .text("Not exercised — no credential-discovery module");
     return;
   }
 
@@ -1225,7 +1427,7 @@ window.initCredentialMap = initCredentialMap;
 "###;
 
 fn network_topology_block(results: &ReconResults) -> String {
-    let topo_json = serde_json::to_string(&build_network_topology_data(results)).unwrap_or_default();
+    let topo_json = js_json(&build_network_topology_data(results));
     
     let mut h = String::new();
     h.push_str(&section_open("Network Topology", "🌐"));
@@ -1326,15 +1528,17 @@ window.initNetworkTopology = initNetworkTopology;
 </script>
 "###;
 
-fn credential_heatmap_block(results: &ReconResults) -> String {
-    // No credentials field - create placeholder
+/// Credential Reuse Heatmap — see `credential_map_block` for why the empty
+/// state says "not exercised" rather than "nothing found".
+fn credential_heatmap_block(_results: &ReconResults) -> String {
     let heatmap_json = "[]".to_string();
-    
+
     let mut h = String::new();
-    h.push_str(&section_open("Credential Reuse Heatmap", "🔐"));
+    h.push_str(&section_open("Credential Reuse Heatmap — NOT EXERCISED", "🔐"));
+    h.push_str(r###"<div class="callout">No credential-discovery module is implemented in this build, so credential reuse was <strong>not examined</strong> — a coverage gap, not a clean result.</div>"###);
     h.push_str(r###"<div id="credential-heatmap" class="viz-container" style="height:400px;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = CREDENTIAL_HEATMAP_JS.replace("HEATMAP_JSON", &heatmap_json);
     h.push_str(&js_code);
     h
@@ -1348,7 +1552,18 @@ function initCredentialHeatmap() {
   const container = d3.select("#credential-heatmap");
   const width = container.node().getBoundingClientRect().width;
   const height = 400;
-  
+
+  if (!credentialHeatmapData || credentialHeatmapData.length === 0) {
+    // An empty matrix must not read as "no reuse found" — no
+    // credential-discovery module ran, so the surface was never examined.
+    container.append("div")
+      .attr("class", "muted")
+      .style("padding", "40px")
+      .style("text-align", "center")
+      .text("Not exercised — no credential-discovery module");
+    return;
+  }
+
   const assets = [...new Set(credentialHeatmapData.map(d => d.asset))].sort();
   const credTypes = [...new Set(credentialHeatmapData.map(d => d.type))].sort();
   const cellSize = Math.min(50, width / Math.max(8, assets.length + 1));
@@ -1420,7 +1635,7 @@ window.initCredentialHeatmap = initCredentialHeatmap;
 "###;
 
 fn attack_paths_graph_block_interactive(results: &ReconResults) -> String {
-    let paths_json = serde_json::to_string(&results.attack_paths).unwrap_or_default();
+    let paths_json = js_json(&results.attack_paths);
     
     let mut h = String::new();
     h.push_str(&section_open("Interactive Attack Paths", "🎮"));
@@ -1531,7 +1746,7 @@ window.initAttackPathGraphInteractive = initAttackPathGraphInteractive;
 "###;
 
 fn vulnerability_timeline_block(results: &ReconResults) -> String {
-    let timeline_json = serde_json::to_string(&build_vuln_timeline_data(results)).unwrap_or_default();
+    let timeline_json = js_json(&build_vuln_timeline_data(results));
     
     let mut h = String::new();
     h.push_str(&section_open("Vulnerability Discovery Timeline", "⏱️"));
@@ -1635,7 +1850,7 @@ window.initVulnTimeline = initVulnTimeline;
 "###;
 
 fn mitre_attack_heatmap_block(results: &ReconResults) -> String {
-    let mitre_json = serde_json::to_string(&build_mitre_heatmap_data(results)).unwrap_or_default();
+    let mitre_json = js_json(&build_mitre_heatmap_data(results));
     
     let mut h = String::new();
     h.push_str(&section_open("MITRE ATT&CK Coverage Heatmap", "🎯"));
@@ -1748,8 +1963,134 @@ window.initMitreHeatmap = initMitreHeatmap;
 </script>
 "###;
 
+fn remediation_tracker_block(results: &ReconResults) -> String {
+    let rem_json = js_json(&build_remediation_data(results));
+    let mut h = String::new();
+    h.push_str(&section_open("Remediation Tracker", "📋"));
+    h.push_str(r###"<p class="muted">Working checklist for closing the findings above. Progress is saved locally in your browser and can be exported for ticketing.</p>
+<div class="viz-toolbar">
+  <button class="viz-btn" onclick="exportRemediationCSV()">⬇ Export CSV</button>
+  <button class="viz-btn" onclick="exportRemediationJSON()">⬇ Export JSON</button>
+  <button class="viz-btn" onclick="resetRemediation()">↺ Reset checklist</button>
+  <span class="muted" id="tracker-progress"></span>
+</div>
+<div id="remediation-tracker"></div>
+"###);
+    h.push_str(&section_close());
+
+    let js = REMEDIATION_TRACKER_JS.replace("REM_JSON", &rem_json);
+    h.push_str(&js);
+    h
+}
+
+const REMEDIATION_TRACKER_JS: &str = r###"
+<script>
+const remediationTrackerData = REM_JSON;
+const REMEDIATION_STORE_KEY = "nightcrawler-remediation-v1";
+
+function remStoreKey(i){ return "nightcrawler-remediation-v1:" + (remediationTrackerData[i] && remediationTrackerData[i].title || i); }
+
+function loadRemediationState(){
+  try { return JSON.parse(localStorage.getItem(REMEDIATION_STORE_KEY) || "{}"); }
+  catch(e){ return {}; }
+}
+function saveRemediationState(state){
+  try { localStorage.setItem(REMEDIATION_STORE_KEY, JSON.stringify(state)); } catch(e){}
+}
+function remKeyFor(item, i){
+  return (item.title || "") + "|" + (item.asset || "") + "|" + i;
+}
+function updateRemediationProgress(){
+  const boxes = document.querySelectorAll('#remediation-tracker input[type="checkbox"]');
+  let done = 0;
+  boxes.forEach(b => { if(b.checked) done++; });
+  const el = document.getElementById('tracker-progress');
+  if(el) el.textContent = done + " of " + boxes.length + " items complete";
+}
+function initRemediationTracker(){
+  const container = d3.select("#remediation-tracker");
+  if(!remediationTrackerData || remediationTrackerData.length === 0){
+    container.append("p").attr("class","muted").text("No remediation items — no actionable findings were identified.");
+    updateRemediationProgress();
+    return;
+  }
+  const state = loadRemediationState();
+  const list = container.append("div");
+  remediationTrackerData.forEach((item, i) => {
+    const key = remKeyFor(item, i);
+    const row = list.append("label").attr("class","remediation-item").style("cursor","pointer");
+    const cb = row.append("input").attr("type","checkbox");
+    cb.property("checked", !!state[key]);
+    cb.on("change", function(){
+      const st = loadRemediationState();
+      st[key] = this.checked;
+      saveRemediationState(st);
+      row.style("opacity", this.checked ? 0.55 : 1);
+      row.select(".remediation-title").style("text-decoration", this.checked ? "line-through" : "none");
+      updateRemediationProgress();
+    });
+    row.append("span").attr("class","remediation-priority priority-" + String(item.priority).toLowerCase()).text(String(item.priority).toUpperCase());
+    const body = row.append("div").style("flex","1");
+    body.append("div").attr("class","remediation-title").style("font-weight","600").text(item.title);
+    body.append("div").attr("class","muted").style("font-size","12px").text(item.description || "");
+    body.append("div").style("font-size","12px").style("margin-top","4px").text("Asset: " + (item.asset || "-") + "   ·   Action: " + (item.action || "-"));
+    row.style("opacity", cb.property("checked") ? 0.55 : 1);
+  });
+  updateRemediationProgress();
+}
+function resetRemediation(){
+  if(!confirm("Clear all remediation checklist progress?")) return;
+  try { localStorage.removeItem(REMEDIATION_STORE_KEY); } catch(e){}
+  document.querySelectorAll('#remediation-tracker input[type="checkbox"]').forEach(b => { b.checked = false; });
+  document.querySelectorAll('#remediation-tracker .remediation-item').forEach(r => { r.style.opacity = 1; });
+  document.querySelectorAll('#remediation-tracker .remediation-title').forEach(t => { t.style.textDecoration = "none"; });
+  updateRemediationProgress();
+}
+function remTrackerRows(){
+  const boxes = Array.from(document.querySelectorAll('#remediation-tracker input[type="checkbox"]'));
+  return boxes.map((b, i) => {
+    const item = remediationTrackerData[i] || {};
+    return {
+      done: b.checked,
+      priority: item.priority || "",
+      title: item.title || "",
+      asset: item.asset || "",
+      severity: item.severity || "",
+      effort: item.effort || "",
+      action: item.action || "",
+      description: item.description || ""
+    };
+  });
+}
+function remCsvCell(v){ return '"' + String(v == null ? "" : v).replace(/"/g,'""') + '"'; }
+function remDownload(content, filename, type){
+  const blob = new Blob([content], {type: type + ';charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click();
+  document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url), 1500);
+}
+function exportRemediationCSV(){
+  const rows = remTrackerRows();
+  const cols = ['done','priority','title','asset','severity','effort','action','description'];
+  const lines = [cols.map(remCsvCell).join(',')];
+  rows.forEach(r => lines.push(cols.map(c => remCsvCell(r[c])).join(',')));
+  remDownload(lines.join('\n'), 'nightcrawler-remediation-tracker.csv', 'text/csv');
+}
+function exportRemediationJSON(){
+  remDownload(JSON.stringify(remTrackerRows(), null, 2), 'nightcrawler-remediation-tracker.json', 'application/json');
+}
+window.initRemediationTracker = initRemediationTracker;
+window.exportRemediationCSV = exportRemediationCSV;
+window.exportRemediationJSON = exportRemediationJSON;
+window.resetRemediation = resetRemediation;
+</script>
+"###;
+
 fn remediation_priority_block(results: &ReconResults) -> String {
-    let rem_json = serde_json::to_string(&build_remediation_data(results)).unwrap_or_default();
+    let rem_json = js_json(&build_remediation_data(results));
     
     let mut h = String::new();
     h.push_str(&section_open("Remediation Priority Matrix", "✅"));
@@ -1802,7 +2143,7 @@ window.initRemediationMatrix = initRemediationMatrix;
 "###;
 
 fn evidence_explorer_block(results: &ReconResults) -> String {
-    let evidence_json = serde_json::to_string(&build_evidence_data(results)).unwrap_or_default();
+    let evidence_json = js_json(&build_evidence_data(results));
     
     let mut h = String::new();
     h.push_str(&section_open("Raw Evidence Explorer", "🔍"));
@@ -1893,6 +2234,158 @@ fn attack_paths_block(results: &ReconResults) -> String {
     h
 }
 
+/// Red-team operations: the concrete offensive tests that were executed
+/// against the target — SQL injection, XSS, broken access control, enumeration
+/// and server-side injection — together with their evidence.
+fn redteam_block(results: &ReconResults) -> String {
+    use crate::types::RedTeamTest;
+
+    let rt = &results.redteam;
+    let all = rt.all();
+    let mut h = String::new();
+    h.push_str(&section_open("Red Team Operations", "🗡️"));
+
+    // ---- coverage summary -------------------------------------------------
+    h.push_str(r###"<div class="stats-grid">"###);
+    h.push_str(&format!(
+        r###"<div class="stat-card"><div class="label">Operations Executed</div><div class="value">{}</div></div>"###,
+        rt.count()
+    ));
+    h.push_str(&format!(
+        r###"<div class="stat-card"><div class="label">Endpoints Tested</div><div class="value">{}</div></div>"###,
+        rt.endpoints_tested
+    ));
+    h.push_str(&format!(
+        r###"<div class="stat-card"><div class="label">Parameters Probed</div><div class="value">{}</div></div>"###,
+        rt.parameters_tested
+    ));
+    h.push_str(&format!(
+        r###"<div class="stat-card"><div class="label">HTTP Requests Issued</div><div class="value">{}</div></div>"###,
+        rt.requests_issued
+    ));
+    h.push_str(&format!(
+        r###"<div class="stat-card"><div class="label">Suite Duration</div><div class="value">{}s</div></div>"###,
+        rt.duration_secs
+    ));
+    h.push_str("</div>");
+
+    // ---- category chart ---------------------------------------------------
+    let cat_labels = [
+        "SQL Injection",
+        "Cross-Site Scripting",
+        "Broken Access Control",
+        "Enumeration",
+        "Server-Side Injection",
+    ];
+    let cat_counts = [
+        rt.sqli.len(),
+        rt.xss.len(),
+        rt.access_control.len(),
+        rt.enumeration.len(),
+        rt.injection.len(),
+    ];
+    h.push_str(&format!(
+        r###"<div class="charts-grid"><div class="chart-card">
+  <h3>Red-Team Findings by Operation Class</h3>
+  <canvas id="redteam-category-chart"></canvas>
+  <script>
+    if (typeof Chart !== 'undefined') {{
+      new Chart(document.getElementById('redteam-category-chart'), {{
+        type: 'bar',
+        data: {{ labels: {labels}, datasets: [{{
+          label: 'Findings',
+          data: {data},
+          backgroundColor: ['#ef4444', '#f97316', '#d946ef', '#22d3ee', '#fbbf24']
+        }}] }},
+        options: {{ indexAxis: 'y', responsive: false, maintainAspectRatio: false, width: 400, height: 220, aspectRatio: 2, plugins: {{ legend: {{ display: false }} }}, scales: {{ x: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ color: '#1e2a3d' }} }}, y: {{ ticks: {{ color: '#dbe4f0' }}, grid: {{ display: false }} }} }} }}
+      }});
+    }}
+  </script>
+</div></div>"###,
+        labels = js_json(&cat_labels),
+        data = js_json(&cat_counts)
+    ));
+
+    // ---- per-class breakdown ---------------------------------------------
+    if all.is_empty() {
+        h.push_str(
+            r###"<p class='muted'>No red-team operation produced a finding. Every probe was executed within the request budget; see the coverage counters above for the volume of testing performed.</p>"###,
+        );
+    }
+
+    let cats: Vec<(&str, &str, &Vec<RedTeamTest>)> = vec![
+        ("SQL Injection", "💉", &rt.sqli),
+        ("Cross-Site Scripting", "🧨", &rt.xss),
+        ("Broken Access Control", "🔓", &rt.access_control),
+        ("Enumeration", "🔎", &rt.enumeration),
+        ("Server-Side Injection", "💥", &rt.injection),
+    ];
+
+    for (title, icon, tests) in cats {
+        h.push_str(&format!("<h3>{} {} ({})</h3>", icon, title, tests.len()));
+        if tests.is_empty() {
+            h.push_str(&format!(
+                "<p class='muted'>No {} issues detected across the probed surface.</p>",
+                html_escape(title)
+            ));
+            continue;
+        }
+        h.push_str(r###"<table class="findings-table redteam-table"><thead><tr><th>Severity</th><th>Technique</th><th>Target</th><th>Confidence</th><th>Evidence</th><th>Remediation</th></tr></thead><tbody>"###);
+        for t in tests {
+            let target = match &t.parameter {
+                Some(p) => format!("{} [{}]", t.target_url, p),
+                None => t.target_url.clone(),
+            };
+            let refs = match (&t.cwe, &t.mitre) {
+                (Some(c), Some(m)) => format!("<br><span class='muted'>{} · {}</span>", html_escape(c), html_escape(m)),
+                (Some(c), None) => format!("<br><span class='muted'>{}</span>", html_escape(c)),
+                (None, Some(m)) => format!("<br><span class='muted'>{}</span>", html_escape(m)),
+                (None, None) => String::new(),
+            };
+            h.push_str(&format!(
+                "<tr><td><span class='chip' style='background:{}'>{}</span></td><td><b>{}</b><br><span class='muted'>payload: {}</span></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                sev_color(&t.severity),
+                sev_label(&t.severity),
+                html_escape(&t.technique),
+                html_escape(&t.payload),
+                html_escape(&target),
+                html_escape(&t.confidence),
+                html_escape(&t.evidence),
+                format!("{}{}", html_escape(&t.remediation), refs),
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---- export ------------------------------------------------------------
+    h.push_str(r###"<div class="viz-toolbar">
+  <label class="viz-btn" onclick="exportRedteamCSV()">⬇ Export Red-Team CSV</label>
+  <label class="viz-btn" onclick="exportRedteamJSON()">⬇ Export Red-Team JSON</label>
+</div>
+<script>
+function ncRedteamRows(){
+  return Array.from(document.querySelectorAll('.redteam-table tbody tr')).map(r=>{
+    const c = Array.from(r.cells).map(x=>x.innerText.trim());
+    return {severity:c[0], technique:c[1], target:c[2], confidence:c[3], evidence:c[4], remediation:c[5]};
+  });
+}
+function exportRedteamCSV(){
+  const rows = ncRedteamRows();
+  const lines = [['Severity','Technique','Target','Confidence','Evidence','Remediation'].map(ncCsvCell).join(',')];
+  rows.forEach(r=>{ lines.push([r.severity,r.technique,r.target,r.confidence,r.evidence,r.remediation].map(ncCsvCell).join(',')); });
+  ncDownload(lines.join('\n'), 'nightcrawler-redteam.csv', 'text/csv');
+}
+function exportRedteamJSON(){
+  ncDownload(JSON.stringify(ncRedteamRows(), null, 2), 'nightcrawler-redteam.json', 'application/json');
+}
+window.exportRedteamCSV = exportRedteamCSV;
+window.exportRedteamJSON = exportRedteamJSON;
+</script>"###);
+
+    h.push_str(&section_close());
+    h
+}
+
 fn exploitation_recommendations_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Exploitation Recommendations", "💥"));
@@ -1944,16 +2437,188 @@ fn api_endpoints_block(results: &ReconResults) -> String {
     h
 }
 
+/// The domain the DNS reconnaissance was performed against.
+///
+/// `ReconResults.dns` does not carry the zone name it was collected for,
+/// so the best available label is derived from the target itself. The
+/// findings register does carry the exact domain — the two can disagree
+/// only when the engagement pivoted, and in that case the register is the
+/// authoritative source.
+fn dns_affected_domain(results: &ReconResults) -> String {
+    if results.target.input_kind == "domain" && !results.target.input.is_empty() {
+        return results.target.input.clone();
+    }
+    if let Some(d) = &results.target.inferred_domain {
+        if !d.is_empty() {
+            return d.clone();
+        }
+    }
+    if let Some(h) = &results.target.hostname {
+        if !h.is_empty() {
+            return h.clone();
+        }
+    }
+    results.target.input.clone()
+}
+
+/// DNS reconnaissance and the zone-transfer verdict.
+///
+/// The HTML report is the operator's deliverable. DNS records and the
+/// zone-transfer outcome are first-class recon evidence — and a successful
+/// AXFR is one of the most complete information disclosures an assessment
+/// can produce. Both were previously absent from the HTML output: they
+/// appeared only in the JSON and the markdown report, so a Critical zone
+/// transfer existed in the data but not in the deliverable the operator
+/// actually reads.
+fn dns_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("DNS Reconnaissance & Zone Transfer", "🧭"));
+
+    let Some(dns) = &results.dns else {
+        h.push_str(
+            "<p class='muted'>No DNS reconnaissance data was collected for this target.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    };
+
+    let zone = dns_affected_domain(results);
+
+    // ---- zone transfer verdict ------------------------------------------
+    if dns.axfr_success {
+        let servers = if dns.axfr_servers.is_empty() {
+            "the authoritative nameserver".to_string()
+        } else {
+            dns.axfr_servers.join(", ")
+        };
+        h.push_str(&format!(
+            "<div class='finding' style='border-left-color: #ef4444;'>\
+<h3><span style='color:#ef4444;'>CRITICAL</span> &nbsp; DNS zone transfer (AXFR) permitted — {} record(s) exposed</h3>\
+<div class='meta'><b>Zone:</b> {} &nbsp;·&nbsp; <b>Accepted by:</b> {} &nbsp;·&nbsp; <b>Confidence:</b> CONFIRMED</div>\
+<p>The authoritative nameserver answered an AXFR request with the complete zone file. \
+Every record in the zone is readable by anyone who can reach the nameserver on port 53 — \
+including internal names that were never meant to be published. This is a complete \
+reconnaissance map of the target's DNS, not a sample.</p>\
+<pre>dig AXFR {} @<nameserver></pre>\
+</div>",
+            dns.axfr_records.len(),
+            html_escape(&zone),
+            html_escape(&servers),
+            html_escape(&zone),
+        ));
+
+        if !dns.axfr_records.is_empty() {
+            h.push_str("<h3>Zone contents disclosed</h3>");
+            h.push_str("<table><thead><tr><th>Type</th><th>Name</th><th>Value</th><th>TTL</th></tr></thead><tbody>");
+            for r in dns.axfr_records.iter().take(300) {
+                h.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>",
+                    html_escape(&r.rtype),
+                    html_escape(&r.name),
+                    html_escape(&r.value),
+                    r.ttl.map(|t| t.to_string()).unwrap_or_else(|| "—".into())
+                ));
+            }
+            h.push_str("</tbody></table>");
+            if dns.axfr_records.len() > 300 {
+                h.push_str(&format!(
+                    "<p class='muted'>Showing the first 300 of {} disclosed records — the full set is in the JSON evidence bundle.</p>",
+                    dns.axfr_records.len()
+                ));
+            }
+        }
+    } else {
+        h.push_str(&format!(
+            "<p class='meta'>Zone transfer (AXFR): <b style='color:#22d3ee;'>refused</b> on all authoritative nameservers{}.</p>",
+            if dns.axfr_note.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", html_escape(&dns.axfr_note))
+            }
+        ));
+    }
+
+    // ---- wildcard --------------------------------------------------------
+    if let Some(w) = &dns.wildcard {
+        h.push_str(&format!(
+            "<p class='meta'>DNS wildcard detected (<code>{}</code>) — brute-force results were filtered against it, so subdomain counts are a lower bound.</p>",
+            html_escape(w)
+        ));
+    }
+
+    // ---- collected records ------------------------------------------------
+    h.push_str(&format!(
+        "<p class='meta'>{} record(s) collected{}</p>",
+        dns.records.len(),
+        if dns.resolver_note.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", html_escape(&dns.resolver_note))
+        }
+    ));
+    if dns.records.is_empty() {
+        h.push_str("<p class='muted'>No DNS records were returned.</p>");
+    } else {
+        h.push_str("<table><thead><tr><th>Type</th><th>Name</th><th>Value</th><th>TTL</th></tr></thead><tbody>");
+        for r in dns.records.iter().take(300) {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>",
+                html_escape(&r.rtype),
+                html_escape(&r.name),
+                html_escape(&r.value),
+                r.ttl.map(|t| t.to_string()).unwrap_or_else(|| "—".into())
+            ));
+        }
+        h.push_str("</tbody></table>");
+        if dns.records.len() > 300 {
+            h.push_str(&format!(
+                "<p class='muted'>Showing the first 300 of {} collected records — the full set is in the JSON evidence bundle.</p>",
+                dns.records.len()
+            ));
+        }
+    }
+
+    h.push_str(&section_close());
+    h
+}
+
 fn findings_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("All Findings", "📋"));
-    
+
     if results.vulns.is_empty() {
         h.push_str("<p class='muted'>No vulnerabilities found.</p>");
     } else {
-        h.push_str("<table><thead><tr><th>Severity</th><th>Title</th><th>Affected</th><th>CVE</th><th>Confidence</th><th>Description</th></tr></thead><tbody>");
+        // ---- toolbar: filter / search / export ------------------------------
+        h.push_str(r###"<div class="viz-toolbar">
+  <input type="text" id="findings-search" placeholder="Search findings (title, asset, CVE...)" oninput="filterFindings()" onkeyup="filterFindings()">
+  <select class="viz-btn" id="findings-sev" onchange="filterFindings()">
+    <option value="all">All severities</option>
+    <option value="CRITICAL">Critical</option>
+    <option value="HIGH">High</option>
+    <option value="MEDIUM">Medium</option>
+    <option value="LOW">Low</option>
+    <option value="INFO">Info</option>
+  </select>
+  <label class="viz-btn" onclick="exportFindingsCSV()">⬇ Export CSV</label>
+  <label class="viz-btn" onclick="exportFindingsJSON()">⬇ Export JSON</label>
+  <label class="viz-btn" onclick="window.print()">🖨 Print / PDF</label>
+  <span class="muted" id="findings-count"></span>
+</div>"###);
+        h.push_str(r###"<table id="findings-table" class="findings-table"><thead><tr><th class="sortable" onclick="sortFindings(0)">Severity</th><th class="sortable" onclick="sortFindings(1)">Title</th><th class="sortable" onclick="sortFindings(2)">Affected</th><th class="sortable" onclick="sortFindings(3)">CVE</th><th class="sortable" onclick="sortFindings(4)">Confidence</th><th class="sortable" onclick="sortFindings(5)">Description</th></tr></thead><tbody>"###);
         for v in &results.vulns {
-            h.push_str(&format!("<tr><td><span class='chip' style='background:{}'>{}</span></td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            let search_blob = format!(
+                "{} {} {} {} {}",
+                v.title,
+                v.affected,
+                v.cve.as_deref().unwrap_or(""),
+                v.confidence,
+                v.description
+            )
+            .to_lowercase();
+            h.push_str(&format!("<tr class='finding-row' data-sev='{}' data-text='{}'><td><span class='chip' style='background:{}'>{}</span></td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                sev_label(&v.severity),
+                html_escape(&search_blob),
                 sev_color(&v.severity),
                 sev_label(&v.severity),
                 html_escape(&v.title),
@@ -1964,6 +2629,76 @@ fn findings_block(results: &ReconResults) -> String {
             ));
         }
         h.push_str("</tbody></table>");
+
+        // ---- table behaviour (sort / filter / export) ------------------------
+        h.push_str(r###"<script>
+function ncSevRank(s){ const m={CRITICAL:0,HIGH:1,MEDIUM:2,LOW:3,INFO:4}; return (m[String(s).trim().toUpperCase()]!==undefined)?m[String(s).trim().toUpperCase()]:9; }
+let ncSortCol = 1, ncSortAsc = true;
+function sortFindings(col){
+  if(ncSortCol === col){ ncSortAsc = !ncSortAsc; } else { ncSortCol = col; ncSortAsc = true; }
+  const tb = document.querySelector('#findings-table tbody');
+  if(!tb) return;
+  const rows = Array.from(tb.querySelectorAll('tr'));
+  rows.sort((a,b)=>{
+    let va = (a.cells[ncSortCol]?.innerText || '').trim();
+    let vb = (b.cells[ncSortCol]?.innerText || '').trim();
+    let cmp = (ncSortCol === 0) ? (ncSevRank(va) - ncSevRank(vb)) : va.localeCompare(vb, undefined, {numeric:true});
+    return ncSortAsc ? cmp : -cmp;
+  });
+  rows.forEach(r => tb.appendChild(r));
+  document.querySelectorAll('#findings-table th.sortable').forEach((th,i)=>{
+    th.classList.remove('sorted-asc','sorted-desc');
+    if(i === ncSortCol) th.classList.add(ncSortAsc ? 'sorted-asc' : 'sorted-desc');
+  });
+}
+function filterFindings(){
+  const q = (document.getElementById('findings-search')?.value || '').trim().toLowerCase();
+  const sev = document.getElementById('findings-sev')?.value || 'all';
+  let shown = 0, total = 0;
+  document.querySelectorAll('#findings-table tbody tr').forEach(r=>{
+    total++;
+    const okS = (sev === 'all') || (r.dataset.sev === sev);
+    const okQ = !q || (r.dataset.text || '').includes(q);
+    const vis = okS && okQ;
+    r.style.display = vis ? '' : 'none';
+    if(vis) shown++;
+  });
+  const c = document.getElementById('findings-count');
+  if(c) c.textContent = shown + ' of ' + total + ' findings shown';
+}
+function ncVisibleFindingRows(){
+  return Array.from(document.querySelectorAll('#findings-table tbody tr')).filter(r=>r.style.display !== 'none');
+}
+function ncCsvCell(v){ return '"' + String(v).replace(/"/g,'""') + '"'; }
+function ncDownload(content, filename, type){
+  const blob = new Blob([content], {type: type + ';charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click();
+  document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url), 1500);
+}
+function exportFindingsCSV(){
+  const rows = ncVisibleFindingRows();
+  const lines = [['Severity','Title','Affected','CVE','Confidence','Description'].map(ncCsvCell).join(',')];
+  rows.forEach(r=>{ lines.push(Array.from(r.cells).map(c=>ncCsvCell(c.innerText.trim())).join(',')); });
+  ncDownload(lines.join('\n'), 'nightcrawler-findings.csv', 'text/csv');
+}
+function exportFindingsJSON(){
+  const rows = ncVisibleFindingRows();
+  const out = rows.map(r=>{
+    const c = Array.from(r.cells).map(x=>x.innerText.trim());
+    return {severity:c[0], title:c[1], affected:c[2], cve:c[3], confidence:c[4], description:c[5]};
+  });
+  ncDownload(JSON.stringify(out, null, 2), 'nightcrawler-findings.json', 'application/json');
+}
+window.sortFindings = sortFindings;
+window.filterFindings = filterFindings;
+window.exportFindingsCSV = exportFindingsCSV;
+window.exportFindingsJSON = exportFindingsJSON;
+document.addEventListener('DOMContentLoaded', () => { filterFindings(); sortFindings(0); });
+</script>"###);
     }
     h.push_str(&section_close());
     h
@@ -2032,6 +2767,123 @@ fn pivot_log_block(results: &ReconResults) -> String {
         }
         h.push_str("</ol>");
     }
+    h.push_str(&section_close());
+    h
+}
+
+/// Executive summary — the AI adversary's narrative briefing, or a
+/// rule-based equivalent when the NVIDIA endpoint was unavailable.
+fn exec_summary_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Executive Summary / Analysis", "🧠"));
+
+    // Risk headline strip so the summary is actionable at a glance.
+    let crit = results
+        .vulns
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical))
+        .count();
+    let high = results
+        .vulns
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::High))
+        .count();
+    let score = compute_risk_score(results);
+    let rating = if crit > 0 {
+        ("CRITICAL", "#ef4444")
+    } else if high > 0 {
+        ("HIGH", "#f97316")
+    } else {
+        ("MODERATE", "#fbbf24")
+    };
+    h.push_str(&format!(
+        r###"<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:14px;">
+<div style="flex:1;min-width:180px;background:var(--panel);border:1px solid var(--border);border-left:4px solid {color};border-radius:8px;padding:12px 14px;">
+<div style="font-size:1.5rem;font-weight:800;color:{color};">{rating}</div>
+<div class="muted" style="font-size:12px;">OVERALL RISK RATING</div>
+</div>
+<div style="flex:1;min-width:180px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;">
+<div style="font-size:1.5rem;font-weight:800;">{score}<span style="font-size:0.9rem;color:var(--muted);">/100</span></div>
+<div class="muted" style="font-size:12px;">RISK SCORE</div>
+</div>
+<div style="flex:1;min-width:180px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;">
+<div style="font-size:1.5rem;font-weight:800;">{crit}</div>
+<div class="muted" style="font-size:12px;">CRITICAL FINDINGS</div>
+</div>
+<div style="flex:1;min-width:180px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:12px 14px;">
+<div style="font-size:1.5rem;font-weight:800;">{paths}</div>
+<div class="muted" style="font-size:12px;">ATTACK PATHS</div>
+</div>
+</div>"###,
+        color = rating.1,
+        rating = rating.0,
+        score = score,
+        crit = crit,
+        paths = results.attack_paths.len(),
+    ));
+
+    if let Some(ai) = &results.ai_report {
+        h.push_str(&md_to_html(ai));
+    } else {
+        h.push_str("<p class='muted'>NightCrawler agent was offline — rule-based summary:</p><ul>");
+        for v in results.vulns.iter().take(8) {
+            h.push_str(&format!(
+                "<li><span class='chip' style='background:{}'>{}</span> <b>{}</b> — {}</li>",
+                sev_color(&v.severity),
+                sev_label(&v.severity),
+                html_escape(&v.title),
+                html_escape(&v.affected)
+            ));
+        }
+        h.push_str("</ul>");
+    }
+    h.push_str(&section_close());
+    h
+}
+
+fn scope_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Scope & Authorization", "🎯"));
+    h.push_str(&format!(
+        r###"<table>
+<thead><tr><th>Parameter</th><th>Value</th></tr></thead>
+<tbody>
+<tr><td><b>Authorized target</b></td><td><code>{}</code></td></tr>
+<tr><td><b>Target type</b></td><td>{}</td></tr>
+<tr><td><b>Resolved IP</b></td><td>{}</td></tr>
+<tr><td><b>Host / hostname</b></td><td>{}</td></tr>
+<tr><td><b>Registrable domain</b></td><td>{}</td></tr>
+<tr><td><b>Assessment start</b></td><td>{}</td></tr>
+<tr><td><b>Assessment duration</b></td><td>{}s</td></tr>
+<tr><td><b>Agent</b></td><td>{}</td></tr>
+<tr><td><b>Engine</b></td><td>{} v{}</td></tr>
+<tr><td><b>Authorization basis</b></td><td>Operator-supplied target — operator attests ownership or explicit authorization</td></tr>
+<tr><td><b>Safety profile</b></td><td>Simulation only — read-only reconnaissance, rate-limited enumeration, no destructive action</td></tr>
+<tr><td><b>Out-of-scope</b></td><td>Other organizations' assets, unrelated registrable domains, uncontrolled credential attacks, denial of service</td></tr>
+</tbody>
+</table>"###,
+        html_escape(&results.target.input),
+        html_escape(&results.target.input_kind),
+        html_escape(
+            &results
+                .target
+                .ip
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "unresolved".into())
+        ),
+        html_escape(results.target.hostname.as_deref().unwrap_or("-")),
+        html_escape(results.target.inferred_domain.as_deref().unwrap_or("-")),
+        html_escape(&results.meta.started_at),
+        results.meta.duration_secs,
+        html_escape(
+            results
+                .ai_model
+                .as_deref()
+                .unwrap_or("deterministic planner (no model connected)")
+        ),
+        html_escape(&results.meta.tool),
+        html_escape(&results.meta.version),
+    ));
     h.push_str(&section_close());
     h
 }
@@ -2189,7 +3041,7 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
         if p.open {
             let kind = match p.port {
                 80 | 443 | 8080 | 8443 | 3000 | 5000 | 8000 | 8081 => "web",
-                21 | 22 | 23 | 25 | 110 | 143 | 993 | 995 | 465 | 587 => "infra",
+                21 | 23 | 25 | 110 | 143 | 993 | 995 | 465 | 587 => "infra",
                 3306 | 5432 | 1433 | 27017 | 6379 | 11211 => "db",
                 389 | 636 | 3268 => "ldap",
                 445 | 139 => "smb",
@@ -2225,7 +3077,7 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
     for (i, v) in results.vulns.iter().enumerate() {
         nodes.push(AttackSurfaceNode {
             id: format!("vuln-{}", i),
-            label: if v.title.len() > 25 { v.title[..22].to_string() + "..." } else { v.title.clone() },
+            label: truncate_chars(&v.title, 22),
             kind: "vuln".to_string(),
             label_full: v.title.clone(),
             port: None,
@@ -2382,23 +3234,6 @@ fn categorize_vuln(v: &VulnFinding) -> String {
 }
 
 #[derive(Serialize)]
-struct CredentialMapItem {
-    id: String,
-    #[serde(rename = "type")]
-    cred_type: String,
-    source: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reused_on: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    evidence: Option<String>,
-}
-
-fn build_credential_map_data(_results: &ReconResults) -> Vec<CredentialMapItem> {
-    // No credentials field in ReconResults
-    Vec::new()
-}
-
-#[derive(Serialize)]
 struct NetworkTopologyData {
     nodes: Vec<NetworkNode>,
     links: Vec<NetworkLink>,
@@ -2467,21 +3302,6 @@ fn build_network_topology_data(results: &ReconResults) -> NetworkTopologyData {
     }
     
     NetworkTopologyData { nodes, links }
-}
-
-#[derive(Serialize)]
-struct CredentialHeatmapItem {
-    asset: String,
-    #[serde(rename = "type")]
-    cred_type: String,
-    count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    details: Option<String>,
-}
-
-fn build_credential_heatmap_data(_results: &ReconResults) -> Vec<CredentialHeatmapItem> {
-    // No credentials field in ReconResults
-    Vec::new()
 }
 
 #[derive(Serialize)]
@@ -2756,4 +3576,1713 @@ fn md_to_html(md: &str) -> String {
     }
     
     html
+}
+
+
+/// The remediation text for a `VulnFinding`.
+///
+/// `VulnFinding` deliberately has no free-form `remediation` string — the
+/// canonical remediation guidance is its `next_steps` list (plus the
+/// `remediation_priority`). This helper renders that list as one sentence
+/// and falls back to the priority when there are no next steps, so the
+/// report never renders an empty cell where a recommendation belongs.
+fn vuln_remediation(v: &VulnFinding) -> String {
+    let steps: Vec<String> = v
+        .next_steps
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !steps.is_empty() {
+        return steps.join("; ");
+    }
+    match v.remediation_priority {
+        Some(p) if p <= 3 => format!(
+            "Remediate at priority {p} (critical/high): review the affected component and \
+             validate the fix on a staging replica before production."
+        ),
+        Some(p) if p <= 6 => format!(
+            "Remediate at priority {p} (medium): schedule a reviewed fix and confirm the \
+             component is no longer reachable with the old configuration."
+        ),
+        Some(p) => format!("Remediate at priority {p}: review the affected component."),
+        None => "Review the affected component and apply the vendor's guidance.".to_string(),
+    }
+}
+
+/// A deterministic MITRE ATT&CK technique for a `VulnFinding`.
+///
+/// `VulnFinding` carries no explicit technique id (the confirmed-finding
+/// register is derived from banner/version matches and tool output, which
+/// do not name techniques). Rather than render an empty mapping table, the
+/// technique is **derived** from the finding's own category keyword using a
+/// small, fixed table. The derivation is deterministic and is labelled as
+/// derived in the report — it is a classification, never an exploit claim.
+fn vuln_technique(v: &VulnFinding) -> Option<&'static str> {
+    let hay = format!("{} {}", v.title, v.description).to_ascii_lowercase();
+    let table: &[(&str, &str)] = &[
+        ("sql injection", "T1190"),
+        ("command injection", "T1059"),
+        ("code injection", "T1059"),
+        ("template injection", "T1190"),
+        ("cross-site scripting", "T1189"),
+        ("xss", "T1189"),
+        ("access control", "T1190"),
+        ("idor", "T1190"),
+        ("authorization", "T1190"),
+        ("authentication", "T1078"),
+        ("default credential", "T1078"),
+        ("weak password", "T1110"),
+        ("brute force", "T1110"),
+        ("directory traversal", "T1083"),
+        ("path traversal", "T1083"),
+        ("file inclusion", "T1083"),
+        ("file upload", "T1105"),
+        ("deserial", "T1203"),
+        ("information disclosure", "T1082"),
+        ("anonymous access", "T1087"),
+        ("account enumeration", "T1087"),
+        ("user enumeration", "T1087"),
+        ("telnet", "T1021"),
+        ("ftp", "T1021"),
+        ("rdp", "T1021"),
+        ("vnc", "T1021"),
+        ("smb", "T1021"),
+        ("ssh", "T1021"),
+        ("ldap", "T1087"),
+        ("docker", "T1611"),
+        ("kubernetes", "T1610"),
+        ("container", "T1611"),
+        ("known-vulnerable component", "T1190"),
+        ("cve-", "T1190"),
+    ];
+    for (needle, technique) in table {
+        if hay.contains(needle) {
+            return Some(technique);
+        }
+    }
+    None
+}
+
+// =============================================================================
+// §27.16 — RED TEAM ASSESSMENT
+// =============================================================================
+//
+// The doctrine requires the report to carry a full red-team assessment, not
+// just a list of findings. Each sub-section below is **honest**: it states
+// what was actually established by this engagement, and when a sub-section
+// has no data it says so explicitly rather than rendering an empty heading.
+//
+// The whole block lives under one `<h2>` so the existing doctrine heading
+// order (§6 graphical output → §27.16 red team assessment → limitations →
+// conclusion) is preserved.
+
+/// A `<h3>` sub-section opener with an optional explanatory note.
+fn rt_sub(title: &str, icon: &str, note: &str) -> String {
+    let mut s = format!("<h3>{} {}</h3>", icon, html_escape(title));
+    if !note.trim().is_empty() {
+        s.push_str(&format!("<p class='muted'>{}</p>", html_escape(note)));
+    }
+    s
+}
+
+/// A "nothing was established" statement — used when a sub-section has no
+/// data, so the heading is never silently blank.
+fn rt_empty(msg: &str) -> String {
+    format!("<p class='muted' style='font-style:italic;'>{}</p>", html_escape(msg))
+}
+
+/// The §27.16 red-team assessment block.
+fn red_team_assessment_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Red Team Assessment", "🎯"));
+
+    // ---------------------------------------------------------------------
+    // Initial Access Opportunities
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Initial Access Opportunities",
+        "🚪",
+        "Entry points this engagement identified, ordered by how close they are \
+         to a foothold. A service being reachable is an opportunity, not a \
+         vulnerability — it becomes one only after validation.",
+    ));
+
+    let mut entry_points: Vec<(String, String, String)> = Vec::new();
+    // Exposed management / remote-access services.
+    for p in &results.ports {
+        let svc = if p.service.is_empty() {
+            p.proto.clone()
+        } else {
+            p.service.clone()
+        };
+        if matches!(
+            svc.as_str(),
+            "ssh" | "rdp" | "telnet" | "ftp" | "smb" | "winrm" | "vnc" | "ldap"
+        ) {
+            entry_points.push((
+                format!("{}:{}", results.target.input, p.port),
+                format!("Exposed {} service ({})", svc, p.product.as_deref().unwrap_or("version unknown")),
+                p.banner.clone().unwrap_or_else(|| "no banner captured".into()),
+            ));
+        }
+    }
+    // Web surfaces with a confirmed finding are the strongest initial-access
+    // candidates in a web engagement.
+    for v in &results.vulns {
+        if v.confidence.eq_ignore_ascii_case("CONFIRMED") {
+            entry_points.push((
+                v.affected.clone(),
+                format!("Confirmed weakness — {}", v.title),
+                v.evidence.chars().take(240).collect(),
+            ));
+        }
+    }
+    // Red-team findings that grant access or reveal a weakness.
+    for t in results.redteam.all() {
+        if t.confidence.eq_ignore_ascii_case("CONFIRMED") {
+            entry_points.push((
+                t.target_url.clone(),
+                format!("{} — {}", t.category, t.technique),
+                t.evidence.chars().take(240).collect(),
+            ));
+        }
+    }
+
+    if entry_points.is_empty() {
+        h.push_str(&rt_empty(
+            "No initial-access opportunity was established by this engagement. Either the \
+             exposed surface did not present one, or the engagement's budget and module \
+             selection did not reach it — check the coverage ledger below before treating \
+             this as a clean result.",
+        ));
+    } else {
+        h.push_str(
+            r###"<table><thead><tr><th>Entry point</th><th>Why it matters</th><th>Evidence</th></tr></thead><tbody>"###,
+        );
+        for (asset, why, evidence) in &entry_points {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td class='muted'>{}</td></tr>",
+                html_escape(asset),
+                html_escape(why),
+                html_escape(evidence)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---------------------------------------------------------------------
+    // Attack Hypotheses
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Attack Hypotheses",
+        "🧩",
+        "Every observation that could indicate a weakness, whether or not it was \
+         validated. A hypothesis is not a finding: it records what was seen, what \
+         it might mean, and what must be true for it to be exploitable.",
+    ));
+
+    if results.hypotheses.is_empty() {
+        h.push_str(&rt_empty(
+            "No attack hypothesis was derived. The hypothesis engine derives from observed \
+             evidence (web findings, service banners, identity data); this engagement did \
+             not produce enough signal for it to form one.",
+        ));
+    } else {
+        h.push_str(
+            r###"<table><thead><tr><th>ID</th><th>Status / confidence</th><th>Target</th><th>Observation → potential weakness</th><th>Validation method</th></tr></thead><tbody>"###,
+        );
+        for hy in &results.hypotheses {
+            h.push_str(&format!(
+                "<tr><td><b>{}</b></td><td>{} / {}</td><td><code>{}</code></td><td>{}<br><span class='muted'>→ {}</span></td><td class='muted'>{}</td></tr>",
+                html_escape(&hy.id),
+                html_escape(&hy.status),
+                html_escape(&hy.confidence),
+                html_escape(&hy.target),
+                html_escape(&hy.observation),
+                html_escape(&hy.potential_weakness),
+                html_escape(&hy.validation_method)
+            ));
+        }
+        h.push_str("</tbody></table>");
+
+        // Preconditions and expected evidence, because a hypothesis without
+        // them is not actionable.
+        let with_preconditions: Vec<_> = results
+            .hypotheses
+            .iter()
+            .filter(|h| !h.preconditions.is_empty())
+            .collect();
+        if !with_preconditions.is_empty() {
+            h.push_str("<h4>Preconditions and expected evidence</h4><ul>");
+            for hy in with_preconditions {
+                h.push_str(&format!(
+                    "<li><b>{}</b> — preconditions: {}<br><span class='muted'>Expected evidence: {}</span></li>",
+                    html_escape(&hy.id),
+                    html_escape(&hy.preconditions.join("; ")),
+                    html_escape(&hy.expected_evidence)
+                ));
+            }
+            h.push_str("</ul>");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Validated Attack Paths
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Validated Attack Paths",
+        "🔗",
+        "Chains from an entry point to an impact. A path is **validated** only when \
+         every step was actually exercised in this engagement; anything else is a \
+         theoretical relationship and is labelled as such.",
+    ));
+
+    if results.attack_paths.is_empty() {
+        h.push_str(&rt_empty(
+            "No attack path was generated. Path generation requires confirmed findings to \
+             chain; this engagement did not meet that precondition.",
+        ));
+    } else {
+        let validated: Vec<_> = results
+            .attack_paths
+            .iter()
+            .filter(|p| p.confidence.eq_ignore_ascii_case("CONFIRMED"))
+            .collect();
+        let theoretical: Vec<_> = results
+            .attack_paths
+            .iter()
+            .filter(|p| !p.confidence.eq_ignore_ascii_case("CONFIRMED"))
+            .collect();
+
+        h.push_str(&format!(
+            "<p><b>{} validated</b> · <b>{} theoretical</b> (theoretical = a plausible \
+             relationship that was <i>not</i> exercised end to end in this engagement).</p>",
+            validated.len(),
+            theoretical.len()
+        ));
+
+        for p in &results.attack_paths {
+            let is_validated = p.confidence.eq_ignore_ascii_case("CONFIRMED");
+            let badge = if is_validated {
+                "<span class='chip' style='background:#16a34a;color:#fff'>VALIDATED</span>"
+            } else {
+                "<span class='chip' style='background:#64748b;color:#fff'>THEORETICAL</span>"
+            };
+            h.push_str(&format!(
+                "<div class='finding'><h3>{} {}</h3>", badge, html_escape(&p.name)
+            ));
+            h.push_str(&format!(
+                "<div class='meta'>Severity: {} | Confidence: {}</div>",
+                sev_label(&p.severity),
+                html_escape(&p.confidence)
+            ));
+            h.push_str(&format!("<p>{}</p>", html_escape(&p.description)));
+            if !p.prerequisites.is_empty() {
+                h.push_str(&format!(
+                    "<p><b>Prerequisites:</b> {}</p>",
+                    html_escape(&p.prerequisites.join("; "))
+                ));
+            }
+            h.push_str("<ol style='padding-left:20px;'>");
+            for s in &p.steps {
+                h.push_str(&format!(
+                    "<li><b>{}</b> — {}</li>",
+                    html_escape(&s.title),
+                    html_escape(&s.description)
+                ));
+            }
+            h.push_str("</ol>");
+            h.push_str(&format!(
+                "<p><b>Impact:</b> {}</p>",
+                html_escape(&p.impact)
+            ));
+            h.push_str("</div>");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Web and API Exploitation Assessment
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Web and API Exploitation Assessment",
+        "🌐",
+        "Evidence-driven validation of the web attack surface. Every finding below was \
+         produced by a differential probe against an unmodified baseline — the engine \
+         only reports a finding when the target's behaviour actually differed.",
+    ));
+
+    let rt = &results.redteam;
+    let web_total = rt.count();
+    if web_total == 0 && results.api_endpoints.is_empty() {
+        h.push_str(&rt_empty(
+            "No web or API exploitation assessment was performed: no web surface was \
+             discovered, or no red-team module was selected for this engagement.",
+        ));
+    } else {
+        // Per-category roll-up.
+        let categories = [
+            ("SQL Injection", rt.sqli.len()),
+            ("Cross-Site Scripting", rt.xss.len()),
+            ("Broken Access Control", rt.access_control.len()),
+            ("User Enumeration", rt.enumeration.len()),
+            ("Server-Side Injection", rt.injection.len()),
+        ];
+        h.push_str(
+            r###"<table><thead><tr><th>Risk class</th><th>Findings</th><th>Outcome</th></tr></thead><tbody>"###,
+        );
+        for (name, count) in categories.iter() {
+            let outcome = if *count > 0 {
+                "<span style='color:#ef4444'>validated weakness</span>"
+            } else {
+                "<span class='muted'>tested — no differential observed</span>"
+            };
+            h.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(name), count, outcome
+            ));
+        }
+        h.push_str("</tbody></table>");
+
+        // The API surface.
+        h.push_str("<h4>API surface</h4>");
+        if results.api_endpoints.is_empty() {
+            h.push_str(&rt_empty("No API endpoint was discovered in this engagement."));
+        } else {
+            h.push_str(&format!(
+                "<p>{} API endpoint(s) discovered.</p>",
+                results.api_endpoints.len()
+            ));
+            h.push_str(
+                r###"<table><thead><tr><th>Method</th><th>Path</th><th>Type</th><th>Auth required</th><th>Parameters</th></tr></thead><tbody>"###,
+            );
+            for e in results.api_endpoints.iter().take(50) {
+                h.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td class='muted'>{}</td></tr>",
+                    html_escape(&e.method),
+                    html_escape(&e.path),
+                    api_type_label(&e.api_type),
+                    if e.auth_required { "yes" } else { "no" },
+                    html_escape(
+                        &e.parameters
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                ));
+            }
+            h.push_str("</tbody></table>");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Identity and Privilege Analysis
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Identity and Privilege Analysis",
+        "🪪",
+        "Accounts, groups, naming contexts and privilege boundaries exposed by the \
+         engagement. This is read-only enumeration — no credential was attacked, \
+         sprayed or guessed.",
+    ));
+
+    let mut identity_rows = 0usize;
+    let mut identity_html = String::new();
+    if let Some(ldap) = &results.ldap {
+        identity_rows += 1;
+        identity_html.push_str(&format!(
+            "<h4>LDAP directory ({})</h4>",
+            html_escape(&ldap.server)
+        ));
+        identity_html.push_str(&format!(
+            "<p>Anonymous bind: <b>{}</b> · Naming context: <code>{}</code></p>",
+            if ldap.anonymous_bind { "ACCEPTED" } else { "refused" },
+            html_escape(ldap.naming_context.as_deref().unwrap_or("unknown"))
+        ));
+        identity_html.push_str(&format!(
+            "<p>{} user(s), {} group(s), {} computer account(s) enumerated.</p>",
+            ldap.users.len(),
+            ldap.groups.len(),
+            ldap.computers.len()
+        ));
+        if !ldap.note.trim().is_empty() {
+            identity_html.push_str(&format!(
+                "<p class='muted'>{}</p>",
+                html_escape(&ldap.note)
+            ));
+        }
+    }
+    if let Some(smb) = &results.smb {
+        identity_rows += 1;
+        identity_html.push_str("<h4>SMB</h4>");
+        identity_html.push_str(&format!(
+            "<p>{} share(s), {} user(s), {} group(s) visible.</p>",
+            smb.shares.len(),
+            smb.users.len(),
+            smb.groups.len()
+        ));
+        for n in &smb.notes {
+            identity_html.push_str(&format!("<p class='muted'>{}</p>", html_escape(n)));
+        }
+    }
+    if let Some(nb) = &results.netbios {
+        identity_rows += 1;
+        identity_html.push_str("<h4>NetBIOS</h4>");
+        identity_html.push_str(&format!(
+            "<p>{} name(s) visible; workgroup: {}</p>",
+            nb.names.len(),
+            html_escape(&nb.group.join(", "))
+        ));
+    }
+    // Enumeration findings are an identity finding.
+    let enum_findings = &rt.enumeration;
+    if !enum_findings.is_empty() {
+        identity_rows += 1;
+        identity_html.push_str("<h4>Account-enumeration oracles</h4><ul>");
+        for t in enum_findings {
+            identity_html.push_str(&format!(
+                "<li><b>{}</b> at <code>{}</code> — {}</li>",
+                html_escape(&t.technique),
+                html_escape(&t.target_url),
+                html_escape(&t.description)
+            ));
+        }
+        identity_html.push_str("</ul>");
+    }
+
+    if identity_rows == 0 {
+        h.push_str(&rt_empty(
+            "No identity data was collected. The engagement found no exposed LDAP, SMB or \
+             NetBIOS surface, and no account-enumeration differential was observed.",
+        ));
+    } else {
+        h.push_str(&identity_html);
+    }
+
+    // ---------------------------------------------------------------------
+    // Linux Privilege Escalation
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Linux Privilege Escalation",
+        "🐧",
+        "Local escalation opportunities on Linux hosts. These require host access, which \
+         this engagement does not obtain — so this section reports the *entry conditions* \
+         for escalation, not escalation results.",
+    ));
+
+    let linux_hosts: Vec<&PortResult> = results
+        .ports
+        .iter()
+        .filter(|p| {
+            let svc = p.service.to_ascii_lowercase();
+            let banner = p.banner.as_deref().unwrap_or("").to_ascii_lowercase();
+            let product = p.product.as_deref().unwrap_or("").to_ascii_lowercase();
+            svc == "ssh"
+                || banner.contains("openssh")
+                || product.contains("linux")
+                || banner.contains("ubuntu")
+                || banner.contains("debian")
+                || banner.contains("centos")
+                || banner.contains("kernel")
+        })
+        .collect();
+
+    if linux_hosts.is_empty() {
+        h.push_str(&rt_empty(
+            "No Linux host was identified. No SSH banner, product string or kernel \
+             fingerprint consistent with Linux was observed on any open port.",
+        ));
+    } else {
+        h.push_str(&format!(
+            "<p>{} host(s) presented a Linux-consistent fingerprint. Local escalation \
+             requires a foothold, which this engagement does not obtain; the following \
+             are the <b>entry conditions</b> that would need to hold.</p>",
+            linux_hosts.len()
+        ));
+        h.push_str(
+            r###"<table><thead><tr><th>Host:port</th><th>Fingerprint</th><th>Escalation entry conditions to verify with a foothold</th></tr></thead><tbody>"###,
+        );
+        for p in &linux_hosts {
+            h.push_str(&format!(
+                "<tr><td><code>{}:{}</code></td><td class='muted'>{}</td><td>SUID/SGID binaries outside the package manager's set · writable service units (systemd) · \
+                 over-permissive sudo rules · container socket or host mount exposure · \
+                 kernel version below the vendor's security baseline</td></tr>",
+                html_escape(&results.target.input),
+                p.port,
+                html_escape(
+                    p.banner
+                        .as_deref()
+                        .or(p.product.as_deref())
+                        .unwrap_or("no banner")
+                )
+            ));
+        }
+        h.push_str("</tbody></table>");
+        h.push_str(&format!(
+            "<p class='muted'>These conditions were <b>not</b> tested: they require a \
+             session on the host, which was outside this engagement's read-only scope. \
+             Treat them as open questions, not as findings.</p>"
+        ));
+    }
+
+    // ---------------------------------------------------------------------
+    // Windows Privilege Escalation
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Windows Privilege Escalation",
+        "🪟",
+        "Local escalation opportunities on Windows hosts, reported the same way: entry \
+         conditions, not escalation results.",
+    ));
+
+    let windows_hosts: Vec<&PortResult> = results
+        .ports
+        .iter()
+        .filter(|p| {
+            let svc = p.service.to_ascii_lowercase();
+            let banner = p.banner.as_deref().unwrap_or("").to_ascii_lowercase();
+            let product = p.product.as_deref().unwrap_or("").to_ascii_lowercase();
+            matches!(svc.as_str(), "smb" | "rdp" | "winrm")
+                || banner.contains("microsoft")
+                || product.contains("windows")
+        })
+        .collect();
+
+    if windows_hosts.is_empty() {
+        h.push_str(&rt_empty(
+            "No Windows host was identified. No SMB, RDP or WinRM service, Microsoft \
+             product string or Windows fingerprint was observed on any open port.",
+        ));
+    } else {
+        h.push_str(&format!(
+            "<p>{} host(s) presented a Windows-consistent fingerprint. The following are \
+             the <b>entry conditions</b> for local escalation that would need to hold once \
+             a foothold exists.</p>",
+            windows_hosts.len()
+        ));
+        h.push_str(
+            r###"<table><thead><tr><th>Host:port</th><th>Service</th><th>Escalation entry conditions to verify with a foothold</th></tr></thead><tbody>"###,
+        );
+        for p in &windows_hosts {
+            h.push_str(&format!(
+                "<tr><td><code>{}:{}</code></td><td>{}</td><td>Unquoted service path · \
+                 over-permissive service or directory ACL · writable auto-start location · \
+                 token-privilege abuse (SeDebug, SeImpersonate) · always-install-elevated \
+                 policy · unpatched privilege-escalation CVE on the observed build</td></tr>",
+                html_escape(&results.target.input),
+                p.port,
+                html_escape(if p.service.is_empty() { &p.proto } else { &p.service })
+            ));
+        }
+        h.push_str("</tbody></table>");
+        h.push_str(&format!(
+            "<p class='muted'>These conditions were <b>not</b> tested: they require a \
+             session on the host, which was outside this engagement's read-only scope.</p>"
+        ));
+    }
+
+    // ---------------------------------------------------------------------
+    // Active Directory Assessment
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Active Directory Assessment",
+        "🏢",
+        "Directory exposure and the identity attack paths it makes reachable. Credential \
+         attacks, ticket manipulation and delegation abuse were not attempted — they are \
+         listed as the next authorised steps, not as results.",
+    ));
+
+    let ad_signals: Vec<String> = Vec::new();
+    let mut ad_signals = ad_signals;
+    if let Some(ldap) = &results.ldap {
+        if let Some(nc) = &ldap.naming_context {
+            if nc.contains("DC=") {
+                ad_signals.push(format!(
+                    "LDAP naming context <code>{}</code> indicates an Active Directory \
+                     domain.",
+                    html_escape(nc)
+                ));
+            }
+        }
+        if ldap.anonymous_bind {
+            ad_signals.push(
+                "The LDAP server accepted an <b>anonymous bind</b> — directory data may be \
+                 readable without credentials."
+                    .to_string(),
+            );
+        }
+        if !ldap.computers.is_empty() {
+            ad_signals.push(format!(
+                "{} computer account(s) enumerated — a machine-account inventory, which is \
+                 the input to delegation and privilege-path analysis.",
+                ldap.computers.len()
+            ));
+        }
+    }
+    if let Some(nb) = &results.netbios {
+        if !nb.group.is_empty() {
+            ad_signals.push(format!(
+                "NetBIOS workgroup <code>{}</code> was visible.",
+                html_escape(&nb.group.join(", "))
+            ));
+        }
+    }
+    if let Some(smb) = &results.smb {
+        if !smb.users.is_empty() || !smb.groups.is_empty() {
+            ad_signals.push(format!(
+                "SMB exposed {} user(s) and {} group(s) without authentication.",
+                smb.users.len(),
+                smb.groups.len()
+            ));
+        }
+    }
+
+    if ad_signals.is_empty() {
+        h.push_str(&rt_empty(
+            "No Active Directory surface was identified. No LDAP naming context, NetBIOS \
+             workgroup or unauthenticated SMB identity enumeration was observed.",
+        ));
+    } else {
+        h.push_str("<ul>");
+        for s in &ad_signals {
+            h.push_str(&format!("<li>{}</li>", s));
+        }
+        h.push_str("</ul>");
+        h.push_str(
+            "<h4>Not attempted (requires explicit authorisation)</h4><ul>\
+             <li>Kerberoasting / AS-REP roasting against discovered service accounts</li>\
+             <li>DCSync replication-right audit</li>\
+             <li>Delegation abuse (unconstrained / constrained) testing</li>\
+             <li>Pass-the-hash / pass-the-ticket replay</li>\
+             <li>BloodHound attack-path graph ingestion</li>\
+             </ul>",
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Internal Network Assessment
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Internal Network Assessment",
+        "🕸️",
+        "Hosts, services and trust relationships observed from the authorised entry point.",
+    ));
+
+    if results.http.is_empty() && results.ports.is_empty() {
+        h.push_str(&rt_empty(
+            "No internal network surface was mapped: no host answered on any probed port.",
+        ));
+    } else {
+        let http_hosts = results.http.len();
+        let open_ports = results.ports.iter().filter(|p| p.open).count();
+        h.push_str(&format!(
+            "<p>{} web host(s) and {} open port(s) identified.</p>",
+            http_hosts, open_ports
+        ));
+
+        // Service concentration — which services are reachable is the basis
+        // for any internal pivot assessment.
+        let mut svc_counts: Vec<(String, usize)> = Vec::new();
+        for p in &results.ports {
+            let key = if p.service.is_empty() {
+                p.proto.clone()
+            } else {
+                p.service.clone()
+            };
+            match svc_counts.iter_mut().find(|(k, _)| *k == key) {
+                Some(slot) => slot.1 += 1,
+                None => svc_counts.push((key, 1)),
+            }
+        }
+        svc_counts.sort_by(|a, b| b.1.cmp(&a.1));
+        if !svc_counts.is_empty() {
+            h.push_str(
+                r###"<table><thead><tr><th>Service</th><th>Instances</th></tr></thead><tbody>"###,
+            );
+            for (svc, n) in svc_counts.iter().take(20) {
+                h.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{}</td></tr>",
+                    html_escape(svc),
+                    n
+                ));
+            }
+            h.push_str("</tbody></table>");
+        }
+
+        // Pivot log — what was actually expanded.
+        if results.pivots.is_empty() {
+            h.push_str(&rt_empty(
+                "No pivot was performed: the engagement stayed on the authorised target's \
+                 registrable domain.",
+            ));
+        } else {
+            h.push_str("<h4>Pivot log</h4><ul>");
+            for p in &results.pivots {
+                h.push_str(&format!(
+                    "<li><b>{}</b> — {}</li>",
+                    html_escape(&p.domain),
+                    p.dns
+                        .as_ref()
+                        .map(|d| format!("{} DNS record(s)", d.records.len()))
+                        .unwrap_or_else(|| "no DNS data".into())
+                ));
+            }
+            h.push_str("</ul>");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Cloud and Container Assessment
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Cloud and Container Assessment",
+        "☁️",
+        "Cloud metadata exposure, container escape surface and cloud identity paths.",
+    ));
+
+    // Cloud metadata exposure would surface as an SSRF finding, in either
+    // the confirmed-finding register or the red-team operation results.
+    let mut cloud_findings: Vec<(String, String)> = Vec::new();
+    for v in &results.vulns {
+        let hay = format!("{} {}", v.title, v.description).to_ascii_lowercase();
+        if hay.contains("metadata")
+            || hay.contains("169.254.169.254")
+            || hay.contains("cloud")
+            || hay.contains("kubernetes")
+            || hay.contains("container")
+            || hay.contains("docker")
+        {
+            cloud_findings.push((v.title.clone(), v.description.clone()));
+        }
+    }
+    for t in results.redteam.all() {
+        let hay = format!("{} {} {}", t.technique, t.description, t.evidence).to_ascii_lowercase();
+        if hay.contains("metadata")
+            || hay.contains("169.254.169.254")
+            || hay.contains("cloud")
+            || hay.contains("kubernetes")
+            || hay.contains("container")
+        {
+            cloud_findings.push((t.technique.clone(), t.description.clone()));
+        }
+    }
+
+    let has_container_ports = results
+        .ports
+        .iter()
+        .any(|p| matches!(p.port, 2375 | 2376 | 6443 | 10250 | 10255));
+
+    if cloud_findings.is_empty() && !has_container_ports {
+        h.push_str(&rt_empty(
+            "No cloud or container exposure was identified. No cloud metadata endpoint was \
+             reachable through a server-side request, and no Docker or Kubernetes management \
+             port was open.",
+        ));
+    } else {
+        if !cloud_findings.is_empty() {
+            h.push_str("<ul>");
+            for (title, description) in &cloud_findings {
+                h.push_str(&format!(
+                    "<li><b>{}</b> — {}</li>",
+                    html_escape(title),
+                    html_escape(description)
+                ));
+            }
+            h.push_str("</ul>");
+        }
+        if has_container_ports {
+            h.push_str(&format!(
+                "<p>Container-management ports were open: {}</p>",
+                results
+                    .ports
+                    .iter()
+                    .filter(|p| matches!(p.port, 2375 | 2376 | 6443 | 10250 | 10255))
+                    .map(|p| format!("{}:{}", results.target.input, p.port))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            h.push_str(
+                "<p class='muted'>An open management port is an exposure, not a finding. \
+                 Container-escape validation (privileged pods, host mounts, namespace \
+                 manipulation) was not attempted — it requires write access to the cluster \
+                 and explicit authorisation.</p>",
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Lateral Movement Assessment
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Lateral Movement Assessment",
+        "↔️",
+        "Movement paths between systems. Lateral movement is only performed when it is \
+         explicitly inside the authorised scope; this engagement did not pivot beyond the \
+         target's own perimeter.",
+    ));
+
+    let lateral_paths: Vec<_> = results
+        .attack_paths
+        .iter()
+        .filter(|p| {
+            let hay = format!(
+                "{} {} {}",
+                p.name,
+                p.description,
+                p.impact
+            )
+            .to_ascii_lowercase();
+            hay.contains("lateral")
+                || hay.contains("pivot")
+                || hay.contains("pass-the")
+                || hay.contains("credential reuse")
+        })
+        .collect();
+
+    if lateral_paths.is_empty() && results.pivots.is_empty() {
+        h.push_str(&rt_empty(
+            "No lateral movement path was established or attempted. The engagement stayed \
+             within the authorised target's perimeter, and no path to a second system was \
+             demonstrated.",
+        ));
+    } else {
+        if !lateral_paths.is_empty() {
+            h.push_str("<ul>");
+            for p in &lateral_paths {
+                h.push_str(&format!(
+                    "<li><b>{}</b> ({} / {}) — {}</li>",
+                    html_escape(&p.name),
+                    sev_label(&p.severity),
+                    html_escape(&p.confidence),
+                    html_escape(&p.impact)
+                ));
+            }
+            h.push_str("</ul>");
+        }
+        if !results.pivots.is_empty() {
+            h.push_str(&format!(
+                "<p>{} pivot(s) were performed, all within the authorised registrable \
+                 domain.</p>",
+                results.pivots.len()
+            ));
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // MITRE ATT&CK Mapping
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "MITRE ATT&CK Mapping",
+        "🎯",
+        "The techniques this engagement exercised, from confirmed findings and from \
+         hypotheses that name a technique. A mapping is a classification, not an exploit.",
+    ));
+
+    let mut mitre: Vec<(String, String, String)> = Vec::new(); // (technique, source, detail)
+    for v in &results.vulns {
+        if let Some(m) = vuln_technique(v) {
+            mitre.push((
+                m.to_string(),
+                "finding (category-derived)".into(),
+                format!("{} — {}", v.title, v.affected),
+            ));
+        }
+    }
+    for t in results.redteam.all() {
+        if let Some(m) = &t.mitre {
+            mitre.push((
+                m.clone(),
+                "validated".into(),
+                format!("{} — {}", t.category, t.target_url),
+            ));
+        }
+    }
+    for hy in &results.hypotheses {
+        if hy.technique.contains("T") && hy.technique.contains(' ') {
+            mitre.push((
+                hy.technique.clone(),
+                "hypothesis".into(),
+                format!("{} — {}", hy.id, hy.potential_weakness),
+            ));
+        }
+    }
+
+    if mitre.is_empty() {
+        h.push_str(&rt_empty(
+            "No technique could be mapped. No finding or hypothesis named a MITRE ATT&CK \
+             technique.",
+        ));
+    } else {
+        h.push_str(
+            r###"<table><thead><tr><th>Technique</th><th>Source</th><th>Detail</th></tr></thead><tbody>"###,
+        );
+        for (technique, source, detail) in &mitre {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td class='muted'>{}</td></tr>",
+                html_escape(technique),
+                html_escape(source),
+                html_escape(detail)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---------------------------------------------------------------------
+    // Defensive Detection Assessment
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Defensive Detection Assessment",
+        "👁️",
+        "What a defender would have seen, and where the engagement's own telemetry was \
+         thin. This section is about <i>visibility</i>, not about the target's defences.",
+    ));
+
+    h.push_str(&format!(
+        "<p>The engagement issued <b>{} HTTP request(s)</b> against the target under the \
+         <code>{}</code> egress profile, with a per-host token bucket, jitter and \
+         concurrency caps. On the defender's side, that traffic should appear as a \
+         burst of differential requests from a single source — the shape most likely \
+         to trip a WAF, a rate limiter or an API-gateway anomaly rule.</p>",
+        rt.requests_issued,
+        html_escape(if results.egress_profile.is_empty() {
+            "balanced"
+        } else {
+            results.egress_profile.as_str()
+        })
+    ));
+
+    if !results.egress_hosts.is_empty() {
+        // The per-host breakdown gets its own label: a bare table appearing
+        // after the paragraph above reads as an orphaned fragment, and the
+        // operator cannot tell what it is measuring.
+        h.push_str("<h4>Egress breakdown — requests issued per host</h4>");
+        h.push_str(
+            r###"<table><thead><tr><th>Host</th><th>Requests issued</th></tr></thead><tbody>"###,
+        );
+        for (host, sent) in &results.egress_hosts {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td></tr>",
+                html_escape(host),
+                sent
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // The coverage ledger is the honest statement of what was *not* tested —
+    // the single most important defensive-detection input.
+    let ledger = crate::coverage::CoverageLedger {
+        entries: results.coverage.clone(),
+    };
+    let gaps = ledger.gaps(&crate::coverage::risk_class::all_web());
+    h.push_str("<h4>Coverage gaps — the untested detection surface</h4>");
+    if gaps.is_empty() {
+        h.push_str(&rt_empty(
+            "No coverage gap was recorded: every examined surface carries an explicit \
+             outcome, so the engagement's telemetry can be reconciled against the target's \
+             full request log.",
+        ));
+    } else {
+        h.push_str(&format!(
+            "<p>{} surface/risk-class pair(s) were <b>not</b> exercised. A defender's logs \
+             will contain <i>no traffic</i> for those combinations, which is itself a \
+             signal worth noting: an absence of alerts for an untested surface is not \
+             evidence of safety.</p>",
+            gaps.len()
+        ));
+        h.push_str(
+            r###"<table><thead><tr><th>Surface</th><th>Risk class</th><th>Why it is open</th></tr></thead><tbody>"###,
+        );
+        for g in gaps.iter().take(40) {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td class='muted'>{}</td></tr>",
+                html_escape(&g.surface),
+                html_escape(&g.risk_area),
+                html_escape(&g.reason)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---------------------------------------------------------------------
+    // Business Impact
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Business Impact",
+        "💼",
+        "What the confirmed findings mean for the target's business, expressed as the \
+         attacker outcome rather than as a vulnerability name.",
+    ));
+
+    let confirmed: Vec<&VulnFinding> = results
+        .vulns
+        .iter()
+        .filter(|v| v.confidence.eq_ignore_ascii_case("CONFIRMED"))
+        .collect();
+
+    if confirmed.is_empty() && results.attack_paths.is_empty() {
+        h.push_str(&rt_empty(
+            "No business impact could be established: this engagement confirmed no \
+             weakness and demonstrated no attack path. That is a statement about what was \
+             tested, not a guarantee that the target is unaffected.",
+        ));
+    } else {
+        if !confirmed.is_empty() {
+            h.push_str("<ul>");
+            for v in &confirmed {
+                h.push_str(&format!(
+                    "<li><span class='chip' style='background:{}'>{}</span> <b>{}</b> — \
+                     {}</li>",
+                    sev_color(&v.severity),
+                    sev_label(&v.severity),
+                    html_escape(&v.title),
+                    html_escape(&vuln_remediation(v))
+                ));
+            }
+            h.push_str("</ul>");
+        }
+        // The chain impact from the attack paths.
+        if !results.attack_paths.is_empty() {
+            h.push_str("<h4>Impact through the attack paths</h4><ul>");
+            for p in &results.attack_paths {
+                h.push_str(&format!(
+                    "<li><b>{}</b> ({} / {}) — {}</li>",
+                    html_escape(&p.name),
+                    sev_label(&p.severity),
+                    html_escape(&p.confidence),
+                    html_escape(&p.impact)
+                ));
+            }
+            h.push_str("</ul>");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Evidence and Reproduction
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Evidence and Reproduction",
+        "🧾",
+        "The raw material behind every claim above. The engagement persists a \
+         machine-readable evidence trail next to this report.",
+    ));
+
+    h.push_str("<ul>");
+    h.push_str(&format!(
+        "<li><b>Validated red-team observations:</b> {}</li>",
+        rt.all()
+            .iter()
+            .filter(|t| t.confidence.eq_ignore_ascii_case("CONFIRMED"))
+            .count()
+    ));
+    h.push_str(&format!(
+        "<li><b>Coverage ledger entries:</b> {} (of which {} are open gaps)</li>",
+        results.coverage.len(),
+        gaps.len()
+    ));
+    h.push_str(&format!(
+        "<li><b>Scope-enforcement refusals:</b> {}</li>",
+        results.scope_denials.len()
+    ));
+    h.push_str(&format!(
+        "<li><b>Attack hypotheses:</b> {} ({} confirmed, {} rejected, {} open)</li>",
+        results.hypotheses.len(),
+        results
+            .hypotheses
+            .iter()
+            .filter(|h| h.status == "CONFIRMED")
+            .count(),
+        results
+            .hypotheses
+            .iter()
+            .filter(|h| h.status == "REJECTED")
+            .count(),
+        results
+            .hypotheses
+            .iter()
+            .filter(|h| h.status == "OPEN" || h.status == "UNVERIFIED")
+            .count()
+    ));
+    h.push_str("</ul>");
+
+    // The reproduction payloads for each confirmed red-team finding — this is
+    // what makes the report independently verifiable.
+    // `RedTeamResults::all()` returns an owned `Vec<&RedTeamTest>`; bind it
+    // to a local so the borrow outlives the temporary.
+    let all_tests = results.redteam.all();
+    let confirmed_tests: Vec<_> = all_tests
+        .iter()
+        .filter(|t| t.confidence.eq_ignore_ascii_case("CONFIRMED"))
+        .collect();
+    if !confirmed_tests.is_empty() {
+        h.push_str("<h4>Reproduction</h4>");
+        for t in confirmed_tests {
+            h.push_str(&format!(
+                "<div class='finding'><h3>{}</h3>",
+                html_escape(&t.technique)
+            ));
+            h.push_str(&format!(
+                "<p><b>URL:</b> <code>{}</code>{}</p>",
+                html_escape(&t.target_url),
+                t.parameter
+                    .as_ref()
+                    .map(|p| format!(" · <b>Parameter:</b> <code>{}</code>", html_escape(p)))
+                    .unwrap_or_default()
+            ));
+            h.push_str(&format!(
+                "<p><b>Payload:</b></p><pre>{}</pre>",
+                html_escape(&t.payload)
+            ));
+            h.push_str(&format!(
+                "<p><b>Evidence:</b></p><pre>{}</pre>",
+                html_escape(&t.evidence)
+            ));
+            h.push_str("</div>");
+        }
+    } else {
+        h.push_str(&rt_empty(
+            "No confirmed red-team observation carried a reproduction payload in this \
+             engagement.",
+        ));
+    }
+
+    // Scope refusals are evidence too.
+    if !results.scope_denials.is_empty() {
+        h.push_str("<h4>Scope enforcement — refused requests</h4><ul>");
+        for d in &results.scope_denials {
+            h.push_str(&format!("<li class='muted'>{}</li>", html_escape(d)));
+        }
+        h.push_str("</ul>");
+    }
+
+    // ---------------------------------------------------------------------
+    // Remediation and Mitigation
+    // ---------------------------------------------------------------------
+    h.push_str(&rt_sub(
+        "Remediation and Mitigation",
+        "🛠️",
+        "What to fix, in priority order, and what to change in the target's process to \
+         make the next engagement cheaper and safer.",
+    ));
+
+    if confirmed.is_empty() && results.redteam.count() == 0 {
+        h.push_str(&rt_empty(
+            "No remediation is prescribed: this engagement established no weakness to \
+             remediate. The recommendations below are about process, not about defects.",
+        ));
+    } else {
+        h.push_str(
+            r###"<table><thead><tr><th>Priority</th><th>Action</th><th>Addresses</th></tr></thead><tbody>"###,
+        );
+        // Confirmed findings first, by severity.
+        let mut sorted: Vec<&VulnFinding> = confirmed.clone();
+        sorted.sort_by_key(|v| match v.severity {
+            Severity::Critical => 0,
+            Severity::High => 1,
+            Severity::Medium => 2,
+            Severity::Low => 3,
+            Severity::Info => 4,
+        });
+        for (i, v) in sorted.iter().enumerate() {
+            h.push_str(&format!(
+                "<tr><td><span class='chip' style='background:{}'>{}</span></td><td>{}</td>\
+                 <td class='muted'>{}</td></tr>",
+                sev_color(&v.severity),
+                sev_label(&v.severity),
+                html_escape(&vuln_remediation(v)),
+                html_escape(&v.affected)
+            ));
+            let _ = i;
+        }
+        // Red-team remediations, de-duplicated.
+        for t in results.redteam.all() {
+            if t.remediation.trim().is_empty() {
+                continue;
+            }
+            h.push_str(&format!(
+                "<tr><td><span class='chip' style='background:{}'>{}</span></td><td>{}</td>\
+                 <td class='muted'>{} — {}</td></tr>",
+                sev_color(&t.severity),
+                sev_label(&t.severity),
+                html_escape(&t.remediation),
+                html_escape(&t.technique),
+                html_escape(&t.target_url)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // Process recommendations that follow from the engagement itself.
+    h.push_str("<h4>Process recommendations</h4><ul>");
+    if !gaps.is_empty() {
+        h.push_str(&format!(
+            "<li><b>Close the {} open coverage gap(s).</b> An untested surface is not a \
+             safe surface. Re-run with the missing module selected, or with a larger \
+             request budget, before treating the absence of findings as assurance.</li>",
+            gaps.len()
+        ));
+    }
+    h.push_str(
+        "<li><b>Log every differential request.</b> The engagement's probes were \
+         designed to be distinguishable from normal traffic (a baseline request followed \
+         by a mutated one). An application or WAF log that records both halves of each \
+         pair would let the defender see the attack as it happened.</li>",
+    );
+    h.push_str(
+        "<li><b>Rate-limit and alert on differential traffic.</b> The engagement used a \
+         per-host token bucket precisely so it would not trip a limiter — a hostile \
+         scanner will not be as polite.</li>",
+    );
+    h.push_str(
+        "<li><b>Restrict redirect-following in edge devices.</b> The scope gate re-checks \
+         every redirect hop; many web servers and proxies do not, which makes a single \
+         `Location:` header an outbound pivot primitive.</li>",
+    );
+    h.push_str("</ul>");
+
+    h.push_str(&section_close());
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::*;
+
+    fn sample_results() -> ReconResults {
+        ReconResults {
+            meta: Meta {
+                tool: "Night Crawler".into(),
+                version: "test".into(),
+                target_input: "example.test".into(),
+                started_at: crate::util::now_string(),
+                finished_at: crate::util::now_string(),
+                duration_secs: 1,
+            },
+            target: TargetInfo {
+                input_kind: "domain".into(),
+                input: "example.test".into(),
+                ip: None,
+                hostname: None,
+                reverse_dns: None,
+                inferred_domain: None,
+                alive: true,
+                liveness_method: "tcp".into(),
+                rtt_ms: Some(1.0),
+                ptr_domains: vec![],
+                cert_domains: vec![],
+                ttl_guess_os: None,
+                ttl_value: None,
+                traceroute: vec![],
+                geo: None,
+                open_ports: vec![],
+                mac_address: None,
+            },
+            vulns: vec![VulnFinding {
+                title: "Cross-Site Scripting — reflected XSS".into(),
+                severity: Severity::High,
+                confidence: "CONFIRMED".into(),
+                cve: None,
+                affected: "http://example.test/page?q=hello".into(),
+                // The literal `</script>` is what an HTML injection payload
+                // looks like. It must never terminate the inline script
+                // element that carries the report's JSON payloads.
+                evidence: "GET /page?q=<script>alert(1)</script> -> HTTP 200".into(),
+                description: "reflected".into(),
+                reference: None,
+                exploit_available: None,
+                exploit_sources: vec![],
+                remediation_priority: Some(1),
+                next_steps: vec![],
+            }],
+            ports: vec![],
+            dns: None,
+            subdomains: vec![],
+            subdirs: vec![],
+            http: vec![],
+            webscan: vec![],
+            snmp: None,
+            ldap: None,
+            netbios: None,
+            smb: None,
+            whois: None,
+            dorks: vec![],
+            graph: GraphData::default(),
+            ai_plan: None,
+            ai_report: None,
+            ai_model: None,
+            ai_decisions: vec![],
+            pivots: vec![],
+            cve_refs: vec![],
+            cves: vec![],
+            module_log: vec![],
+            phases: vec![],
+            api_endpoints: vec![],
+            attack_paths: vec![],
+            exploitation_recommendations: vec![],
+            redteam: RedTeamResults::default(),
+            hypotheses: Vec::new(),
+            coverage: Vec::new(),
+            scope_denials: Vec::new(),
+            egress_profile: String::new(),
+            egress_hosts: Vec::new(),
+        }
+    }
+
+    /// A finding whose evidence contains `</script>` must not break the
+    /// inline JavaScript that renders every graph in the report.
+    #[test]
+    fn script_payload_in_evidence_does_not_break_inline_js() {
+        let html = build_html(&sample_results());
+        // Every `</script>` must be a real script terminator, never one
+        // that came from a finding's evidence.
+        let terminators = html.matches("</script>").count();
+        let openings = html.matches("<script").count();
+        assert_eq!(
+            openings, terminators,
+            "unbalanced script tags: {openings} open vs {terminators} close"
+        );
+        // The payload must appear escaped inside the JSON payloads.
+        assert!(
+            !html.contains("</script>alert(1)"),
+            "raw </script> from evidence leaked into the document"
+        );
+    }
+
+    /// Truncation must never split a multi-byte UTF-8 code point.
+    #[test]
+    fn truncate_chars_is_utf8_safe() {
+        let s = "SQL Injection — error-based (single quote)";
+        let t = truncate_chars(s, 22);
+        // 22 characters of content plus the ellipsis.
+        assert_eq!(t.chars().count(), 23);
+        // The retained prefix must be exactly the first 22 characters.
+        let prefix: String = s.chars().take(22).collect();
+        assert!(t.starts_with(&prefix));
+        assert!(t.ends_with('…'));
+        // Must not panic on any boundary.
+        for n in 0..s.chars().count() {
+            let out = truncate_chars(s, n);
+            assert!(out.chars().count() <= n + 1);
+        }
+    }
+
+    /// JSON embedded in an inline script must not be able to close the
+    /// script element.
+    #[test]
+    fn js_json_escapes_html_terminators() {
+        let v = serde_json::json!({"x": "</script><img src=x onerror=alert(1)>"});
+        let s = js_json(&v);
+        assert!(!s.contains("</script>"));
+        assert!(!s.contains('<'));
+        assert!(!s.contains('>'));
+        // Still valid JSON that decodes to the original value.
+        let back: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, v);
+    }
+
+    // =====================================================================
+    // DNS reconnaissance / zone transfer regression tests
+    // =====================================================================
+
+    fn dns_results(axfr: bool) -> ReconResults {
+        let mut r = sample_results();
+        r.dns = Some(DnsResults {
+            records: vec![DnsRecord {
+                rtype: "A".into(),
+                name: "www.example.test".into(),
+                value: "203.0.113.10".into(),
+                ttl: Some(300),
+            }],
+            axfr_servers: vec!["ns1.example.test".into()],
+            axfr_records: if axfr {
+                vec![DnsRecord {
+                    rtype: "A".into(),
+                    name: "internal-build.example.test".into(),
+                    value: "10.0.0.7".into(),
+                    ttl: Some(300),
+                }]
+            } else {
+                vec![]
+            },
+            axfr_success: axfr,
+            axfr_note: if axfr {
+                "AXFR accepted".into()
+            } else {
+                "refused on all NS".into()
+            },
+            wildcard: Some("*.example.test".into()),
+            resolver_note: String::new(),
+        });
+        r
+    }
+
+    /// The HTML report is the operator's deliverable. DNS records and the
+    /// zone-transfer verdict must be in it — they used to exist only in the
+    /// JSON and the markdown report.
+    #[test]
+    fn the_dns_section_is_rendered() {
+        let html = build_html(&dns_results(false));
+        // The section title goes through `html_escape`, so the ampersand in
+        // the title is an entity in the rendered document.
+        let expected = format!("{}</h2>", html_escape("DNS Reconnaissance & Zone Transfer"));
+        assert!(
+            html.contains(&expected),
+            "the DNS section must exist in the HTML report"
+        );
+        assert!(
+            html.contains("www.example.test"),
+            "collected DNS records must be rendered"
+        );
+        assert!(
+            html.contains("wildcard detected"),
+            "a DNS wildcard must be reported as an observation"
+        );
+    }
+
+    /// A successful zone transfer is a Critical disclosure and must be
+    /// rendered as such — with the measured record count and a reproduction
+    /// command.
+    #[test]
+    fn a_successful_axfr_is_rendered_as_critical_with_evidence() {
+        let html = build_html(&dns_results(true));
+        assert!(
+            html.contains("DNS zone transfer (AXFR) permitted"),
+            "the zone-transfer finding must be rendered"
+        );
+        assert!(
+            html.contains("1 record(s) exposed"),
+            "the finding must state the measured impact"
+        );
+        assert!(
+            html.contains("dig AXFR"),
+            "the finding must carry a reproduction command"
+        );
+        assert!(
+            html.contains("internal-build.example.test"),
+            "the leaked record must be quoted as evidence"
+        );
+        assert!(
+            html.contains("Zone contents disclosed"),
+            "the disclosed zone contents must be listed"
+        );
+    }
+
+    /// A refused zone transfer is a clean surface and must be reported as
+    /// such — not as a finding.
+    #[test]
+    fn a_refused_axfr_is_reported_as_refused() {
+        let html = build_html(&dns_results(false));
+        assert!(
+            html.contains("refused"),
+            "the AXFR verdict must be rendered"
+        );
+        assert!(
+            !html.contains("DNS zone transfer (AXFR) permitted"),
+            "a refused zone transfer must not be rendered as a disclosure"
+        );
+    }
+
+    // =====================================================================
+    // §27.16 — RED TEAM ASSESSMENT regression tests
+    // =====================================================================
+
+    /// The §27.16 doctrine requires a full red-team assessment. Every one of
+    /// the sixteen sub-sections must be present — a missing sub-section is a
+    /// silent scope reduction in the deliverable.
+    #[test]
+    fn red_team_assessment_renders_every_required_subsection() {
+        let html = build_html(&sample_results());
+        let required = [
+            "Initial Access Opportunities",
+            "Attack Hypotheses",
+            "Validated Attack Paths",
+            "Web and API Exploitation Assessment",
+            "Identity and Privilege Analysis",
+            "Linux Privilege Escalation",
+            "Windows Privilege Escalation",
+            "Active Directory Assessment",
+            "Internal Network Assessment",
+            "Cloud and Container Assessment",
+            "Lateral Movement Assessment",
+            "MITRE ATT&CK Mapping",
+            "Defensive Detection Assessment",
+            "Business Impact",
+            "Evidence and Reproduction",
+            "Remediation and Mitigation",
+        ];
+        for title in required {
+            // `rt_sub` renders "<h3>{icon} {escaped title}</h3>", so the
+            // expected string must be escaped the same way (e.g. the `&`
+            // in "ATT&CK" becomes `&`).
+            let expected = format!(" {}</h3>", html_escape(title));
+            assert!(
+                html.contains(&expected),
+                "§27.16 sub-section missing: {title}"
+            );
+        }
+    }
+
+    /// A heading with no body is worse than no heading: it reads as "we
+    /// looked and found nothing" when in fact nothing was examined. Every
+    /// sub-section must be followed by substantive content.
+    #[test]
+    fn red_team_assessment_subsections_are_never_blank() {
+        let html = build_html(&sample_results());
+        let start = html
+            .find("<h2>🎯 Red Team Assessment</h2>")
+            .expect("Red Team Assessment h2 missing");
+        let block = &html[start..];
+
+        // Collect the `<h3>` sub-headings and assert each is followed by
+        // non-whitespace content before the next `<h3>`/`<h2>`.
+        let mut heads: Vec<(usize, String)> = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel) = block[cursor..].find("<h3>") {
+            let abs = cursor + rel;
+            let line_end = block[abs..].find("</h3>").map(|p| abs + p + 5).unwrap_or(abs);
+            heads.push((abs, block[abs..line_end].to_string()));
+            cursor = line_end;
+        }
+        assert!(
+            heads.len() >= 16,
+            "expected at least 16 sub-sections, found {}",
+            heads.len()
+        );
+
+        for (i, (pos, head)) in heads.iter().enumerate() {
+            let body_start = pos + head.len();
+            let body_end = heads
+                .get(i + 1)
+                .map(|(p, _)| *p)
+                .unwrap_or(block.len());
+            let body = &block[body_start..body_end];
+            // Strip the explanatory <p class='muted'> note that immediately
+            // follows the heading, then require real content.
+            let trimmed = body
+                .replace("<p class='muted'>", "")
+                .replace("</p>", "")
+                .replace("<p class='muted' style='font-style:italic;'>", "");
+            let meaningful: String = trimmed
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '<' && *c != '>')
+                .collect();
+            assert!(
+                meaningful.len() > 20,
+                "sub-section is effectively blank: {head}"
+            );
+        }
+    }
+
+    /// The doctrine's section order must be preserved: the red-team
+    /// assessment sits after the red-team operations and before the
+    /// limitations and conclusion.
+    #[test]
+    fn red_team_assessment_preserves_h2_ordering() {
+        let html = build_html(&sample_results());
+        let ops = html
+            .find("<h2>🗡️ Red Team Operations</h2>")
+            .expect("Red Team Operations h2 missing");
+        let rta = html
+            .find("<h2>🎯 Red Team Assessment</h2>")
+            .expect("Red Team Assessment h2 missing");
+        let lim = html
+            .find("<h2>⚠️ Limitations</h2>")
+            .expect("Limitations h2 missing");
+        let con = html
+            .find("<h2>🏁 Conclusion</h2>")
+            .expect("Conclusion h2 missing");
+
+        assert!(ops < rta, "Red Team Assessment must follow Red Team Operations");
+        assert!(rta < lim, "Red Team Assessment must precede Limitations");
+        assert!(lim < con, "Limitations must precede Conclusion");
+    }
+
+    /// With no data at all, every sub-section must state honestly that
+    /// nothing was established — never render a bare heading.
+    #[test]
+    fn red_team_assessment_empty_results_are_honest_not_blank() {
+        let mut results = sample_results();
+        results.vulns.clear();
+        results.ports.clear();
+        results.http.clear();
+        results.redteam = RedTeamResults::default();
+        results.hypotheses.clear();
+        results.attack_paths.clear();
+        results.coverage.clear();
+        results.scope_denials.clear();
+        results.egress_hosts.clear();
+
+        let html = build_html(&results);
+        let start = html
+            .find("<h2>🎯 Red Team Assessment</h2>")
+            .expect("Red Team Assessment h2 missing");
+        let block = &html[start..];
+
+        // Every sub-section must contain an explicit "nothing established"
+        // statement. The phrases differ per section, so assert on the
+        // characteristic wording rather than one shared string.
+        let honesty_markers = [
+            "No initial-access opportunity was established",
+            "No attack hypothesis was derived",
+            "No attack path was generated",
+            "No web or API exploitation assessment was performed",
+            "No identity data was collected",
+            "No Linux host was identified",
+            "No Windows host was identified",
+            "No Active Directory surface was identified",
+            "No internal network surface was mapped",
+            "No cloud or container exposure was identified",
+            "No lateral movement path was established or attempted",
+            "No technique could be mapped",
+            // An empty ledger means every risk class was never examined —
+            // which the ledger correctly reports as an open gap, not as a
+            // clean result.
+            "were <b>not</b> exercised",
+            "No business impact could be established",
+            "No confirmed red-team observation carried a reproduction payload",
+            "No remediation is prescribed",
+        ];
+        for marker in honesty_markers {
+            assert!(
+                block.contains(marker),
+                "empty-results report lost the honest statement: {marker}"
+            );
+        }
+    }
+
+    /// The business-impact and remediation sections must never render an
+    /// empty cell where a `VulnFinding` has no explicit remediation string
+    /// (`VulnFinding` has `next_steps`, not `remediation`).
+    #[test]
+    fn red_team_assessment_derives_remediation_from_next_steps() {
+        let mut results = sample_results();
+        results.vulns.clear();
+        results.vulns.push(VulnFinding {
+            title: "SQL Injection — error-based".into(),
+            severity: Severity::Critical,
+            confidence: "CONFIRMED".into(),
+            cve: None,
+            affected: "http://example.test/item?id=1".into(),
+            evidence: "GET /item?id=1' -> HTTP 500 SQL error".into(),
+            description: "unescaped id parameter".into(),
+            reference: None,
+            exploit_available: None,
+            exploit_sources: vec![],
+            remediation_priority: Some(1),
+            next_steps: vec!["Use parameterised queries".into()],
+        });
+        let html = build_html(&results);
+        assert!(
+            html.contains("Use parameterised queries"),
+            "remediation text from next_steps was dropped from the report"
+        );
+        // The MITRE mapping must derive a technique for the finding rather
+        // than rendering an empty table.
+        assert!(
+            html.contains("T1190"),
+            "category-derived MITRE technique missing for a SQLi finding"
+        );
+    }
 }

@@ -48,11 +48,36 @@ pub struct AgentTask {
     pub note: String,
 }
 
+/// Whether a live-feed entry is a validated vulnerability or an
+/// observation about the target.
+///
+/// The distinction matters because the live feed and the findings
+/// register are **not** the same thing. The feed also carries
+/// *observations*: an open port, a discovered path, an API endpoint, a
+/// scanner alert, a DNS wildcard, the agent's own plan. Those are real
+/// evidence about the attack surface — but they are not vulnerabilities.
+///
+/// Counting them together produced a terminal banner that claimed 20
+/// findings while the report listed 11: the operator saw two different
+/// numbers for the same engagement and had no way to tell which was
+/// right. The register (`ReconResults::vulns`) is the authoritative
+/// source; the feed is a narrative of how the engagement unfolded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingKind {
+    /// A validated vulnerability — the kind of thing that ends up in the
+    /// report's findings table.
+    Vulnerability,
+    /// An observation about the attack surface.
+    Signal,
+}
+
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub severity: Severity,
     pub category: String,
     pub title: String,
+    /// Whether this entry is a validated vulnerability or an observation.
+    pub kind: FindingKind,
 }
 
 pub struct Progress {
@@ -77,7 +102,7 @@ pub struct AppState {
     pub agent_reasoning: Vec<String>,
     pub agent_tasks: Vec<AgentTask>,
     pub next_finding_rev: u64,
-    /// false while the GUI setup screen is waiting for a target
+    /// false while the onboarding wizard is waiting for a target
     pub scan_started: bool,
     /// Geo IP location data for map display
     pub geo: Option<crate::types::GeoInfo>,
@@ -171,11 +196,23 @@ impl SharedState {
         r
     }
 
+    /// Update a phase by name.
+    ///
+    /// If the phase is not pre-registered it is *inserted* dynamically so
+    /// that dynamically-named phases (e.g. `Red Team Operations — SQL
+    /// Injection`) still render in the live progress feed instead of being
+    /// silently dropped.
     pub fn phase(&self, name: &str, status: PhaseStatus, summary: &str) {
         self.with(|s| {
             if let Some(i) = s.phase_idx(name) {
                 s.phases[i].status = status;
                 s.phases[i].summary = summary.to_string();
+            } else {
+                s.phases.push(Phase {
+                    name: name.to_string(),
+                    status,
+                    summary: summary.to_string(),
+                });
             }
         });
     }
@@ -196,16 +233,43 @@ impl SharedState {
         self.phase(name, PhaseStatus::Failed(reason.to_string()), "");
     }
 
+    /// Record a **validated vulnerability** in the live feed.
+    ///
+    /// Use this only for entries that correspond to a finding in the
+    /// register (`ReconResults::vulns`) — the same set the report's
+    /// findings table lists.
     pub fn finding(&self, severity: Severity, category: &str, title: &str) {
+        self.push_feed(FindingKind::Vulnerability, severity, category, title);
+    }
+
+    /// Record an **observation** in the live feed.
+    ///
+    /// Use this for everything that is evidence about the attack surface
+    /// but not a validated vulnerability: open ports, discovered paths,
+    /// API endpoints, scanner alerts, enumeration results, the agent's
+    /// own status messages.
+    pub fn signal(&self, severity: Severity, category: &str, title: &str) {
+        self.push_feed(FindingKind::Signal, severity, category, title);
+    }
+
+    fn push_feed(&self, kind: FindingKind, severity: Severity, category: &str, title: &str) {
         self.with(|s| {
             s.findings.push(Finding {
                 severity,
                 category: category.into(),
                 title: title.into(),
+                kind,
             });
             let key = category.to_string();
             *s.stats.entry(key).or_insert(0) += 1;
-            *s.stats.entry("findings_total".into()).or_insert(0) += 1;
+            match kind {
+                FindingKind::Vulnerability => {
+                    *s.stats.entry("findings_total".into()).or_insert(0) += 1;
+                }
+                FindingKind::Signal => {
+                    *s.stats.entry("signals_total".into()).or_insert(0) += 1;
+                }
+            }
             s.next_finding_rev += 1;
         });
         self.finding_rev.fetch_add(1, Ordering::Relaxed);
@@ -299,6 +363,14 @@ impl SharedState {
     pub fn set_geo(&self, geo: crate::types::GeoInfo) {
         self.with(|s| {
             s.geo = Some(geo);
+        });
+    }
+
+    /// Record the report file path (printed by the terminal banner and
+    /// shown by the TUI once the engagement finishes).
+    pub fn set_report_path(&self, path: String) {
+        self.with(|s| {
+            s.report_path = Some(path);
         });
     }
 }

@@ -366,22 +366,39 @@ fn draw_findings(f: &mut Frame, s: &AppState, area: Rect, findings_scroll: usize
                 Severity::Low => ("LOW ", Color::LightYellow),
                 Severity::Info => ("INFO", Color::DarkGray),
             };
-            let cat_color = if finding.category == "nc" {
+            // A signal is evidence about the attack surface, not a validated
+            // vulnerability. Rendering both identically made the feed look
+            // like a list of 20 findings when only a handful were real.
+            // Signals are dimmed and marked with a middot; vulnerabilities
+            // keep the filled bullet.
+            let is_signal = finding.kind == crate::state::FindingKind::Signal;
+            let cat_color = if is_signal {
+                Color::DarkGray
+            } else if finding.category == "nc" {
                 Color::LightMagenta
             } else {
                 Color::Blue
             };
-            let title_color = if finding.category == "nc" {
+            let title_color = if is_signal {
+                Color::DarkGray
+            } else if finding.category == "nc" {
                 Color::LightCyan
             } else {
                 Color::Reset
             };
+            let marker = if is_signal { "·" } else { "●" };
             items.push(ListItem::new(Line::from(vec![
                 Span::styled(" [", Style::default().fg(Color::DarkGray)),
                 Span::styled(sev_label, Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Span::styled("] ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{:<10}", finding.category), Style::default().fg(cat_color)),
-                Span::styled(trunc(&finding.title, (area.width as usize).saturating_sub(16)), Style::default().fg(title_color)),
+                Span::styled(
+                    format!("{} {:<9}", marker, finding.category),
+                    Style::default().fg(cat_color),
+                ),
+                Span::styled(
+                    trunc(&finding.title, (area.width as usize).saturating_sub(18)),
+                    Style::default().fg(title_color),
+                ),
             ])));
         }
 

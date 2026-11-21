@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Write the full report set: report.md, findings.json, link_analysis.mmd, link_analysis.json
-pub fn write_reports(results: &ReconResults, out_root: &Path) -> Result<PathBuf> {
+pub fn write_reports(results: &ReconResults, out_root: &Path, shared: Option<&crate::state::SharedState>) -> Result<PathBuf> {
     let dir = out_root.join(format!(
         "nightcrawler_{}_{}",
         crate::util::safe_dir_name(&results.target.input),
@@ -30,9 +30,81 @@ pub fn write_reports(results: &ReconResults, out_root: &Path) -> Result<PathBuf>
     std::fs::write(dir.join("report.md"), md)?;
 
     let html_path = dir.join("report.html");
-    std::fs::write(&html_path, crate::report_html::build_html(results))?;
+    // A reporting bug must never destroy the scan results. If the graphical
+    // renderer panics, fall back to a minimal but complete HTML document so
+    // the operator still gets the findings — a partial report beats none.
+    let html = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::report_html::build_html(results)
+    })) {
+        Ok(h) => h,
+        Err(_) => fallback_html(results),
+    };
+    std::fs::write(&html_path, html)?;
+
+    // Record the report location so the terminal banner and the TUI can
+    // point the operator at the deliverable.
+    if let Some(shared) = shared {
+        shared.set_report_path(html_path.to_string_lossy().to_string());
+    }
+
+    // Persistent assessment state (doctrine §30). The engagement must be
+    // resumable: the scope, the state, the asset inventory, the hypothesis
+    // register, the findings, the attack paths and the raw evidence are
+    // written next to the reports so the next run can pick up where this
+    // one stopped.
+    //
+    // A failure here must never destroy the report: the assessment state is
+    // a continuity aid, the report is the deliverable.
+    match crate::assessment::persist(results, out_root, Some(&dir)) {
+        Ok(adir) => {
+            if let Some(shared) = shared {
+                shared.log(format!(
+                    "Assessment state persisted to {}",
+                    adir.display()
+                ));
+            }
+        }
+        Err(e) => {
+            if let Some(shared) = shared {
+                shared.log(format!("⚠️  assessment state not persisted: {e}"));
+            }
+        }
+    }
 
     Ok(html_path)
+}
+
+/// Minimal, dependency-free HTML fallback used when the graphical renderer
+/// panics. It still carries the complete findings table so the operator is
+/// never left with an empty report.
+fn fallback_html(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\">");
+    h.push_str("<title>NightCrawler Report</title>");
+    h.push_str("<style>body{background:#0b0f14;color:#d7e0ea;font-family:ui-monospace,Menlo,monospace;margin:2rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #243040;padding:.4rem .6rem;text-align:left}th{background:#121a24}.CRITICAL{color:#ff5f56}.HIGH{color:#ff9f43}.MEDIUM{color:#feca57}.LOW{color:#48dbfb}.INFO{color:#a4b0be}</style>");
+    h.push_str("</head><body>");
+    h.push_str("<h1>NightCrawler Adversary Simulation Report</h1>");
+    h.push_str("<p><b>Note:</b> the graphical renderer failed and this is the reduced fallback report. The raw findings remain available in <code>findings.json</code>.</p>");
+    h.push_str(&format!(
+        "<h2>Target: {}</h2><p>{} finding(s) across {} open port(s).</p>",
+        crate::report_html::html_escape(&results.target.input),
+        results.vulns.len(),
+        results.target.open_ports.len()
+    ));
+    h.push_str("<h2>Findings</h2><table><thead><tr><th>Severity</th><th>Title</th><th>Affected</th><th>Confidence</th><th>Evidence</th></tr></thead><tbody>");
+    for v in &results.vulns {
+        h.push_str(&format!(
+            "<tr><td class=\"{}\">{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            format!("{:?}", v.severity).to_uppercase(),
+            format!("{:?}", v.severity).to_uppercase(),
+            crate::report_html::html_escape(&v.title),
+            crate::report_html::html_escape(&v.affected),
+            crate::report_html::html_escape(&v.confidence),
+            crate::report_html::html_escape(&v.evidence),
+        ));
+    }
+    h.push_str("</tbody></table></body></html>");
+    h
 }
 
 fn build_mermaid_from_graph(graph: &crate::types::GraphData) -> String {
@@ -59,6 +131,67 @@ fn sev_tag(s: Severity) -> &'static str {
         Severity::Low => "LOW",
         Severity::Info => "INFO",
     }
+}
+
+/// Markdown block describing the red-team operations that were executed.
+fn redteam_markdown(results: &ReconResults) -> String {
+    use crate::types::RedTeamTest;
+
+    let rt = &results.redteam;
+    let mut m = String::new();
+    m.push_str("## Red Team Operations\n\n");
+    m.push_str(&format!(
+        "| | |\n|---|---|\n| **Operations executed** | {} |\n| **Endpoints tested** | {} |\n| **Parameters probed** | {} |\n| **HTTP requests issued** | {} |\n| **Suite duration** | {}s |\n\n",
+        rt.count(),
+        rt.endpoints_tested,
+        rt.parameters_tested,
+        rt.requests_issued,
+        rt.duration_secs
+    ));
+
+    let cats: Vec<(&str, &Vec<RedTeamTest>)> = vec![
+        ("SQL Injection", &rt.sqli),
+        ("Cross-Site Scripting", &rt.xss),
+        ("Broken Access Control", &rt.access_control),
+        ("Enumeration", &rt.enumeration),
+        ("Server-Side Injection", &rt.injection),
+    ];
+
+    for (title, tests) in cats {
+        m.push_str(&format!("### {}\n\n", title));
+        if tests.is_empty() {
+            m.push_str(&format!(
+                "_No {} issues detected across the probed surface._\n\n",
+                title
+            ));
+            continue;
+        }
+        m.push_str("| Severity | Technique | Target | Confidence | Evidence | Remediation |\n|---|---|---|---|---|---|\n");
+        for t in tests {
+            let target = match &t.parameter {
+                Some(p) => format!("{} [{}]", t.target_url, p),
+                None => t.target_url.clone(),
+            };
+            let refs = match (&t.cwe, &t.mitre) {
+                (Some(c), Some(mi)) => format!(" ({}, {})", c, mi),
+                (Some(c), None) => format!(" ({})", c),
+                (None, Some(mi)) => format!(" ({})", mi),
+                (None, None) => String::new(),
+            };
+            m.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {}{} |\n",
+                sev_tag(t.severity),
+                t.technique.replace('|', "\\|"),
+                target.replace('|', "\\|"),
+                t.confidence,
+                t.evidence.replace('\n', " ").replace('|', "\\|"),
+                t.remediation.replace('|', "\\|"),
+                refs
+            ));
+        }
+        m.push('\n');
+    }
+    m
 }
 
 pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
@@ -130,13 +263,13 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
     }
 
     // Vulnerability findings
-    m.push_str("## Vulnerability Findings (fingerprint-matched)\n\n");
+    m.push_str("## Vulnerability Findings\n\n");
     if results.vulns.is_empty() {
         m.push_str("_No version-based CVE matches or exposure findings from the local fingerprint database._\n\n");
     } else {
         for v in &results.vulns {
             m.push_str(&format!(
-                "### [{}] {} {}\n\n- **Severity:** {}\n- **Affected:** {}\n- **Evidence:** {}\n- {}\n{}\n\n",
+                "### [{}] {} {}\n\n- **Severity:** {}\n- **Affected:** {}\n- **Evidence:** {}\n- {}\n{}\n{}\n\n",
                 sev_tag(v.severity),
                 v.title,
                 v.cve.clone().map(|c| format!("({})", c)).unwrap_or_default(),
@@ -147,10 +280,25 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
                 v.reference
                     .clone()
                     .map(|r| format!("- **Reference:** {}", r))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                if v.next_steps.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "- **Next Steps:**\n{}",
+                        v.next_steps
+                            .iter()
+                            .map(|s| format!("  - {}", s))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                },
             ));
         }
     }
+
+    // Red-team operations
+    m.push_str(&redteam_markdown(results));
 
     // DNS
     if let Some(dns) = &results.dns {
@@ -540,20 +688,86 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
 
 fn fallback_summary(results: &ReconResults) -> String {
     let mut s = String::new();
-    s.push_str("_AI analysis disabled or unavailable — rule-based summary._\n\n");
+    s.push_str("_AI analysis disabled or unavailable — rule-based intelligence summary._\n\n");
+
     let open: Vec<_> = results.ports.iter().filter(|p| p.open).collect();
+    let crit = results.vulns.iter().filter(|v| v.severity == Severity::Critical).count();
+    let high = results.vulns.iter().filter(|v| v.severity == Severity::High).count();
+    let med = results.vulns.iter().filter(|v| v.severity == Severity::Medium).count();
+    let low = results.vulns.iter().filter(|v| v.severity == Severity::Low).count();
+
+    // risk score mirrors the HTML dashboard gauge
+    let score: u32 = results
+        .vulns
+        .iter()
+        .map(|v| match v.severity {
+            Severity::Critical => 25,
+            Severity::High => 15,
+            Severity::Medium => 8,
+            Severity::Low => 3,
+            Severity::Info => 1,
+        })
+        .sum::<u32>()
+        .min(100);
+    let rating = if crit > 0 {
+        "CRITICAL"
+    } else if high > 0 {
+        "HIGH"
+    } else if med > 0 {
+        "MEDIUM"
+    } else if low > 0 {
+        "LOW"
+    } else {
+        "MINIMAL"
+    };
+
+    // ---- risk assessment table ---------------------------------------------
+    s.push_str("### Risk Assessment\n\n");
+    s.push_str("| Dimension | Assessment |\n|---|---|\n");
+    s.push_str(&format!("| **Overall Risk** | **{}** |\n", rating));
+    s.push_str(&format!("| **Risk Score** | {}/100 |\n", score));
+    s.push_str(&format!("| **Critical / High** | {} / {} |\n", crit, high));
+    s.push_str(&format!("| **Medium / Low** | {} / {} |\n", med, low));
     s.push_str(&format!(
-        "- Target `{}` is {} ({} open TCP port{}).",
+        "| **Exposed Services** | {} |\n",
+        open.len()
+    ));
+    s.push_str(&format!(
+        "| **Attack Paths** | {} |\n",
+        results.attack_paths.len()
+    ));
+    s.push_str(&format!(
+        "| **Host** | {} |\n\n",
+        results
+            .target
+            .ip
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    ));
+
+    // ---- key intelligence ----------------------------------------------------
+    s.push_str("### Key Intelligence\n\n");
+    s.push_str(&format!(
+        "- Target `{}` is {} ({} open TCP port{}).\n",
         results.target.input,
         if results.target.alive { "up" } else { "not responding" },
         open.len(),
         if open.len() == 1 { "" } else { "s" }
     ));
+    for p in open.iter().take(8) {
+        s.push_str(&format!(
+            "  - `{}` — {}{}\n",
+            p.port,
+            p.product.clone().unwrap_or_else(|| p.service.clone()),
+            match &p.version {
+                Some(v) => format!(" {}", v),
+                None => String::new(),
+            }
+        ));
+    }
     s.push('\n');
-    let crit = results.vulns.iter().filter(|v| v.severity == Severity::Critical).count();
-    let high = results.vulns.iter().filter(|v| v.severity == Severity::High).count();
     s.push_str(&format!(
-        "- {} critical / {} high fingerprint findings from the local CVE matcher.\n",
+        "- {} critical / {} high findings (local fingerprint + NVD product/version matching).\n",
         crit, high
     ));
     if let Some(dns) = &results.dns {
@@ -580,6 +794,40 @@ fn fallback_summary(results: &ReconResults) -> String {
         if ldap.anonymous_bind {
             s.push_str("- LDAP allows anonymous binds and directory data was retrieved.\n");
         }
+    }
+
+    // ---- priority actions ----------------------------------------------------
+    s.push_str("\n### Priority Actions\n\n");
+    let mut actions: Vec<String> = Vec::new();
+    for v in results
+        .vulns
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical | Severity::High))
+        .take(5)
+    {
+        actions.push(format!(
+            "**{}** — {}{}",
+            sev_tag(v.severity),
+            v.title,
+            v.cve
+                .clone()
+                .map(|c| format!(" ({})", c))
+                .unwrap_or_default()
+        ));
+    }
+    if results
+        .dns
+        .as_ref()
+        .map(|d| d.axfr_success)
+        .unwrap_or(false)
+    {
+        actions.push("**CRITICAL** — Restrict zone transfers to trusted secondary resolvers".to_string());
+    }
+    if actions.is_empty() {
+        actions.push("Continue monitoring and re-run reconnaissance after remediation cycles".to_string());
+    }
+    for (i, a) in actions.iter().enumerate() {
+        s.push_str(&format!("{}. {}\n", i + 1, a));
     }
     s.push('\n');
     s
