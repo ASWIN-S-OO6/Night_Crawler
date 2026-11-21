@@ -33,15 +33,52 @@ a terminal, and the deliverable is a file on disk.
 cargo build --release
 ./target/release/night-crawler                 # interactive TUI + setup wizard
 ./target/release/night-crawler 127.0.0.1       # flag-driven, no wizard
-./target/release/night-crawler example.com --recursive --no-ai
+./target/release/night-crawler example.com --no-ai
 ```
 
 - **First run**: provider key → model → target → engine & modules. The key and
   the selected model are **saved** to `~/.config/nightcrawler/provider.toml`.
 - **Every later launch**: the model picker opens with your saved key. Press
   `R` to refresh the model list or `E` to re-enter the key.
+- **The AI-driven OODA agent is the default**, in the CLI and in the TUI. The
+  model observes the evidence, orients on the coverage gaps, and chooses the
+  next action itself.
 - **Tools-only**: `--no-ai` runs the deterministic evidence-driven planner with
   no model calls at all.
+- **Fixed-phase pipeline**: `--fixed-phases` opts back into the legacy ordered
+  module list (port scan → service detect → DNS → web → …). It does not adapt
+  to evidence; it exists for reproducible module-by-module runs.
+
+### Seeing the agent think
+
+The CLI streams the agent's OODA trace live, so an engagement is legible as a
+decision sequence rather than a list of commands:
+
+```
+  ▶ Web & Directory Discovery
+  │ 👁 Observe: depth=0, findings=0, gaps=8
+  │ 🧭 Orient: Analyzing evidence, identifying coverage gaps
+  │   Gap [critical] sqli: Web surface present but SQL injection was never tested …
+  │ 🤔 Decide: Requesting AI decision for next action
+  │ 💰 BUDGET: turn 1/40 | prompt tokens 1/400000 (0%) | healthy
+  │    ↳ AI rationale: Directory enumeration is still uncovered and unlocks the
+  │      remaining web attack surface.
+  │ ⚡ Act: Executing web_dir_enum (depth 1)
+  │ ✔ turn 1 complete: web_dir_enum
+```
+
+Every turn names its **driver**. The final banner states it too:
+
+```
+  ║   Engine     OODA agent (model-driven)                 ║
+  ║   Driver     AI-driven (6 decision(s))                 ║
+```
+
+If the NVIDIA endpoint is unreachable or returns `403`, the agent degrades to
+the deterministic planner and **says so** — the banner turns red and reads
+`Driver: deterministic planner only (10 decision(s)) — the model did NOT drive
+this engagement`. The HTML report carries the same statement, so a run can
+never be mistaken for a model-driven one when it was not.
 
 ```
 ┌ 🕷 NIGHT CRAWLER ─────────────────────────────────────┐
@@ -145,6 +182,11 @@ Every model decision returns strict JSON from a fixed action menu, is
 validated before execution, and falls back to evidence-based defaults — the
 model cannot hallucinate capabilities.
 
+The engine vetoes a decision that would repeat a completed action (doctrine
+§7). A veto is **not** a handover: the model is re-prompted with the
+rejection reason and picks a different route itself. Only a model that keeps
+proposing completed actions hands the next move to the deterministic planner.
+
 ## CLI reference
 
 ```
@@ -159,7 +201,8 @@ night-crawler [OPTIONS] [TARGET]
       --provider-config <FILE>   provider TOML/JSON/env-style file
       --config <FILE>            explicit nightcrawler.toml path
       --list-models              list the account's models and exit
-      --recursive                use the recursive OODA agent instead of fixed phases
+      --recursive                use the recursive OODA agent (this is the default)
+      --fixed-phases             run the legacy ordered module pipeline instead
       --module <MODULE>          red-team operation(s): full, sqli, xss,
                                  access_control, enumeration, injection (repeatable)
       --no-ai                    tools-only, no model calls

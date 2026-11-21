@@ -728,5 +728,88 @@ must be able to inspect, diff and hand-edit it between runs.
 
 ---
 
+# 18. EXECUTION MODE AND DECISION PROVENANCE
+
+> **An engagement must never *look* like something it was not.**
+
+Night Crawler has two execution modes, and the difference between them is the
+difference between an adversary and a script:
+
+| Mode | What drives the action sequence |
+|---|---|
+| **OODA agent** (default) | The model observes the evidence, orients on the coverage gaps, and chooses the next action itself. |
+| **Fixed-phase pipeline** (`--fixed-phases`) | A predetermined module list runs in order. It does not adapt to evidence. |
+
+Three rules make the distinction real rather than cosmetic.
+
+## 18.1 The OODA Agent Is the Default
+
+The CLI and the TUI both run the OODA agent unless the operator explicitly
+opts out with `--fixed-phases`. The fixed pipeline is not the default because
+a default that runs a fixed list is a default that does not think — and the
+whole doctrine is about choosing the next move from the evidence.
+
+## 18.2 The Decision Sequence Must Be Visible
+
+An AI-driven engagement that renders as a list of executed modules is
+indistinguishable from a command chain, and the operator cannot tell whether a
+model is making the decisions. So the decision sequence is part of the
+product, not a debugging aid:
+
+- The **CLI streams the OODA trace live**: Observe (depth, findings, gaps) →
+  Orient (the concrete gaps) → Decide (the model's own rationale, quoted) →
+  Act (the action) → outcome. Each turn is numbered and each rationale is the
+  model's, not the engine's.
+- The **terminal banner** states the engine and the driver:
+  `Engine: OODA agent (model-driven)` and
+  `Driver: AI-driven (6 decision(s))`.
+- The **HTML report** carries the same statement as a badge above the
+  decision list, and every decision is labelled with who selected it.
+
+The rationale is quoted verbatim from the model. An engine-authored
+rationale dressed up as a model's is exactly the misrepresentation this
+section exists to prevent.
+
+## 18.3 A Veto Is Not a Handover
+
+Doctrine §7 forbids repeating a completed action. When the model proposes
+one, the engine **re-prompts it with the rejection reason** and lets it pick
+a different route. Only a model that keeps proposing completed actions hands
+the next move to the deterministic planner.
+
+This distinction matters: diverting to a fixed rule at the first misstep
+turns an AI-driven engagement into a command chain — the model is in the
+loop for the first turn and gone for the rest. The engine's job is to
+constrain the model, not to replace it.
+
+> **Engine implementation.** `MAX_REPROMPTS` (`src/modules/recursive_agent.rs`)
+> bounds the re-prompt loop. The initial reconnaissance pass records its own
+> actions in the action ledger, so work completed before the OODA loop cannot
+> be repeated by it — the ledger is what the model prompt and the
+> deterministic planner both consult.
+
+## 18.4 Degradation Must Be Announced
+
+When the NVIDIA endpoint is unreachable or answers `403`, the agent degrades
+to the deterministic evidence-driven planner so the engagement still
+completes. The degradation is never silent:
+
+- The trace carries `⚠️ AI decision failed …` and
+  `⚠️ AI unusable after repeated failures — agent degraded to deterministic planner`.
+- Every turn taken by the planner says so:
+  `↳ planner rationale: Deterministic planner: …`.
+- The banner's **Driver** row turns red and reads
+  `deterministic planner only (N decision(s)) — the model did NOT drive this engagement`.
+- The HTML report's **Limitations** section states that action selection was
+  not model-driven.
+
+The provenance is derived from the decision log itself
+(`types::provenance_from_decisions`): model-sourced decisions carry a
+`recursive-*` stage, planner-sourced decisions a `deterministic-*` stage. No
+extra state has to be kept in sync, and the persisted results alone are
+enough to prove who was driving.
+
+---
+
 *NightCrawler v0.1.0 — Autonomous Adversary Simulation Agent*
 *Doctrine Version 2.1 — Adversary Simulation Edition (ARTEX doctrine ported)*
