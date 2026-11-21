@@ -36,26 +36,33 @@ cargo build --release
 ./target/release/night-crawler example.com --recursive --no-ai
 ```
 
-- **First run**: provider key → target → model → the setup is **saved** to
-  `~/.config/nightcrawler/provider.toml`.
-- **Every later launch**: only asks for the **target**. Press `m` to pick a
-  different model, `c` to re-enter the provider, or run `--setup` to redo.
+- **First run**: provider key → model → target → engine & modules. The key and
+  the selected model are **saved** to `~/.config/nightcrawler/provider.toml`.
+- **Every later launch**: the model picker opens with your saved key. Press
+  `R` to refresh the model list or `E` to re-enter the key.
 - **Tools-only**: `--no-ai` runs the deterministic evidence-driven planner with
   no model calls at all.
 
 ```
-┌ 🕷 NIGHT CRAWLER — SETUP ───────────────────────────────┐
-│      1 PROVIDER → 2 TARGET → 3 MODEL                   │
-│ Step 1 — NVIDIA provider: key or config file:         │
+┌ 🕷 NIGHT CRAWLER ─────────────────────────────────────┐
+│ API KEY                                                │
 │  > nvapi-xxxx…                                         │
 │  ⠋ Connecting…                                         │
-│  ✔ chat verified against nvidia/nemotron-3.5-lightning  │
-│ Step 2 — Target (IP address or domain):                │
+│ MODEL SELECTION · NVIDIA ONLY                          │
+│  ▸ nvidia/nemotron-3.5-lightning-30b-a3b               │
+│  Model selected: … — verifying in background…          │
+│ TARGET                                                 │
 │  > scanme.nmap.org                                     │
-│  ✔ saved agent: nvidia/nemotron-3.5-lightning          │
-│ Step 3 — pick model → Enter: start scan                │
+│ MODE SELECT · 1 recursive / 2 fixed                    │
+│  Space toggle · A all · N none · Enter start           │
 └────────────────────────────────────────────────────────┘
 ```
+
+**Model selection never waits on the network.** `Enter` applies and saves the
+model and moves straight on to the next step; the live chat ping continues in
+the background, and if it fails it is reported as a **warning** on whichever
+step you are on. A slow, throttled or unauthorised provider therefore can
+never trap you on the picker.
 
 ## What Night Crawler does
 
@@ -258,6 +265,11 @@ Night Crawler/
     ├── mock_nvidia.py          OpenAI-compatible mock NIM answering every decision point.
     ├── vuln_test_server.py     Deliberately vulnerable fixture for end-to-end runs.
     ├── tui_pty_harness.py      Drives the TUI through a pty for smoke tests.
+    ├── tui_model_selection_check.py
+    │                           Regression check: Enter on the model picker must
+    │                           advance the operator even when the provider
+    │                           rejects every chat completion (HTTP 403).
+    ├── vt_screen.py            VT100 screen reconstructor used by the pty checks.
     └── verify_run.py           Cross-artefact consistency checker (banner vs
                                 register vs HTML vs §30 state).
 ```
@@ -265,15 +277,21 @@ Night Crawler/
 ## Testing
 
 ```bash
-cargo test --release                    # 158 unit + 23 integration tests
+cargo test --release                    # 165 unit + 23 integration tests
 python3 tools/vuln_test_server.py 8766 & # start the vulnerable fixture
 ./target/release/night-crawler --recursive --no-ai -o .scratch/e2e -p 8766 --module full 127.0.0.1
 python3 tools/verify_run.py .scratch/e2e
+python3 tools/tui_model_selection_check.py   # TUI: model selection must advance
 ```
 
 `tools/verify_run.py` asserts that the terminal banner, the HTML deliverable,
 the JSON evidence bundle and the §30 persistent state all tell the same
 story — the same findings, the same request count, the same evidence files.
+
+`tools/tui_model_selection_check.py` drives the real TUI through a PTY against
+a provider that lists models but rejects every chat completion with
+`HTTP 403`, and asserts that `Enter` on the model picker still advances to
+the next section (the failure is reported as a warning, never as a stall).
 
 ## Legal
 

@@ -46,11 +46,11 @@ The release test suite was observed with `cargo test --release`:
 
 | Test group | Count |
 |---|---:|
-| Library unit tests | 158 |
+| Library unit tests | 165 |
 | Integration tests | 23 |
 | Binary tests | 0 |
 | Documentation tests | 0 |
-| **Total** | **181** |
+| **Total** | **188** |
 
 Integration-test breakdown:
 
