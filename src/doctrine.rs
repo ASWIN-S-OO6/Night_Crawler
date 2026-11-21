@@ -243,7 +243,7 @@ AVAILABLE ACTIONS:
 1. Prioritise CRITICAL/HIGH gaps.
 2. Address specific identified gaps — never a generic "scan everything".
 3. Prefer actions that unlock NEW attack surface.
-4. Never repeat a completed action (action_history is binding).
+4. Never repeat a completed action (action_history is binding). If you propose one that is already complete, the engine will reject it and re-prompt you with the reason — use that turn to choose a DIFFERENT, not-yet-executed action.
 5. Pivot only within the authorized scope (same registrable domain).
 6. A finding is CONFIRMED only when you triggered it and hold reproducible evidence; otherwise it stays a hypothesis (LIKELY / POSSIBLE / UNCONFIRMED).
 7. When the budget or deadline signal says wrap-up, stop opening new routes and land what you have.

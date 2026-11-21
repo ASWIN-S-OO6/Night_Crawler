@@ -360,6 +360,156 @@ pub struct ReconResults {
     pub egress_hosts: Vec<(String, u64)>,
 }
 
+/// How the engagement's action sequence was actually driven.
+///
+/// The doctrine requires an evidence-driven agent that chooses the next
+/// move. This type makes the difference between "the model drove this" and
+/// "a hard-coded planner drove this" *checkable*, rather than a matter of
+/// what the operator believes happened. An unauthorized NVIDIA endpoint
+/// (HTTP 403) silently demotes the engagement to the deterministic planner;
+/// without this, the run looks identical to a model-driven one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentProvenance {
+    /// Action-selection decisions produced by the model.
+    pub ai_decisions: usize,
+    /// Action-selection decisions produced by the deterministic planner.
+    pub planner_decisions: usize,
+}
+
+impl AgentProvenance {
+    /// The model chose every action.
+    pub fn is_ai_driven(&self) -> bool {
+        self.ai_decisions > 0 && self.planner_decisions == 0
+    }
+
+    /// The model never produced a usable decision — the deterministic
+    /// evidence-driven planner drove the entire engagement.
+    pub fn is_planner_only(&self) -> bool {
+        self.ai_decisions == 0 && self.planner_decisions > 0
+    }
+
+    /// Both drove parts of the engagement.
+    pub fn is_mixed(&self) -> bool {
+        self.ai_decisions > 0 && self.planner_decisions > 0
+    }
+
+    /// No OODA action selection happened at all (fixed-phase pipeline).
+    pub fn is_fixed_phases(&self) -> bool {
+        self.ai_decisions == 0 && self.planner_decisions == 0
+    }
+
+    /// A one-line, operator-facing statement of who was driving.
+    pub fn summary(&self) -> String {
+        match (self.ai_decisions, self.planner_decisions) {
+            (0, 0) => "fixed-phase pipeline (no OODA action selection)".to_string(),
+            (0, p) => format!(
+                "deterministic planner only ({p} decision(s)) — the model did NOT drive this engagement"
+            ),
+            (a, 0) => format!("AI-driven ({a} decision(s))"),
+            (a, p) => format!(
+                "AI-driven ({a} decision(s)) with deterministic fallback for {p} decision(s)"
+            ),
+        }
+    }
+}
+
+impl ReconResults {
+    /// Determine how the engagement's actions were actually selected.
+    ///
+    /// The OODA agent records the model-sourced decisions with a
+    /// `recursive-*` stage and the deterministic planner's decisions with
+    /// a `deterministic-*` stage, so the provenance is recoverable from
+    /// the persisted results alone — no extra state to keep in sync.
+    pub fn agent_provenance(&self) -> AgentProvenance {
+        provenance_from_decisions(&self.ai_decisions)
+    }
+}
+
+/// Derive the engagement's action-selection provenance from its decision
+/// log.
+///
+/// The OODA agent records the model-sourced decisions with a
+/// `recursive-*` stage and the deterministic planner's decisions with a
+/// `deterministic-*` stage, so the provenance is recoverable from the
+/// persisted results alone — no extra state to keep in sync.
+pub fn provenance_from_decisions(decisions: &[AiDecision]) -> AgentProvenance {
+    let mut ai = 0usize;
+    let mut planner = 0usize;
+    for d in decisions {
+        if d.stage.starts_with("recursive-") {
+            ai += 1;
+        } else if d.stage.starts_with("deterministic-") {
+            planner += 1;
+        }
+    }
+    AgentProvenance {
+        ai_decisions: ai,
+        planner_decisions: planner,
+    }
+}
+
+#[cfg(test)]
+mod agent_provenance_tests {
+    use super::*;
+
+    fn decision(stage: &str) -> AiDecision {
+        AiDecision {
+            stage: stage.into(),
+            decision: "web_dir_enum".into(),
+            rationale: "because".into(),
+        }
+    }
+    /// Build the provenance for a decision log with the given stages.
+    fn with_decisions(stages: &[&str]) -> AgentProvenance {
+        let decisions: Vec<AiDecision> = stages.iter().map(|s| decision(s)).collect();
+        provenance_from_decisions(&decisions)
+    }
+
+    #[test]
+    fn all_model_decisions_is_ai_driven() {
+        let p = with_decisions(&["recursive-0", "recursive-1", "recursive-2"]);
+        assert!(p.is_ai_driven(), "expected AI-driven, got {p:?}");
+        assert!(!p.is_planner_only());
+        assert!(!p.is_mixed());
+        assert_eq!(p.ai_decisions, 3);
+        assert_eq!(p.planner_decisions, 0);
+    }
+
+    #[test]
+    fn all_planner_decisions_is_planner_only() {
+        // This is the shape an engagement takes when the NVIDIA endpoint
+        // answers HTTP 403: every decision falls back to the planner.
+        let p = with_decisions(&["deterministic-1", "deterministic-2"]);
+        assert!(p.is_planner_only(), "expected planner-only, got {p:?}");
+        assert!(!p.is_ai_driven());
+        assert!(p.summary().contains("did NOT drive"));
+    }
+
+    #[test]
+    fn mixed_run_is_reported_as_mixed() {
+        let p = with_decisions(&["recursive-0", "deterministic-2", "recursive-3"]);
+        assert!(p.is_mixed(), "expected mixed, got {p:?}");
+        assert_eq!(p.ai_decisions, 2);
+        assert_eq!(p.planner_decisions, 1);
+    }
+
+    #[test]
+    fn fixed_phase_stages_are_not_counted_as_action_selection() {
+        // The fixed-phase pipeline records its own stages ("port-strategy",
+        // "module-plan", "follow-up-N"). Those are not OODA action
+        // selections and must not be counted as the model driving.
+        let p = with_decisions(&["port-strategy", "module-plan", "follow-up-1"]);
+        assert!(p.is_fixed_phases(), "expected fixed phases, got {p:?}");
+        assert_eq!(p.ai_decisions, 0);
+        assert_eq!(p.planner_decisions, 0);
+    }
+
+    #[test]
+    fn no_decisions_is_fixed_phases() {
+        assert!(with_decisions(&[]).is_fixed_phases());
+    }
+}
+
 /// An evidence-backed attack hypothesis (doctrine §27.3).
 ///
 /// A hypothesis is *not* a finding. It records what was observed, what

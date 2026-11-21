@@ -180,9 +180,25 @@ struct Cli {
     #[arg(long)]
     list_models: bool,
 
-    /// Use the recursive adaptive AI agent (OODA loop) instead of fixed phases
-    #[arg(long)]
+    /// Use the recursive adaptive AI agent (OODA loop).
+    ///
+    /// This is the DEFAULT: the doctrine requires an evidence-driven agent
+    /// that chooses the next move from the observed evidence, not a fixed
+    /// module chain. The flag is accepted so that scripts written against
+    /// the old default keep working — it is now redundant.
+    #[arg(long, conflicts_with = "fixed_phases")]
     recursive: bool,
+
+    /// Run the legacy fixed-phase pipeline instead of the AI-driven OODA
+    /// agent.
+    ///
+    /// The fixed pipeline executes a predetermined module list in order
+    /// (port scan → service detect → DNS → web → …). It does not adapt to
+    /// evidence and it does not choose its own next action. It is provided
+    /// for reproducible module-by-module runs and for environments where
+    /// no NVIDIA endpoint is reachable.
+    #[arg(long)]
+    fixed_phases: bool,
 
     /// Red-team operation module(s) to run against the discovered web
     /// surface. Repeatable. One of: full, sqli, xss, access_control,
@@ -360,7 +376,10 @@ async fn main() -> Result<()> {
     let shared = state::SharedState::new(target.clone());
     let shared_scan = shared.clone();
     let shared_task = shared.clone();
-    let use_recursive = cli.recursive;
+    // The AI-driven OODA agent is the default. `--fixed-phases` opts back
+    // into the legacy ordered module pipeline; `--recursive` is accepted
+    // but redundant now (it is already implied by the default).
+    let use_recursive = cli.recursive || !cli.fixed_phases;
     let scan_nv = nv;
     let scan_target = target.clone();
     let cfg_clone = config::Config {
@@ -371,7 +390,15 @@ async fn main() -> Result<()> {
 
     log_verbose(
         cli.verbose,
-        &format!("Starting scan (mode: {}, ai: {})", if use_recursive { "recursive-agent" } else { "fixed-phases" }, opts.enable_ai),
+        &format!(
+            "Starting scan (mode: {}, ai: {})",
+            if use_recursive {
+                "recursive-agent (AI-driven OODA)"
+            } else {
+                "fixed-phases (deterministic module pipeline)"
+            },
+            opts.enable_ai
+        ),
     );
 
     let scan_opts = opts;
@@ -385,9 +412,22 @@ async fn main() -> Result<()> {
         }
     });
 
-    // ---- live phase progress -------------------------------------------------
+    // ---- live phase progress + OODA trace -----------------------------------
+    //
+    // Two streams are rendered here:
+    //
+    //  * the module phases each action registers, and
+    //  * the agent's own log stream — Observe → Orient → Decide (with the
+    //    model's rationale) → Act → outcome.
+    //
+    // The second stream is what makes an AI-driven engagement legible.
+    // Without it the CLI printed only a phase checklist, and a recursive
+    // run was indistinguishable from a hard-coded command chain: the
+    // operator could not tell whether a model was choosing the next move
+    // or whether a fixed list was being executed.
     let mut announced: HashSet<usize> = HashSet::new();
     let mut reported: HashSet<usize> = HashSet::new();
+    let mut log_cursor: u64 = 0;
     loop {
         if handle.is_finished() {
             break;
@@ -399,32 +439,64 @@ async fn main() -> Result<()> {
                 match &p.status {
                     state::PhaseStatus::Running => {
                         if announced.insert(i) {
-                            eprintln!("\x1b[1;35m  ▶ [{:>2}/{}] {}\x1b[0m", i + 1, total, p.name);
+                            if use_recursive {
+                                // In OODA mode the `[n/m]` counter is a lie:
+                                // the 26-slot catalogue is not a pipeline and
+                                // the agent may insert phases dynamically, so
+                                // the indices run out of order.
+                                eprintln!("\x1b[1;35m  ▶ {}\x1b[0m", p.name);
+                            } else {
+                                eprintln!("\x1b[1;35m  ▶ [{:>2}/{}] {}\x1b[0m", i + 1, total, p.name);
+                            }
                         }
                     }
                     state::PhaseStatus::Done => {
                         if reported.insert(i) {
                             announced.insert(i);
-                            eprintln!("  \x1b[1;32m✔ [{:>2}/{}] {}\x1b[0m \x1b[2m{}\x1b[0m", i + 1, total, p.name, p.summary);
+                            if use_recursive {
+                                eprintln!("  \x1b[1;32m✔ {}\x1b[0m \x1b[2m{}\x1b[0m", p.name, p.summary);
+                            } else {
+                                eprintln!("  \x1b[1;32m✔ [{:>2}/{}] {}\x1b[0m \x1b[2m{}\x1b[0m", i + 1, total, p.name, p.summary);
+                            }
                         }
                     }
                     state::PhaseStatus::Skipped(r) => {
                         if reported.insert(i) {
                             announced.insert(i);
-                            eprintln!("  \x1b[2m– [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                            if use_recursive {
+                                eprintln!("  \x1b[2m– {} — {}\x1b[0m", p.name, r);
+                            } else {
+                                eprintln!("  \x1b[2m– [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                            }
                         }
                     }
                     state::PhaseStatus::Failed(r) => {
                         if reported.insert(i) {
                             announced.insert(i);
-                            eprintln!("  \x1b[0;31m✖ [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                            if use_recursive {
+                                eprintln!("  \x1b[0;31m✖ {} — {}\x1b[0m", p.name, r);
+                            } else {
+                                eprintln!("  \x1b[0;31m✖ [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                            }
                         }
                     }
                     state::PhaseStatus::Pending => {}
                 }
             }
         }
+
+        // Drain the agent's reasoning stream. Lines are consumed by
+        // sequence number, so each is printed exactly once.
+        for line in shared_scan.drain_log_stream(&mut log_cursor) {
+            eprintln!("\x1b[2m  │\x1b[0m {}", line);
+        }
+
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    }
+
+    // The scan task may have logged its final lines after the last poll.
+    for line in shared_scan.drain_log_stream(&mut log_cursor) {
+        eprintln!("\x1b[2m  │\x1b[0m {}", line);
     }
 
     let scan_result = handle.await.unwrap_or_else(|e| {
@@ -454,6 +526,18 @@ async fn main() -> Result<()> {
     let register: Vec<types::VulnFinding> = match &scan_result {
         Ok(r) => r.vulns.clone(),
         Err(_) => Vec::new(),
+    };
+
+    // Who actually drove the action sequence? This is not a cosmetic
+    // question: an unauthorized NVIDIA endpoint demotes the engagement to
+    // the deterministic planner, and a report that does not say so lets
+    // the operator believe a model was making decisions when it was not.
+    let provenance: types::AgentProvenance = match &scan_result {
+        Ok(r) => r.agent_provenance(),
+        Err(_) => types::AgentProvenance {
+            ai_decisions: 0,
+            planner_decisions: 0,
+        },
     };
 
     {
@@ -494,6 +578,40 @@ async fn main() -> Result<()> {
         panel_row(&format!("   Duration   {}s", elapsed), "\x1b[0m", W);
         if let Some(note) = &s.ai_note {
             panel_row(&format!("   Agent      {}", note), "\x1b[1;32m", W);
+        }
+        // The engine row states which execution mode ran, and the driver
+        // row states who chose the actions. A planner-only run is flagged
+        // in red: the operator must not read it as a model-driven
+        // engagement.
+        let engine_label = if !use_recursive {
+            "fixed-phase module pipeline".to_string()
+        } else if provenance.is_ai_driven() {
+            "OODA agent (model-driven)".to_string()
+        } else if provenance.is_planner_only() {
+            "OODA agent (degraded to deterministic planner)".to_string()
+        } else if provenance.is_mixed() {
+            "OODA agent (partially model-driven)".to_string()
+        } else {
+            "OODA agent (no decisions recorded)".to_string()
+        };
+        panel_row(&format!("   Engine     {}", engine_label), "\x1b[0m", W);
+        panel_row(
+            &format!("   Driver     {}", provenance.summary()),
+            if provenance.is_planner_only() {
+                "\x1b[1;31m"
+            } else if provenance.is_ai_driven() {
+                "\x1b[1;32m"
+            } else {
+                "\x1b[0;33m"
+            },
+            W,
+        );
+        if provenance.is_planner_only() {
+            panel_row(
+                "             the NVIDIA endpoint was unreachable — the model did not drive",
+                "\x1b[1;31m",
+                W,
+            );
         }
         panel_row(
             &format!(

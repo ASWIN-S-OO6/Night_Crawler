@@ -61,6 +61,15 @@ const MIN_DECISION_INTERVAL: Duration = Duration::from_secs(5);
 /// unauthorized NVIDIA endpoint from aborting the whole engagement.
 const MAX_AI_FAILURES: usize = 2;
 
+/// How many times the model is re-prompted after proposing an action that
+/// doctrine §7 forbids (a completed action).
+///
+/// The re-prompt carries the rejection reason, so the model can choose a
+/// different route itself. Handing the next move to the deterministic
+/// planner at the first misstep would make an AI-driven engagement behave
+/// like a command chain — the model has to be given the chance to recover.
+const MAX_REPROMPTS: usize = 2;
+
 /// How many AI turns must remain before the agent stops opening new routes
 /// and starts consolidating (ARTEX's "wrap-up takes top priority" rule
 /// expressed as a budget check).
@@ -376,20 +385,49 @@ impl RecursiveAgent {
 
     async fn initial_recon(&mut self) -> Result<()> {
         self.shared.log("🔍 Initial reconnaissance phase");
-        
+
         if let Some(ip) = self.target.ip {
             self.run_port_scan().await?;
+            self.record_completed("port_scan", "initial reconnaissance");
             self.run_service_detection().await?;
+            self.record_completed("service_detect", "initial reconnaissance");
             self.run_geo_lookup(ip).await?;
+            self.record_completed("geo_lookup", "initial reconnaissance");
             self.run_tls_capture().await?;
+            self.record_completed("tls_capture", "initial reconnaissance");
         }
 
         if let Some(domain) = self.get_working_domain() {
             self.run_dns_recon(&domain).await?;
+            self.record_completed("dns_recon", "initial reconnaissance");
         }
 
         self.run_vuln_fingerprinting().await?;
         Ok(())
+    }
+
+    /// Record an action as completed in the engagement's action ledger.
+    ///
+    /// Doctrine §7: "Never repeat completed actions — track
+    /// `action_history`, never repeat." The ledger is what both the
+    /// model's prompt and the deterministic planner consult to decide
+    /// what is still worth doing, so an action that ran but was never
+    /// recorded stays available forever — and the engagement ends up
+    /// re-running work it already completed. The initial reconnaissance
+    /// pass runs outside the OODA loop, so it has to record its own
+    /// actions or the loop will repeat them.
+    fn record_completed(&mut self, action_type: &str, rationale: &str) {
+        self.state.action_history.push(AgentAction {
+            // The initial reconnaissance pass runs before the OODA loop, so
+            // its entries occupy the ledger positions before the loop's own
+            // turns. The step number keeps the ledger in execution order.
+            step: self.state.action_history.len(),
+            action_type: action_type.into(),
+            rationale: rationale.into(),
+            parameters: json!({}),
+            result: None,
+            timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        });
     }
 
     async fn observe(&mut self) -> Result<()> {
@@ -536,98 +574,140 @@ impl RecursiveAgent {
             "coverage gaps",
             &serde_json::to_string_pretty(&self.state.coverage_gaps)?,
         );
-        let user = format!(
-            "EVIDENCE:\n{}\n\nGAPS:\n{}\n\nChoose next action. Reply with ONLY JSON.",
-            evidence, gaps
-        );
 
-        // Use the public chat method from NvClient instead of private chat_json
-        let decision_json = match self
-            .client
-            .chat_tracked(&prompt, &user, 0.2, 4000, &mut self.budget)
-            .await
-        {
-            Ok(outcome) => {
-                self.shared.log(format!(
-                    "💰 {}",
-                    self.budget.summary_line()
-                ));
-                outcome.text
-            }
-            Err(e) => {
-                // Graceful degradation: a dead/unauthorized AI endpoint must
-                // never abort the simulation. Fall back to the deterministic
-                // evidence-driven planner and keep hunting.
-                self.ai_failures += 1;
-                self.shared.thinking(false);
-                self.shared.log(format!(
-                    "⚠️ AI decision failed ({}); falling back to deterministic planner",
-                    e
-                ));
-                if self.ai_failures >= MAX_AI_FAILURES {
-                    self.ai_degraded = true;
-                    self.shared.log(
-                        "⚠️ AI unusable after repeated failures — agent degraded to deterministic planner",
-                    );
-                }
-                return Ok(self.deterministic_decide());
-            }
-        };
-
-        let decision: AgentDecision = match serde_json::from_str(&decision_json) {
-            Ok(d) => d,
-            Err(e) => {
-                // Malformed model output is a soft failure too — treat it as
-                // an AI failure rather than aborting the engagement.
-                self.ai_failures += 1;
-                self.shared.thinking(false);
-                self.shared.log(format!(
-                    "⚠️ Unparseable AI decision ({}) — using deterministic planner",
-                    e
-                ));
-                if self.ai_failures >= MAX_AI_FAILURES {
-                    self.ai_degraded = true;
-                    self.shared.log(
-                        "⚠️ AI unusable after repeated malformed responses — degraded to deterministic planner",
-                    );
-                }
-                return Ok(self.deterministic_decide());
-            }
-        };
-
-        self.shared.thinking(false);
-        
         // Doctrine §7: "Never repeat completed actions — track
         // `action_history`, never repeat." The model is told this, but a
         // model that ignores the instruction must not be allowed to burn
         // the engagement re-running the same module (and re-issuing the
         // same HTTP requests) for every remaining depth slot.
-        if decision.action_type != "finish"
-            && self
-                .state
-                .action_history
-                .iter()
-                .any(|a| a.action_type == decision.action_type)
-        {
+        //
+        // When the model proposes a completed action it is **re-prompted
+        // with the rejection**, not silently diverted to the deterministic
+        // planner. Handing the next move to a fixed rule at the first
+        // misstep is what turns an AI-driven engagement into a command
+        // chain; re-prompting keeps the model in the loop and lets it
+        // pick the next uncovered route itself. Only a model that keeps
+        // proposing completed actions hands over to the planner.
+        let mut rejected: Vec<String> = Vec::new();
+
+        for attempt in 0..=MAX_REPROMPTS {
+            let user = if rejected.is_empty() {
+                format!(
+                    "EVIDENCE:\n{}\n\nGAPS:\n{}\n\nChoose next action. Reply with ONLY JSON.",
+                    evidence, gaps
+                )
+            } else {
+                format!(
+                    "EVIDENCE:\n{}\n\nGAPS:\n{}\n\nREJECTED: {}\n\nThat action is already complete \
+                     and must not be repeated (doctrine §7). Choose a DIFFERENT, not-yet-executed \
+                     action from the available list. Reply with ONLY JSON.",
+                    evidence,
+                    gaps,
+                    rejected.join("; ")
+                )
+            };
+
+            // Use the public chat method from NvClient instead of private chat_json
+            let decision_json = match self
+                .client
+                .chat_tracked(&prompt, &user, 0.2, 4000, &mut self.budget)
+                .await
+            {
+                Ok(outcome) => {
+                    self.shared.log(format!(
+                        "💰 {}",
+                        self.budget.summary_line()
+                    ));
+                    outcome.text
+                }
+                Err(e) => {
+                    // Graceful degradation: a dead/unauthorized AI endpoint must
+                    // never abort the simulation. Fall back to the deterministic
+                    // evidence-driven planner and keep hunting.
+                    self.ai_failures += 1;
+                    self.shared.thinking(false);
+                    self.shared.log(format!(
+                        "⚠️ AI decision failed ({}); falling back to deterministic planner",
+                        e
+                    ));
+                    if self.ai_failures >= MAX_AI_FAILURES {
+                        self.ai_degraded = true;
+                        self.shared.log(
+                            "⚠️ AI unusable after repeated failures — agent degraded to deterministic planner",
+                        );
+                    }
+                    return Ok(self.deterministic_decide());
+                }
+            };
+
+            let decision: AgentDecision = match serde_json::from_str(&decision_json) {
+                Ok(d) => d,
+                Err(e) => {
+                    // Malformed model output is a soft failure too — treat it as
+                    // an AI failure rather than aborting the engagement.
+                    self.ai_failures += 1;
+                    self.shared.thinking(false);
+                    self.shared.log(format!(
+                        "⚠️ Unparseable AI decision ({}) — using deterministic planner",
+                        e
+                    ));
+                    if self.ai_failures >= MAX_AI_FAILURES {
+                        self.ai_degraded = true;
+                        self.shared.log(
+                            "⚠️ AI unusable after repeated malformed responses — degraded to deterministic planner",
+                        );
+                    }
+                    return Ok(self.deterministic_decide());
+                }
+            };
+
+            self.shared.thinking(false);
+
+            let already_completed = decision.action_type != "finish"
+                && self
+                    .state
+                    .action_history
+                    .iter()
+                    .any(|a| a.action_type == decision.action_type);
+
+            if !already_completed {
+                self.ai_decisions.push(AiDecision {
+                    stage: format!("recursive-{}", self.state.depth),
+                    decision: decision.action_type.clone(),
+                    rationale: decision.rationale.clone(),
+                });
+
+                // Narrate the model's own reasoning into the shared log. This is
+                // the operator's window into an AI-driven engagement: without it
+                // the only visible artefact was a list of executed modules, which
+                // is indistinguishable from a hard-coded command chain.
+                self.shared.log(format!("   ↳ AI rationale: {}", decision.rationale));
+
+                self.shared.agent_reason(&format!("Recursive step {}: {} - {}", 
+                    self.state.depth + 1, decision.action_type, decision.rationale));
+
+                return Ok(Some(decision));
+            }
+
+            rejected.push(format!("'{}' has already been executed", decision.action_type));
             self.shared.log(format!(
-                "⚠️ AI proposed {} again — already completed; steering to the next uncovered action",
+                "⚠️ AI proposed {} again — already completed; asking the model to choose a different action",
                 decision.action_type
             ));
-            // Prefer the deterministic planner, which honours the
-            // no-repeat rule by construction.
-            return Ok(self.deterministic_decide());
+
+            if attempt == MAX_REPROMPTS {
+                // The model will not choose anything new. The deterministic
+                // planner honours the no-repeat rule by construction, so it
+                // can finish the engagement safely.
+                self.shared.log(
+                    "⚠️ AI kept proposing completed actions — handing the next move to the deterministic planner",
+                );
+                return Ok(self.deterministic_decide());
+            }
         }
 
-        self.ai_decisions.push(AiDecision {
-            stage: format!("recursive-{}", self.state.depth),
-            decision: decision.action_type.clone(),
-            rationale: decision.rationale.clone(),
-        });
-
-        self.shared.agent_reason(&format!("Recursive step {}: {} - {}", 
-            self.state.depth + 1, decision.action_type, decision.rationale));
-
-        Ok(Some(decision))
+        // The loop always returns; this is unreachable belt-and-braces.
+        Ok(self.deterministic_decide())
     }
 
     /// Deterministic, evidence-driven planner used when the AI is unavailable
@@ -646,6 +726,11 @@ impl RecursiveAgent {
                 decision: d.action_type.clone(),
                 rationale: d.rationale.clone(),
             });
+            // Narrate the planner's reasoning too, so the operator can see
+            // *that the model was not driving* and why this action was
+            // chosen instead.
+            self.shared
+                .log(format!("   ↳ planner rationale: {}", d.rationale));
         }
         decision
     }
@@ -809,6 +894,20 @@ impl RecursiveAgent {
                 "⏭  {} deferred: no web surface yet — will retry after recon",
                 decision.action_type
             ));
+        }
+
+        // Close the turn explicitly. The operator sees a numbered decision
+        // sequence, each with its rationale and its outcome — an OODA trace,
+        // not a list of commands.
+        match &result {
+            Ok(()) => self.shared.log(format!(
+                "✔ turn {} complete: {}",
+                self.state.depth, decision.action_type
+            )),
+            Err(e) => self.shared.log(format!(
+                "✖ turn {} failed: {} — {}",
+                self.state.depth, decision.action_type, e
+            )),
         }
 
         result

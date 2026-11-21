@@ -183,7 +183,7 @@ pub fn build_html(results: &ReconResults) -> String {
     h.push_str(&pivot_log_block(results));
 
     // Limitations
-    h.push_str(&limitations_block());
+    h.push_str(&limitations_block(results));
 
     // Conclusion
     h.push_str(&conclusion_block(results));
@@ -2733,14 +2733,81 @@ fn cve_references_block(results: &ReconResults) -> String {
 fn ai_decisions_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("AI Agent Decisions", "🧠"));
-    
+
+    // State who drove the engagement before listing the decisions. A list
+    // of "AI decisions" that were actually produced by a hard-coded
+    // planner is a misrepresentation, and the reader has no way to spot
+    // it from the list alone.
+    let prov = results.agent_provenance();
+    let (badge, badge_style, driver_note) = if prov.is_ai_driven() {
+        (
+            "AI-DRIVEN",
+            "background:#14532d;color:#86efac;border:1px solid #166534",
+            format!(
+                "The model selected all {} action(s) in the OODA loop.",
+                prov.ai_decisions
+            ),
+        )
+    } else if prov.is_planner_only() {
+        (
+            "PLANNER-ONLY",
+            "background:#450a0a;color:#fca5a5;border:1px solid #7f1d1d",
+            format!(
+                "The NVIDIA endpoint was unreachable. The deterministic evidence-driven \
+                 planner selected all {} action(s) — the model did not drive this \
+                 engagement.",
+                prov.planner_decisions
+            ),
+        )
+    } else if prov.is_mixed() {
+        (
+            "MIXED",
+            "background:#422006;color:#fde047;border:1px solid #854d0e",
+            format!(
+                "The model selected {} action(s); the deterministic planner selected {} more \
+                 (model failure, or a repeated action that doctrine §7 vetoed).",
+                prov.ai_decisions, prov.planner_decisions
+            ),
+        )
+    } else {
+        (
+            "FIXED PHASES",
+            "background:#1e293b;color:#cbd5e1;border:1px solid #334155",
+            "This run used the fixed-phase module pipeline: no OODA action selection \
+             occurred."
+                .to_string(),
+        )
+    };
+    h.push_str(&format!(
+        "<div style='margin-bottom:14px;padding:10px 14px;border-radius:8px;{}'>\
+         <b style='font-size:13px;letter-spacing:.5px;'>{}</b>\
+         <div style='margin-top:6px;font-size:13px;opacity:.9;'>{}</div></div>",
+        badge_style,
+        badge,
+        html_escape(&driver_note)
+    ));
+
     if results.ai_decisions.is_empty() {
         h.push_str("<p class='muted'>No AI decisions recorded (agent offline).</p>");
     } else {
         h.push_str("<ol style='padding-left: 20px;'>");
         for d in &results.ai_decisions {
+            // Label the origin of each decision so a mixed run is legible
+            // turn by turn.
+            let source = if d.stage.starts_with("recursive-") {
+                ("model", "#86efac")
+            } else if d.stage.starts_with("deterministic-") {
+                ("deterministic planner", "#fde047")
+            } else {
+                ("fixed pipeline", "#cbd5e1")
+            };
             h.push_str(&format!("<li style='margin-bottom: 12px;'><b>{}</b> — {}</li>", html_escape(&d.decision), html_escape(&d.rationale)));
-            h.push_str(&format!("<div class='meta'>Stage: {}</div>", html_escape(&d.stage)));
+            h.push_str(&format!(
+                "<div class='meta'>Stage: {} · selected by: <span style='color:{};'>{}</span></div>",
+                html_escape(&d.stage),
+                source.1,
+                source.0
+            ));
         }
         h.push_str("</ol>");
     }
@@ -2907,7 +2974,7 @@ fn methodology_block() -> String {
     h
 }
 
-fn limitations_block() -> String {
+fn limitations_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Limitations", "⚠️"));
     h.push_str(r###"
@@ -2919,8 +2986,32 @@ fn limitations_block() -> String {
 <li>Zero-day vulnerabilities not covered (signature-based detection only)</li>
 <li>Encrypted traffic analysis limited to certificate metadata</li>
 <li>Results represent point-in-time assessment</li>
-</ul>
 "###);
+
+    // The agent's own limits belong in the limitations section. If the
+    // NVIDIA endpoint was unreachable, the deterministic planner drove the
+    // engagement instead of the model — the reader must be told, because
+    // "the AI chose this action" and "a fixed rule chose this action" are
+    // different claims about the same run.
+    let prov = results.agent_provenance();
+    if prov.is_planner_only() {
+        h.push_str(&format!(
+            "<li><b>Action selection was not model-driven.</b> The NVIDIA endpoint was \
+             unreachable, so the deterministic evidence-driven planner selected all \
+             {} action(s). The attack path reflects the planner's priority order, \
+             not an adversary's own judgement.</li>",
+            prov.planner_decisions
+        ));
+    } else if prov.is_mixed() {
+        h.push_str(&format!(
+            "<li><b>Partial model control.</b> The model selected {} action(s); the \
+             deterministic planner selected {} more (model failures or a repeated \
+             action that doctrine §7 vetoed).</li>",
+            prov.ai_decisions, prov.planner_decisions
+        ));
+    }
+
+    h.push_str("</ul>");
     h.push_str(&section_close());
     h
 }
@@ -5283,6 +5374,122 @@ mod tests {
         assert!(
             html.contains("T1190"),
             "category-derived MITRE technique missing for a SQLi finding"
+        );
+    }
+
+    // =====================================================================
+    // §18 — DECISION PROVENANCE regression tests
+    // =====================================================================
+
+    /// A report whose decisions all came from the model must say so, and
+    /// must not claim a planner fallback that never happened.
+    #[test]
+    fn provenance_badge_reports_an_ai_driven_run() {
+        let mut results = sample_results();
+        results.ai_decisions = vec![
+            crate::types::AiDecision {
+                stage: "recursive-0".into(),
+                decision: "web_dir_enum".into(),
+                rationale: "Directory enumeration is still uncovered.".into(),
+            },
+            crate::types::AiDecision {
+                stage: "recursive-1".into(),
+                decision: "cve_mapping".into(),
+                rationale: "Services are fingerprinted.".into(),
+            },
+        ];
+
+        let html = build_html(&results);
+        assert!(
+            html.contains("AI-DRIVEN"),
+            "an all-model run must be badged AI-DRIVEN"
+        );
+        assert!(
+            !html.contains("PLANNER-ONLY"),
+            "an all-model run must not claim the planner drove it"
+        );
+        assert!(
+            html.contains("selected by: <span style='color:#86efac;'>model</span>"),
+            "each decision must be labelled with the model as its selector"
+        );
+    }
+
+    /// A run whose NVIDIA endpoint answered 403 must be labelled
+    /// PLANNER-ONLY, and the Limitations section must say plainly that the
+    /// model did not drive the engagement. Without this, a degraded run is
+    /// indistinguishable from an AI-driven one.
+    #[test]
+    fn provenance_badge_reports_a_planner_only_run() {
+        let mut results = sample_results();
+        results.ai_decisions = vec![crate::types::AiDecision {
+            stage: "deterministic-1".into(),
+            decision: "redteam_full".into(),
+            rationale: "Deterministic planner: closing critical gap.".into(),
+        }];
+
+        let html = build_html(&results);
+        assert!(
+            html.contains("PLANNER-ONLY"),
+            "a planner-only run must be badged PLANNER-ONLY"
+        );
+        assert!(
+            html.contains("Action selection was not model-driven"),
+            "the limitations section must disclose that the model did not drive the run"
+        );
+        assert!(
+            html.contains("did not drive this engagement"),
+            "the badge must state the model did not drive the engagement"
+        );
+    }
+
+    /// A mixed run — the model drove some turns, the planner covered for it
+    /// after failures — must be labelled MIXED and must carry both counts.
+    #[test]
+    fn provenance_badge_reports_a_mixed_run() {
+        let mut results = sample_results();
+        results.ai_decisions = vec![
+            crate::types::AiDecision {
+                stage: "recursive-0".into(),
+                decision: "web_dir_enum".into(),
+                rationale: "model turn".into(),
+            },
+            crate::types::AiDecision {
+                stage: "deterministic-2".into(),
+                decision: "cve_mapping".into(),
+                rationale: "planner turn".into(),
+            },
+        ];
+
+        let html = build_html(&results);
+        assert!(
+            html.contains("MIXED"),
+            "a partially model-driven run must be badged MIXED"
+        );
+        assert!(
+            html.contains("Partial model control"),
+            "the limitations section must disclose the partial control"
+        );
+    }
+
+    /// A fixed-phase run performed no OODA action selection at all, so the
+    /// report must not claim any model drove it.
+    #[test]
+    fn provenance_badge_reports_a_fixed_phase_run() {
+        let mut results = sample_results();
+        results.ai_decisions = vec![crate::types::AiDecision {
+            stage: "module-plan".into(),
+            decision: "[port_scan, service_detect]".into(),
+            rationale: "chose 2 modules".into(),
+        }];
+
+        let html = build_html(&results);
+        assert!(
+            html.contains("FIXED PHASES"),
+            "a fixed-phase run must be badged FIXED PHASES"
+        );
+        assert!(
+            !html.contains("AI-DRIVEN"),
+            "a fixed-phase run must not claim AI-driven control"
         );
     }
 }

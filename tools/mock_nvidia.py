@@ -11,12 +11,21 @@ AI-driven path can be exercised end-to-end without a real NVIDIA account.
 
 Usage:
     python3 tools/mock_nvidia.py [port]
+    python3 tools/mock_nvidia.py [port] --fail-chat
+
+``--fail-chat`` keeps ``/v1/models`` working but makes the chat path answer
+HTTP 403, reproducing an unauthorized NVIDIA key. That is the failure that
+demotes an engagement to the deterministic planner, so it must be
+reproducible on demand.
 """
 
 import json
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# Set by ``main()`` when ``--fail-chat`` is passed.
+FAIL_CHAT = False
 
 MODELS = [
     "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -57,10 +66,23 @@ ROTATION = [
 _rotation_cursor = {"i": 0}
 
 
-def next_decision():
+def next_decision(body=""):
     # `MOCK_FIXED_ACTION` pins every OODA decision to one action. It exists
     # to prove the agent's doctrine guards: a model that ignores "never
     # repeat completed actions" must be steered by the engine, not obeyed.
+    #
+    # `MOCK_RECOVER_ACTION` supplies the action the model switches to after
+    # the engine rejects its previous choice. A re-prompt carries the
+    # rejection reason, so a model that recovers proves the agent kept it
+    # in the loop instead of handing the next move to the fixed planner.
+    rejected = "REJECTED:" in body
+    recovery = os.environ.get("MOCK_RECOVER_ACTION", "").strip()
+    if rejected and recovery:
+        return {
+            "action_type": recovery,
+            "rationale": "Recovered after the engine rejected a completed action.",
+            "parameters": {},
+        }
     fixed = os.environ.get("MOCK_FIXED_ACTION", "").strip()
     if fixed:
         return {
@@ -107,6 +129,19 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.rstrip("/").endswith("/chat/completions"):
             self._json({"error": {"message": "not found", "path": self.path}}, 404)
             return
+
+        # Reproduce an unauthorized NVIDIA endpoint: `/v1/models` is
+        # public, but the chat path rejects the key with HTTP 403. This is
+        # the exact failure the operator's saved provider produced, and it
+        # is what demotes an engagement to the deterministic planner — so
+        # it must be reproducible on demand.
+        if FAIL_CHAT:
+            self._json(
+                {"status": 403, "title": "Forbidden", "detail": "Authorization failed"},
+                403,
+            )
+            return
+
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
 
@@ -115,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
         # rotation slot for those would silently skip the red-team suite.
         is_ooda_decision = "action_type" in body
         content = (
-            json.dumps(next_decision())
+            json.dumps(next_decision(body))
             if is_ooda_decision
             else "Acknowledged. The evidence supports continuing the adversary "
                  "simulation against the target within the authorized scope."
@@ -147,9 +182,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global FAIL_CHAT
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    # `--fail-chat` makes the chat path answer HTTP 403 while `/v1/models`
+    # still works, reproducing an unauthorized NVIDIA key.
+    FAIL_CHAT = "--fail-chat" in sys.argv[2:]
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print("mock NVIDIA provider on http://127.0.0.1:%d/v1" % port, flush=True)
+    if FAIL_CHAT:
+        print(
+            "mock NVIDIA provider on http://127.0.0.1:%d/v1 (chat path returns 403)"
+            % port,
+            flush=True,
+        )
+    else:
+        print("mock NVIDIA provider on http://127.0.0.1:%d/v1" % port, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

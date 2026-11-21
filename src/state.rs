@@ -4,6 +4,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Maximum number of lines retained in the sequenced log stream.
+///
+/// The TUI's rolling window (`logs`) keeps 500 lines; the stream keeps
+/// more so a slower consumer (the CLI) does not fall behind and lose
+/// the agent's reasoning in the middle of an engagement.
+const LOG_STREAM_CAP: usize = 5000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhaseStatus {
     Pending,
@@ -91,7 +98,18 @@ pub struct AppState {
     pub started: DateTime<Local>,
     pub phases: Vec<Phase>,
     pub findings: Vec<Finding>,
+    /// The TUI's rolling log window (bounded, oldest entries dropped).
     pub logs: Vec<String>,
+    /// Append-only sequenced log stream for out-of-band consumers.
+    ///
+    /// The CLI renders the agent's reasoning in real time, but it polls on
+    /// an interval while `logs` drops its oldest entries — so a consumer
+    /// that tracked `logs` by index could miss lines or replay them. This
+    /// stream carries an absolute sequence number, so a consumer can
+    /// drain it incrementally and see every line exactly once.
+    pub log_stream: Vec<(u64, String)>,
+    /// Sequence number of the most recently logged line.
+    pub log_seq: u64,
     pub progress: Option<Progress>,
     pub stats: HashMap<String, u64>,
     pub done: bool,
@@ -152,6 +170,8 @@ impl AppState {
             phases,
             findings: Vec::new(),
             logs: Vec::new(),
+            log_stream: Vec::new(),
+            log_seq: 0,
             progress: None,
             stats: HashMap::new(),
             done: false,
@@ -278,11 +298,46 @@ impl SharedState {
     pub fn log(&self, msg: impl AsRef<str>) {
         let line = msg.as_ref().to_string();
         self.with(|s| {
+            s.log_seq += 1;
+            s.log_stream.push((s.log_seq, line.clone()));
+            // The stream is bounded too, but generously: a consumer polling
+            // every few hundred milliseconds should never fall behind it.
+            if s.log_stream.len() > LOG_STREAM_CAP {
+                s.log_stream.remove(0);
+            }
             s.logs.push(line);
             if s.logs.len() > 500 {
                 s.logs.remove(0);
             }
         });
+    }
+
+    /// Drain the sequenced log stream, returning only lines newer than
+    /// `cursor` and advancing the cursor past them.
+    ///
+    /// The cursor is an absolute sequence number, so it stays valid even
+    /// while the TUI's rolling window (`logs`) drops its oldest entries.
+    /// Each line is returned exactly once.
+    pub fn drain_log_stream(&self, cursor: &mut u64) -> Vec<String> {
+        let mut out = Vec::new();
+        self.with(|s| {
+            // If the stream rolled past the cursor (the consumer fell
+            // further behind than the cap), skip the entries it can no
+            // longer distinguish and resume from the oldest retained line
+            // rather than replaying what it already saw.
+            if let Some(&(first_seq, _)) = s.log_stream.first() {
+                if *cursor + 1 < first_seq {
+                    *cursor = first_seq - 1;
+                }
+            }
+            for (seq, text) in s.log_stream.iter() {
+                if *seq > *cursor {
+                    out.push(text.clone());
+                    *cursor = *seq;
+                }
+            }
+        });
+        out
     }
 
     pub fn stat(&self, key: &str, val: u64) {
@@ -372,5 +427,100 @@ impl SharedState {
         self.with(|s| {
             s.report_path = Some(path);
         });
+    }
+}
+
+#[cfg(test)]
+mod log_stream_tests {
+    use super::*;
+
+    /// The CLI renders the agent's reasoning from the sequenced stream.
+    /// If a line could be replayed or dropped, the operator would see a
+    /// decision trace that does not match what actually happened — so
+    /// every line must be delivered exactly once.
+    #[test]
+    fn drain_delivers_each_line_exactly_once() {
+        let shared = SharedState::new("t".into());
+        for i in 0..5 {
+            shared.log(format!("line {i}"));
+        }
+
+        let mut cursor = 0u64;
+        let first = shared.drain_log_stream(&mut cursor);
+        assert_eq!(first.len(), 5);
+        assert_eq!(first[0], "line 0");
+        assert_eq!(first[4], "line 4");
+        assert_eq!(cursor, 5);
+
+        // A second drain with the same cursor must return nothing: the
+        // lines were already delivered.
+        let second = shared.drain_log_stream(&mut cursor);
+        assert!(
+            second.is_empty(),
+            "lines were replayed: {second:?}"
+        );
+    }
+
+    /// A consumer that polls incrementally must see only the new lines.
+    #[test]
+    fn drain_returns_only_lines_newer_than_the_cursor() {
+        let shared = SharedState::new("t".into());
+        shared.log("a");
+
+        let mut cursor = 0u64;
+        assert_eq!(shared.drain_log_stream(&mut cursor), vec!["a".to_string()]);
+
+        shared.log("b");
+        shared.log("c");
+        assert_eq!(
+            shared.drain_log_stream(&mut cursor),
+            vec!["b".to_string(), "c".to_string()]
+        );
+        assert_eq!(cursor, 3);
+    }
+
+    /// The rolling TUI window (`logs`) drops old entries, but the sequenced
+    /// stream is the CLI's source of truth. A consumer must still receive
+    /// lines that the rolling window has already discarded.
+    #[test]
+    fn stream_survives_the_rolling_window_dropping_old_entries() {
+        let shared = SharedState::new("t".into());
+        // The rolling window keeps 500 lines; write past it.
+        for i in 0..600 {
+            shared.log(format!("line {i}"));
+        }
+
+        let mut cursor = 0u64;
+        let lines = shared.drain_log_stream(&mut cursor);
+        // The stream cap is 5000, so all 600 lines are still retained even
+        // though the rolling window kept only the last 500.
+        assert_eq!(lines.len(), 600, "the sequenced stream lost lines");
+        assert_eq!(lines[0], "line 0");
+        assert_eq!(lines[599], "line 599");
+    }
+
+    /// If a consumer falls further behind than the stream's cap, it must
+    /// resume from the oldest retained line rather than replaying the
+    /// whole buffer or silently skipping everything.
+    #[test]
+    fn a_lagging_consumer_resumes_without_replaying() {
+        let shared = SharedState::new("t".into());
+        // Write more than the cap so the stream rolls.
+        for i in 0..(LOG_STREAM_CAP + 250) {
+            shared.log(format!("line {i}"));
+        }
+
+        let mut cursor = 0u64;
+        let lines = shared.drain_log_stream(&mut cursor);
+        assert_eq!(
+            lines.len(),
+            LOG_STREAM_CAP,
+            "expected exactly the retained window"
+        );
+        assert_eq!(
+            lines[0],
+            format!("line {}", LOG_STREAM_CAP + 250 - LOG_STREAM_CAP),
+            "the consumer must resume at the oldest retained line"
+        );
     }
 }
