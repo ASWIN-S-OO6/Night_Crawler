@@ -1,1 +1,12 @@
+# Cargo build artefacts
 /target
+
+# Scratch working area (build logs, end-to-end fixture runs, temp copies)
+.scratch/
+
+# Default scan output directory — generated deliverables, never committed
+/reports/
+
+# Editor / OS noise
+*.swp
+.DS_Store

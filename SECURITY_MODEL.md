@@ -1,0 +1,200 @@
+# Security Model
+
+## Scope and Method
+
+This model describes controls that exist in the current source. It separates:
+
+1. **Code-enforced controls** — behavior enforced by Rust code;
+2. **Prompt-level policy** — doctrine supplied to a model but not equivalent to a code boundary;
+3. **Operational limitations** — behavior the engine does not currently enforce.
+
+The operator remains responsible for confirming that a target is owned or explicitly authorized.
+
+## Assets
+
+| Asset | Security concern |
+|---|---|
+| Target data | IP addresses, domains, hostnames, certificates, banners, response bodies, and endpoint inventory may be sensitive |
+| Findings and evidence | May reveal exploitable conditions and internal names |
+| Model-provider credentials | API keys can authorize costly or sensitive model use |
+| Generated artifacts | Markdown, HTML, JSON, and Mermaid files contain assessment results |
+| Local execution context | External processes run with the operator's account and filesystem permissions |
+| Assessment continuity data | Scope, hypotheses, findings, paths, and evidence support later review |
+
+## Trust Boundaries
+
+```text
+operator input
+  → target policy and scan configuration
+  → reconnaissance modules
+  → discovered evidence
+  → red-team request boundary
+  → model decision boundary
+  → report and persistence boundary
+```
+
+| Boundary | Trust assumption |
+|---|---|
+| Operator → engine | The target and configuration are authorized and intentionally supplied |
+| Target → reconnaissance | Network responses are untrusted data |
+| Target → red-team client | Request destinations and redirects must remain inside the operator-derived policy |
+| Target evidence → model | Target-controlled text is data, never authority to change goals or scope |
+| Model → engine | The model may propose an action, but only code-owned dispatch executes it |
+| Third-party services | Queries and target-derived identifiers may leave the host |
+| Local process → filesystem | External tools and report writes run with operator permissions |
+
+## Enforced Controls
+
+### Red-Team Scope Gate
+
+`src/scope.rs` builds a policy from the operator's target rather than from discovered hosts.
+
+- Domain targets use the registrable domain and its subdomains.
+- IP targets use the literal address and may include the host's own resolved name when pivoting is enabled.
+- `ScopePolicy::check_url()` rejects out-of-scope destinations before a request is sent.
+- `ScopePolicy::check_redirect()` checks every redirect target.
+- `ScopePolicy::MAX_REDIRECT_HOPS` limits redirects to three hops.
+- Refusals are recorded as scope-enforcement evidence.
+
+**Enforcement boundary:** the fixed and recursive engines install this policy in `RedTeamContext`. Reconnaissance modules do not all pass through the same gate.
+
+### Request Budget
+
+`src/modules/redteam/mod.rs` charges the global request budget before the scope check. A compare-exchange loop prevents the admitted-request counter from exceeding the cap. Focused suites have smaller caps than the full suite.
+
+The budget limits red-team HTTP validation. It is not a general limit on all network activity performed by the application.
+
+### Egress Governor
+
+`src/egress.rs` provides:
+
+- per-host token-bucket pacing;
+- jitter;
+- per-host and global concurrency caps;
+- backoff that honors `Retry-After` on selected responses;
+- a consistent user-agent profile;
+- per-host traffic accounting.
+
+Profiles are `off`, `quiet`, `balanced`, and `aggressive`. The `off` profile disables pacing but still records traffic.
+
+The ordering in `RedTeamContext::send_with_headers()` is fixed:
+
+```text
+budget → scope → egress permit → dial
+```
+
+A request refused by scope or denied an egress permit is not counted as dialed.
+
+### Redirect Containment
+
+The red-team HTTP client uses a custom redirect policy. Every hop is rechecked against the scope policy, and an out-of-scope hop stops the chain. The explicit three-hop limit remains effective because the custom policy replaces the client's default redirect handling.
+
+### Untrusted Evidence Framing
+
+`src/doctrine.rs` provides a structural boundary for target-derived data:
+
+- `UNTRUSTED_CONTENT_RULES` and `UNTRUSTED_DATA_RULES` are code-owned prompt tails;
+- `system_prompt()` appends those tails and avoids duplicating them;
+- `frame_untrusted()` places content between nonce-tagged markers;
+- the closing marker is removed from payload text so target content cannot terminate the frame early.
+
+Both model-facing paths use this mechanism:
+
+- `src/agent.rs` frames the fixed-engine target snapshot;
+- `src/modules/recursive_agent.rs` frames recursive evidence and coverage-gap text.
+
+This reduces prompt-injection risk. It does not replace network scope enforcement, output validation, or least privilege.
+
+### Code-Owned Action Dispatch
+
+Model output cannot directly invoke an arbitrary process or command. The engine parses a model decision and dispatches a known action in Rust. Module code and the red-team request choke point remain authoritative.
+
+### Coverage Accounting
+
+`src/coverage.rs` prevents a missing finding from being represented as a clean surface.
+
+- `Reported`, `NoIssueFound`, `RuledOut`, and `NotApplicable` can close a surface/risk pair.
+- `NeedsFollowUp` and `NotExercised` remain gaps.
+- `CoverageOutcome::closes_pair()` is the single closure decision.
+
+The ledger is included in the persistent assessment evidence and the graphical report.
+
+### Findings Register Integrity
+
+`src/state.rs` separates validated findings from observations:
+
+- `ReconResults::vulns` is the authoritative report and count source;
+- `AppState::findings` is a live feed;
+- `FindingKind::Signal` identifies observations that must not be counted as vulnerabilities.
+
+`orchestrator::axfr_vuln()` promotes a successful zone transfer into the register as Critical and `CONFIRMED`, preventing a critical disclosure from existing only in the live feed.
+
+### Report-Path Tracking
+
+`src/report.rs` calls `SharedState::set_report_path()` after writing `report.html`. Terminal output can therefore identify the actual generated report rather than constructing an unrelated path.
+
+### Filename Sanitization
+
+- `src/util.rs::safe_dir_name()` is used for report and assessment directory names.
+- `src/assessment.rs::sanitize_id()` sanitizes assessment identifiers.
+- `src/assessment.rs::evidence_name()` creates bounded, deterministic, filename-safe evidence names from finding identity and content.
+
+These controls reduce path-manipulation risk in locally generated names. They do not replace operating-system permissions.
+
+### Bounded Red-Team Behavior
+
+The red-team design constrains validation:
+
+- discovery is GET-only;
+- suites compare results with an unmodified baseline;
+- SQL probes do not perform destructive extraction;
+- SSRF checks use loopback differentials rather than external targets;
+- credential spraying and uncontrolled credential attacks are not implemented;
+- the global request budget and egress governor bound probe volume.
+
+Some enabled probes submit state-changing requests, including a benign stored-XSS marker and command-injection differential payloads. “Bounded” therefore does not mean every request is read-only.
+
+### Model Budget and Wrap-Up
+
+`src/ai.rs::BudgetLedger` caps turns and token usage. `src/modules/recursive_agent.rs` enters a wrap-up margin before exhaustion, stops opening new routes, consolidates recorded evidence, and records a terminal reason.
+
+Repeated model failures trigger permanent deterministic degradation rather than repeated endpoint hammering.
+
+## Data Flows and Handling
+
+| Data | Destination | Protection in source | Limitation |
+|---|---|---|---|
+| Target and discovered evidence | Model provider when AI is enabled | Structured snapshot plus nonce framing | Transport security depends on the configured provider client; target data leaves the host |
+| Product, version, domain, or query data | CVE, certificate-transparency, search, registration, and geolocation services | Operator-selected request construction | Third-party services receive the query data |
+| API key | Process environment or provider configuration | Kept out of assessment result structures | No engine-managed secret store, rotation workflow, or at-rest encryption |
+| Findings and evidence | Standard report and assessment directories | Filename sanitization and deterministic evidence naming | Files are plain text/JSON with no encryption or automatic retention policy |
+| Scope and scope denials | `scope.md`, report data, live state | Explicit persistence and reviewable text | Enforcement currently applies to red-team HTTP requests |
+| Per-host traffic counts | Report and live state | Separate admitted, dialed, and governor counters | Reconnaissance traffic is not represented by the red-team counters |
+
+## Prompt-Level Policy
+
+The prompt doctrine in `src/doctrine.rs` requires breadth-first mapping, route discipline, falsification, evidence-based recording, and wrap-up. It also prohibits destructive behavior and uncontrolled credential attacks.
+
+Doctrine is important but not itself a sandbox. The enforceable controls in this document are the code paths and state transitions that do not depend on a model choosing to comply.
+
+## Operational Limitations
+
+1. **Scope is not global.** The code-enforced scope policy is wired into fixed and recursive red-team contexts, not every recon module. The broad wording in generated scope text should not be interpreted as proof that every outbound request passed the same gate.
+2. **Red-team TLS verification is disabled.** `danger_accept_invalid_certs(true)` permits assessment of targets with invalid certificates, but it also removes certificate-chain validation for those requests.
+3. **External processes are not sandboxed.** The application invokes tools with the operator's account permissions and provides no approval queue or capability manifest.
+4. **Artifacts are not protected at rest.** There is no engine-managed encryption, retention schedule, access-control layer, or secure-delete function.
+5. **There is no automatic assessment resume.** State is persisted and includes a next recommended action, but no command consumes it to restore an in-progress engine.
+6. **There is no operator approval workflow.** The current code does not implement a durable queue for privileged validation, credential testing, lateral movement, or destructive actions.
+7. **Tool installation is not managed.** The engine can detect optional tools but does not install, pin, checksum, or approve them.
+8. **Findings still require interpretation.** Version matches and model recommendations are not confirmed vulnerabilities; confirmed findings require reproducible evidence.
+
+## Secure Operator Practice
+
+- Use a dedicated, non-privileged operating-system account for assessments.
+- Restrict write access to the output and assessment directories.
+- Treat reports and provider configuration as sensitive data.
+- Supply explicit and minimal authorization scope for the target.
+- Keep optional external tools patched and independently verified.
+- Review `scope.md`, coverage gaps, and the findings register together; do not read an empty findings table as proof that every surface was tested.
+- Rotate provider keys after suspected disclosure or unintended model use.
+- Preserve evidence before deleting or reusing assessment output.

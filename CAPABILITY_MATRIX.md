@@ -1,0 +1,147 @@
+# Capability Matrix
+
+## Status Definitions
+
+| Status | Definition |
+|---|---|
+| Implemented | The named module exists and contains an executable path for the capability |
+| Partial | The module exists, but the implementation is narrower than the capability name suggests |
+| Not implemented | No corresponding implementation module exists |
+
+A CLI option, display label, prompt instruction, report string, or generated command recommendation does not by itself make a capability implemented.
+
+## Host and Network Reconnaissance
+
+| Capability | Module | Status | Implementation notes |
+|---|---|---|---|
+| Host liveness | `src/modules/ping.rs` | Implemented | System ping with TCP-connect fallback |
+| TTL-based operating-system guess | `src/modules/hostinfo.rs` | Implemented | TTL heuristic stored in target metadata |
+| Internal TCP port scan | `src/modules/portscan.rs` | Implemented | Concurrent TCP connect scanner |
+| Optional external port and service scan | `src/modules/nmap.rs` | Implemented | Executes the external scanner when present; built-in fallback otherwise |
+| Banner and product detection | `src/modules/banner.rs` | Implemented | Protocol banners and product/version parsing |
+| HTTP metadata collection | `src/modules/banner.rs` | Implemented | Status, headers, title, server, and related metadata |
+| TLS certificate capture and SAN extraction | `src/modules/tls_capture.rs` | Implemented | Native TLS certificate parsing |
+| DNS record reconnaissance | `src/modules/dnsrecon.rs` | Implemented | Resolver-backed records, PTR, wildcard, and address lookup |
+| DNS zone-transfer attempt | `src/modules/dnsrecon.rs` | Implemented | Native TCP query and response parsing |
+| Certificate-transparency subdomain discovery | `src/modules/subdomain.rs` | Implemented | Certificate-log query plus DNS resolution |
+| Dictionary subdomain discovery | `src/modules/subdomain.rs` | Implemented | Optional wordlist with wildcard control |
+| Web base discovery | `src/modules/subdir.rs` | Implemented | Builds HTTP bases from open web ports |
+| Directory and path discovery | `src/modules/subdir.rs` | Implemented | Optional wordlist-driven HTTP probes |
+| API endpoint discovery | `src/modules/api_discovery.rs` | Implemented | OpenAPI, GraphQL, gRPC, and common framework paths |
+| Built-in web behavior checks | `src/modules/webscan.rs` | Partial | Internal HTTP probes; not an external scanner process |
+| SNMP enumeration | `src/modules/snmp.rs` | Implemented | Protocol enumeration with configured communities |
+| LDAP enumeration | `src/modules/ldap.rs` | Implemented | `ldap3` client with anonymous/bind attempts |
+| NetBIOS name query | `src/modules/netbios.rs` | Implemented | Native NBNS query |
+| SMB share and account enumeration | `src/modules/smb.rs` | Partial | Depends on optional external SMB tools |
+| Domain and IP registration lookup | `src/modules/whois.rs` | Implemented | RDAP first with TCP/43 fallback |
+| OSINT dorking | `src/modules/dork.rs` | Implemented | Programmable search, alternate search API, and HTML-search fallback |
+| IP geolocation | `src/modules/geo.rs` | Implemented | Multiple external geolocation providers |
+| Route tracing and hop enrichment | `src/modules/hostinfo.rs`, `src/modules/geo.rs` | Implemented | Optional system route tracer plus geolocation enrichment |
+| Version-based vulnerability fingerprinting | `src/modules/vulns.rs` | Implemented | Local product and configuration matching |
+| CVE enrichment | `src/modules/cve.rs` | Implemented | NVD with CIRCL fallback; version matches are not confirmed findings |
+
+## Red-Team Validation
+
+| Capability | Module | Status | Implementation notes |
+|---|---|---|---|
+| Read-only red-team discovery | `src/modules/redteam/discovery.rs` | Implemented | GET-only harvesting from HTML, forms, JavaScript, OpenAPI, and GraphQL |
+| SQL injection validation | `src/modules/redteam/sqli.rs` | Implemented | Error, boolean, union, and conditional time-based differentials |
+| Cross-site scripting validation | `src/modules/redteam/xss.rs` | Implemented | Reflected and enabled stored-marker differentials |
+| Access-control validation | `src/modules/redteam/access_control.rs` | Implemented | Object substitution and path-normalization differentials |
+| Enumeration validation | `src/modules/redteam/enumeration.rs` | Implemented | Authentication and metadata response differentials |
+| Server-side injection validation | `src/modules/redteam/injection.rs` | Implemented | Template, loopback SSRF, command, header, and redirect differentials |
+| Suite selection | `src/modules/redteam/mod.rs` | Implemented | `full`, `sqli`, `xss`, `access_control`, `enumeration`, and `injection` |
+| Global red-team request budget | `src/modules/redteam/mod.rs` | Implemented | Atomic admitted-request cap shared by suites |
+| Dial-time scope enforcement for red-team HTTP | `src/scope.rs` | Implemented | Operator-derived roots and per-hop redirect checks |
+| Per-host egress pacing and accounting | `src/egress.rs` | Implemented | Token bucket, jitter, concurrency caps, backoff, and host counters |
+
+`src/modules/redteam/discovery.rs` supplies shared discovery infrastructure. It is not itself a risk-class suite.
+
+## Agent, Evidence, and Decision Capabilities
+
+| Capability | Module | Status | Implementation notes |
+|---|---|---|---|
+| Fixed-phase orchestration | `src/orchestrator.rs` | Implemented | Deterministic stage order with model-assisted planning |
+| Recursive observe/orient/decide/act loop | `src/modules/recursive_agent.rs` | Implemented | Bounded depth and duration |
+| Deterministic recursive planner | `src/modules/recursive_agent.rs` | Implemented | Permanent fallback after repeated model failure |
+| Model client and model discovery | `src/ai.rs` | Implemented | Provider configuration, model selection, and structured completion |
+| Token and turn accounting | `src/ai.rs` | Implemented | Prompt/completion token caps and turn cap |
+| Wrap-up and consolidation | `src/ai.rs`, `src/modules/recursive_agent.rs` | Implemented | Wrap-up margin prevents abrupt budget exhaustion |
+| Prompt doctrine | `src/doctrine.rs` | Implemented | Code-owned tails are appended to model prompts |
+| Untrusted evidence framing | `src/doctrine.rs` | Implemented | Nonce-tagged boundary used by both model-facing paths |
+| Coverage ledger | `src/coverage.rs` | Implemented | Explicit outcome and gap semantics per surface/risk pair |
+| Attack-hypothesis generation | `src/modules/hypotheses.rs` | Implemented | Evidence-derived hypotheses with confirmation status |
+| Evidence-based attack paths | `src/agent.rs`, `src/modules/recursive_agent.rs` | Implemented | Model-assisted with deterministic fallback |
+| Exploitation recommendations | `src/agent.rs`, `src/modules/recursive_agent.rs` | Implemented | Recommendations only; no arbitrary command execution |
+| Findings register | `src/types.rs`, `src/state.rs` | Implemented | `ReconResults::vulns` is authoritative |
+| Live findings and observations feed | `src/state.rs` | Implemented | `FindingKind` separates vulnerabilities from signals |
+| Successful zone-transfer finding promotion | `src/orchestrator.rs` | Implemented | Critical, confirmed register entry |
+
+## Reporting and Persistence
+
+| Capability | Module | Status | Implementation notes |
+|---|---|---|---|
+| Standard report directory | `src/report.rs` | Implemented | Timestamped directory under the selected output root |
+| Raw results JSON | `src/report.rs` | Implemented | `findings.json` |
+| Markdown report | `src/report.rs` | Implemented | `report.md` |
+| Graphical report | `src/report_html.rs` | Implemented | Self-contained `report.html` |
+| Mermaid entity graph | `src/report.rs` | Implemented | `link_analysis.mmd` |
+| Structured entity graph | `src/report.rs` | Implemented | `link_analysis.json` |
+| Report-path tracking | `src/report.rs`, `src/state.rs` | Implemented | Actual HTML path stored after generation |
+| Persistent scope document | `src/assessment.rs` | Implemented | `scope.md` |
+| Persistent engagement state | `src/assessment.rs` | Implemented | `state.md` |
+| Persistent asset inventory | `src/assessment.rs` | Implemented | `assets.json` |
+| Persistent hypothesis register | `src/assessment.rs` | Implemented | `hypotheses.json` |
+| Persistent findings register | `src/assessment.rs` | Implemented | `findings.json` |
+| Persistent attack-path register | `src/assessment.rs` | Implemented | `attack-paths.json` |
+| Per-finding evidence files | `src/assessment.rs` | Implemented | Files under `evidence/` |
+| Persistent coverage ledger | `src/assessment.rs`, `src/coverage.rs` | Implemented | `evidence/coverage_ledger.md` |
+| Copied assessment reports | `src/assessment.rs` | Implemented | Markdown, HTML, and JSON under the assessment's `reports/` directory |
+
+## Terminal and AI Interfaces
+
+| Capability | Module | Status | Implementation notes |
+|---|---|---|---|
+| Command-line interface | `src/main.rs` | Implemented | Fixed and recursive engine selection |
+| Plain terminal phase progress and final summary | `src/main.rs`, `src/state.rs` | Implemented | Register-based finding counts and separate observation count |
+| Interactive terminal operator console | `src/tui/app.rs` | Implemented | Target setup, live state, and report-path display |
+| Model model listing | `src/ai.rs`, `src/main.rs` | Implemented | `--list-models` |
+| Structured model decisions | `src/ai.rs`, `src/agent.rs` | Implemented | Parsed model output; no arbitrary tool invocation |
+| Deterministic behavior without a model | `src/orchestrator.rs`, `src/modules/recursive_agent.rs` | Implemented | `--no-ai` and permanent recursive degradation |
+
+## Not Implemented
+
+No implementation module exists for the capabilities below.
+
+| Capability | Status | Current boundary |
+|---|---|---|
+| Automatic assessment resume | Not implemented | Persistent state exists, but no resume command reconstructs an in-progress run |
+| Global scope enforcement for every recon network operation | Not implemented | The code-enforced gate covers red-team HTTP contexts |
+| Direct KEV feed | Not implemented | CVE module uses NVD and CIRCL |
+| Direct EPSS feed | Not implemented | No EPSS client or score mapping |
+| Direct exploit-reference feed | Not implemented | No direct database client |
+| External active web-scanner process | Not integrated | `src/modules/webscan.rs` uses internal Rust HTTP probes |
+| Hidden configuration discovery | Not implemented | No corresponding module |
+| JavaScript deep-analysis engine | Not implemented | Discovery extracts endpoint-like strings; no dedicated deep-analysis module |
+| Real-origin discovery | Not implemented | No corresponding module |
+| Secret-pattern discovery module | Not implemented | No corresponding module |
+| Credential discovery | Not implemented | No corresponding module; the report's Credential Map and Credential Reuse Heatmap therefore render as **NOT EXERCISED** rather than as an empty (misleadingly clean) result |
+| Recursive subdomain enumeration | Not implemented | Current discovery combines a certificate query and one dictionary pass |
+| Recursive directory discovery | Not implemented | Current directory discovery is not a depth-expanding crawler |
+| Credential attack module | Not implemented | No spraying, stuffing, or password-testing path |
+| Lateral-movement or post-exploitation module | Not implemented | Outside the current engine |
+| Cloud or container assessment module | Not implemented | No corresponding module |
+| Active Directory attack-path execution module | Not implemented | No corresponding module |
+| Operator approval queue | Not implemented | No durable request/decision workflow |
+| Tool manifest and health-check registry | Not implemented | Optional tools are detected by individual modules |
+| Automatic tool installation | Not implemented | No install, checksum, or rollback workflow |
+| Encrypted artifact storage | Not implemented | Reports and assessment files are plain text/JSON |
+| Artifact retention and secure deletion | Not implemented | No engine-managed lifecycle policy |
+
+## Runtime Boundaries
+
+- The fixed and recursive engines do not expose identical action sets or ordering; this matrix identifies implemented modules, not identical behavior.
+- `--module` selects red-team suites; it does not select every reconnaissance module.
+- A successful zone transfer is a confirmed finding. A version/CVE match remains enrichment until supported by reproducible evidence.
+- A coverage entry with `NeedsFollowUp` or `NotExercised` is an unresolved gap, not a clean result.
+- Display names are not integration evidence.

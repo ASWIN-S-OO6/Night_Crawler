@@ -1,0 +1,255 @@
+# Current Architecture
+
+## Scope and Authority
+
+This document describes the current terminal application in this repository. Source code is authoritative; a display label, prompt, report string, or recommended command is not treated as proof that a capability is integrated.
+
+A capability is called **implemented** only when a corresponding module exists and contains an executable code path. Planned work is listed in `IMPLEMENTATION_ROADMAP.md` rather than presented as current functionality.
+
+## Runtime Shape
+
+Night Crawler is a terminal application with two scan engines and two terminal presentations:
+
+```text
+operator
+  │
+  ▼
+src/main.rs
+  ├── fixed pipeline ─────────► src/orchestrator.rs
+  ├── recursive engine ──────► src/modules/recursive_agent.rs
+  ├── plain terminal status ──► phase updates and final summary
+  └── interactive console ────► src/tui/app.rs
+```
+
+- The default fixed pipeline follows a deterministic sequence of reconnaissance and validation stages.
+- `--recursive` selects the evidence-driven observe/orient/decide/act engine.
+- A target without `--tui` produces plain terminal progress and a final summary.
+- `--tui`, or invoking the binary without a target, starts the interactive terminal operator console.
+- The application does not expose a long-running network service interface.
+
+## Command-Line Surface
+
+| Option | Effect |
+|---|---|
+| `<target>` | IP address or domain to assess |
+| `--ports <spec>` | Optional port specification; otherwise the engine chooses a strategy |
+| `-c, --concurrency <n>` | TCP connect concurrency; default `400` |
+| `--recursive` | Selects the recursive engine instead of the fixed pipeline |
+| `--no-ai` | Disables model access and uses deterministic behavior |
+| `--no-pivot` | Prevents an IP target from expanding into domain-based phases |
+| `--module <name>` | Selects a red-team suite: `full`, `sqli`, `xss`, `access_control`, `enumeration`, or `injection`; repeatable |
+| `--subdomains-list <file>` | Custom subdomain wordlist |
+| `--dirs-list <file>` | Custom directory wordlist |
+| `--snmp-communities <file>` | Custom SNMP community list |
+| `-o, --output <dir>` | Output root; default `./reports` |
+| `--api-key`, `--model`, `--base-url` | Model connection settings |
+| `--provider-config <file>` | Provider settings from a configuration file |
+| `--config <file>` | Explicit application configuration |
+| `--list-models` | Lists models available to the configured provider and exits |
+| `--tui` | Starts the interactive terminal operator console |
+| `--verbose` | Enables verbose diagnostics |
+
+With no explicit `--module`, the fixed pipeline selects the full red-team operation set when it discovers a web surface. The recursive engine can also invoke selected red-team suites.
+
+## Source Map
+
+| Path | Responsibility |
+|---|---|
+| `src/main.rs` | CLI parsing, provider resolution, engine selection, terminal progress, final summary |
+| `src/orchestrator.rs` | Fixed reconnaissance pipeline, red-team execution, hypotheses, attack paths, report orchestration |
+| `src/modules/recursive_agent.rs` | Recursive OODA engine, action dispatch, deterministic planner, evidence-based reporting |
+| `src/state.rs` | Thread-safe live state, phase display, findings/signals feed, report-path tracking |
+| `src/modules/` | Reconnaissance and protocol modules |
+| `src/modules/redteam/` | Shared red-team discovery and five risk suites |
+| `src/ai.rs` | Model client, model discovery, token accounting, turn budget |
+| `src/agent.rs` | Model prompts, structured decisions, deterministic attack paths and recommendations |
+| `src/doctrine.rs` | Prompt doctrine, code-owned untrusted-output rules, nonce-based framing |
+| `src/scope.rs` | Operator-derived scope policy and redirect enforcement |
+| `src/egress.rs` | Per-host pacing, concurrency, jitter, backoff, and traffic accounting |
+| `src/coverage.rs` | Surface/risk coverage ledger and explicit gap semantics |
+| `src/assessment.rs` | Persistent assessment state and evidence artifacts |
+| `src/report.rs` | Standard report artifacts and assessment persistence trigger |
+| `src/report_html.rs` | Self-contained graphical report generation |
+| `src/types.rs` | Shared assessment data structures |
+| `src/config.rs` | Application, provider, dorking, and scan configuration |
+| `src/util.rs` | Target parsing, registrable-domain logic, safe path names, timestamps |
+
+## Fixed Pipeline
+
+The fixed pipeline in `src/orchestrator.rs` performs these stages:
+
+1. **Target resolution** — parse the target, resolve its address and names, and establish target metadata.
+2. **Liveness and enrichment** — use `src/modules/ping.rs`, then enrich TTL, route, and geolocation data through `src/modules/hostinfo.rs` and `src/modules/geo.rs`.
+3. **Port strategy and scan** — use `src/modules/nmap.rs` when the external scanner is available; otherwise fall back to the internal TCP scanner in `src/modules/portscan.rs`.
+4. **Service and version detection** — collect banners and HTTP/TLS metadata through `src/modules/banner.rs` and `src/modules/tls_capture.rs`.
+5. **Vulnerability fingerprinting and CVE mapping** — fingerprint observed products in `src/modules/vulns.rs`, then query the implemented CVE sources through `src/modules/cve.rs`.
+6. **Planning** — use the model when connected to select relevant follow-up work; otherwise apply deterministic defaults.
+7. **DNS reconnaissance** — collect records and attempt zone transfer through `src/modules/dnsrecon.rs`.
+8. **Subdomain discovery** — combine certificate-transparency results and optional dictionary enumeration in `src/modules/subdomain.rs`.
+9. **Web and directory discovery** — build HTTP bases and probe paths through `src/modules/banner.rs` and `src/modules/subdir.rs`.
+10. **API discovery** — collect endpoint metadata through `src/modules/api_discovery.rs`.
+11. **Built-in web checks** — run the internal HTTP probes in `src/modules/webscan.rs`.
+12. **Red-team validation** — run the selected suites in `src/modules/redteam/` against the discovered web surface.
+13. **Protocol enumeration** — use `src/modules/snmp.rs`, `src/modules/ldap.rs`, `src/modules/netbios.rs`, and `src/modules/smb.rs` as applicable.
+14. **Registration and OSINT** — use `src/modules/whois.rs` and `src/modules/dork.rs`.
+15. **Follow-up and pivot analysis** — chain additional actions from combined evidence and construct the entity graph.
+16. **Hypotheses and attack paths** — generate hypotheses in `src/modules/hypotheses.rs` and record evidence-based paths.
+17. **Assessment analysis and reports** — write standard reports, then persist assessment state.
+
+`src/state.rs` pre-registers 26 display phases. These are progress slots, not a capability contract: some historical labels name external services that the current code does not execute.
+
+## Recursive Engine
+
+`src/modules/recursive_agent.rs` implements an evidence-driven loop:
+
+```text
+observe evidence
+  → orient against coverage gaps
+  → decide with the model or deterministic planner
+  → execute a code-owned action
+  → record evidence, actions, findings, and coverage
+  → repeat until completion or a hard limit
+```
+
+### Hard Limits
+
+| Limit | Value |
+|---|---|
+| Maximum recursion depth | `10` |
+| Maximum scan duration | `3600` seconds |
+| Consecutive AI failures before permanent deterministic degradation | `2` |
+| Recursive wrap-up margin | `3` turns |
+
+The default model budget in `src/ai.rs` is 40 turns, 400,000 prompt tokens, and 120,000 completion tokens. The budget ledger enters a consolidation phase before exhaustion so the agent records a terminal reason instead of ending mid-action.
+
+### Decision Fallback
+
+The deterministic planner is not a temporary retry. After repeated model failures or malformed responses, the recursive engine permanently switches to evidence-driven action selection. The same fallback is used when no model client is available, including `--recursive --no-ai`.
+
+## Red-Team Architecture
+
+### Discovery
+
+`src/modules/redteam/discovery.rs` is shared discovery infrastructure, not a risk suite. Its read-only discovery pass issues GET requests and harvests:
+
+- links and forms;
+- query and form parameter names;
+- endpoint-like strings from JavaScript;
+- OpenAPI paths and parameters;
+- GraphQL endpoints and introspection data;
+- object-like endpoint templates.
+
+### Risk Suites
+
+| Suite | Module | Validation approach |
+|---|---|---|
+| SQL injection | `src/modules/redteam/sqli.rs` | Error, boolean, union, and conditionally enabled time-based differential probes |
+| Cross-site scripting | `src/modules/redteam/xss.rs` | Reflected and enabled stored-marker differential probes |
+| Access control | `src/modules/redteam/access_control.rs` | Object substitution and path-normalization differential probes |
+| Enumeration | `src/modules/redteam/enumeration.rs` | Authentication and metadata response differentials |
+| Server-side injection | `src/modules/redteam/injection.rs` | Template, loopback-only SSRF, command, header, and redirect differentials |
+
+The suites compare candidate behavior with an unmodified baseline. A candidate is not promoted merely because a response contains a suspicious string.
+
+### Request Choke Point
+
+Every red-team HTTP request passes through `RedTeamContext::send()` or `send_with_headers()` in `src/modules/redteam/mod.rs`:
+
+```text
+request budget → scope check → egress pace/permit → dial
+```
+
+| Counter | Meaning |
+|---|---|
+| `ctx.requests` | Requests admitted by the global budget; never exceeds the configured cap |
+| `ctx.dialed` | Requests admitted and actually put on the wire |
+| `egress_hosts()` | Per-host traffic seen by the egress governor; the counters sum to `dialed` |
+
+The default full-suite budget is 450 requests. Focused suites use lower caps. Each request has a timeout, and the governor applies per-host pacing and concurrency limits.
+
+### Scope Enforcement
+
+`src/scope.rs` derives the policy from the operator's target:
+
+- a domain target authorizes its registrable domain and subdomains;
+- an IP target authorizes that literal and, when pivoting is enabled, the host's own resolved name;
+- a discovered host cannot widen the policy;
+- each redirect hop is rechecked;
+- at most three redirect hops are followed;
+- refused requests are retained as enforcement evidence.
+
+The fixed and recursive engines wire this policy into their red-team contexts. It is not a universal gate around every reconnaissance module.
+
+## Evidence and State Model
+
+### Findings Register and Live Feed
+
+| Store | Meaning |
+|---|---|
+| `ReconResults::vulns` | Authoritative register of validated findings used by reports and terminal counts |
+| `AppState::findings` | Live narrative containing both vulnerabilities and observations |
+
+`src/state.rs` tags live entries as `FindingKind::Vulnerability` or `FindingKind::Signal`. Signals are not counted as findings. A successful zone transfer is promoted into the register by `orchestrator::axfr_vuln()` as a Critical, `CONFIRMED` finding.
+
+### Coverage Ledger
+
+`src/coverage.rs` records one outcome for each normalized surface/risk-class pair.
+
+| Outcome | Meaning | Closes the pair? |
+|---|---|---|
+| `Reported` | A finding was produced | Yes |
+| `NoIssueFound` | The test ran and no difference from baseline was observed | Yes |
+| `RuledOut` | The surface was ruled out with a reason | Yes |
+| `NotApplicable` | The risk class does not apply, with a reason | Yes |
+| `NeedsFollowUp` | The test was inconclusive | No |
+| `NotExercised` | No test ran against an applicable surface | No |
+
+`CoverageOutcome::closes_pair()` is the closure authority. The last two outcomes remain visible gaps in the assessment state, evidence ledger, and report.
+
+## Reports and Persistent Assessment State
+
+### Standard Report Artifacts
+
+`src/report.rs` writes a timestamped directory under the selected output root:
+
+| Artifact | Contents |
+|---|---|
+| `findings.json` | Complete serialized assessment results |
+| `link_analysis.mmd` | Mermaid entity graph |
+| `link_analysis.json` | Structured entity graph |
+| `report.md` | Markdown assessment report |
+| `report.html` | Self-contained graphical report |
+
+After writing the HTML report, `src/report.rs` calls `SharedState::set_report_path()`, so terminal presentations can identify the generated report.
+
+### Persistent Assessment Directory
+
+The same report operation persists an assessment under the output root's `assessments/` directory:
+
+```text
+reports/assessments/<assessment-id>/
+├── scope.md
+├── state.md
+├── assets.json
+├── hypotheses.json
+├── findings.json
+├── attack-paths.json
+├── evidence/
+│   ├── <finding>.md
+│   └── coverage_ledger.md
+└── reports/
+    ├── report.md
+    ├── report.html
+    └── findings.json
+```
+
+`src/assessment.rs` writes this state after each run. `state.md` includes completed phases, important findings, pending hypotheses, coverage gaps, the last action, and a next recommended action. The current code does not provide a command that reads this state and automatically resumes an assessment.
+
+## Current Boundaries
+
+- Scope enforcement covers red-team HTTP requests, not every network operation performed by reconnaissance modules.
+- The red-team HTTP client accepts invalid TLS certificates to assess misconfigured targets; this is not certificate validation.
+- External process execution is not sandboxed and has no operator approval queue.
+- Persistent assessment files are plain text and JSON; there is no engine-managed encryption, access control, retention policy, or secure deletion.
+- Display-phase names do not establish external service integrations.
+- Model availability and third-party API availability remain runtime dependencies when those features are selected.
