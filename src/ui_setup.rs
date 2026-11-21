@@ -417,7 +417,7 @@ fn handle_target(state: &mut SetupState, key: KeyCode, rt: &tokio::runtime::Runt
     }
 }
 
-fn handle_models(state: &mut SetupState, key: KeyCode, rt: &tokio::runtime::Runtime) {
+fn handle_models(state: &mut SetupState, key: KeyCode, _rt: &tokio::runtime::Runtime) {
     match key {
         KeyCode::Down | KeyCode::Char('j') => {
             if !state.models.is_empty() {
@@ -439,17 +439,29 @@ fn handle_models(state: &mut SetupState, key: KeyCode, rt: &tokio::runtime::Runt
                 state.error = Some("no model selected".into());
                 return;
             }
-            // non-blocking verify: connect_and_select pings the chosen model
-            // first and auto-falls back if it's EOL/unavailable
-            let mut client = {
-                let setup = state.provider_setup.clone().unwrap();
-                NvClient::new(&setup.base_url, &setup.api_key, "")
-            };
-            state.stage = Stage::Verifying;
-            state.status = format!("verifying {}…", model);
-            state.connect_job = Some(rt.spawn(async move {
-                client.connect_and_select(Some(model)).await
-            }));
+            // Enter **selects the model and completes the wizard**.
+            //
+            // Verification used to gate this transition: the wizard entered
+            // `Stage::Verifying`, ran `connect_and_select` (which pings the
+            // model and may fall back to another one), and only advanced
+            // when the ping succeeded. A provider that is unreachable,
+            // throttled or unauthorised therefore turned model selection
+            // into a dead end — Enter produced no visible change and the
+            // operator was bounced straight back to the picker.
+            //
+            // The operator's explicit choice wins and the wizard finishes
+            // immediately. The auto-fallback to a working model still
+            // applies on the *initial* provider connect (`Stage::Connecting`),
+            // which is where it earns its keep; the picker is the operator
+            // overriding that. If the chosen model turns out to be
+            // unusable, the recursive agent degrades to its deterministic
+            // planner instead of stranding the operator here.
+            if state.provider_setup.is_none() {
+                state.error = Some("no provider configured".into());
+                return;
+            }
+            state.model = Some(model.clone());
+            finish_with_agent(state, model, "selected by operator".into());
         }
         KeyCode::Char('x') => {
             if state.target.trim().is_empty() {

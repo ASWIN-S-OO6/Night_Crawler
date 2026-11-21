@@ -82,6 +82,19 @@ pub enum ScanMode {
     Fixed,
 }
 
+/// The screen that follows a successful model selection.
+///
+/// A model selection is a local decision and must never be gated on a
+/// network round-trip, so the transition is a pure function of the
+/// operator's input rather than of a provider's health.
+fn screen_after_model_selection(target: &str) -> Screen {
+    if target.trim().is_empty() {
+        Screen::TargetEntry
+    } else {
+        Screen::ModeSelect
+    }
+}
+
 /// Tabs in the results viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultsTab {
@@ -161,6 +174,13 @@ pub struct App {
     status_msg: Option<String>,
     /// Error message to display.
     error_msg: Option<String>,
+    /// Advisory warning to display.
+    ///
+    /// Kept separate from `error_msg` because an advisory background check
+    /// (the model verification ping) must be *visible* without pretending
+    /// to be a hard error — and without pretending to be a clean result
+    /// either (doctrine §15: an absent finding is never a clean surface).
+    warn_msg: Option<String>,
     /// Input buffer for text entry prompts.
     input_buffer: String,
     /// Input mode: what the input buffer is for.
@@ -220,12 +240,32 @@ impl App {
             event_rx: rx,
             status_msg: None,
             error_msg: None,
+            warn_msg: None,
             input_buffer: String::new(),
             input_mode: InputMode::None,
             input_cursor: 0,
             show_key: false,
             last_tick: Instant::now(),
             quit_confirm: false,
+        }
+    }
+
+    /// Resolve the one-line footer message and its colour.
+    ///
+    /// Priority is **error → warning → status**. Errors used to be hidden
+    /// behind a stale status message (both lived in the same slot and
+    /// `status_msg` won), which meant a rejected API key could be shown
+    /// as an informational line. Warnings sit between: an advisory failure
+    /// is neither an error nor a clean result.
+    fn status_line<'a>(&'a self, fallback: &'a str) -> (&'a str, Color) {
+        if let Some(e) = self.error_msg.as_deref() {
+            (e, Color::Red)
+        } else if let Some(w) = self.warn_msg.as_deref() {
+            (w, Color::Yellow)
+        } else if let Some(s) = self.status_msg.as_deref() {
+            (s, Color::Cyan)
+        } else {
+            (fallback, Color::Cyan)
         }
     }
 
@@ -335,16 +375,20 @@ impl App {
                 }
                 // Persist the verified key + model for the next launch.
                 self.persist_provider(Some(model.clone()));
+                self.warn_msg = None;
                 self.status_msg = Some(format!("Model verified: {}", note));
-                // Advance to target entry (or mode select if target already set).
-                if self.target.trim().is_empty() {
-                    self.screen = Screen::TargetEntry;
-                } else {
-                    self.screen = Screen::ModeSelect;
-                }
+                // NOTE: no screen transition here. The operator advanced the
+                // moment they selected the model; this event only reports
+                // the outcome of the advisory background check. Advancing
+                // again would yank them off the screen they are on.
             }
             UiEvent::VerifyFailed(e) => {
-                self.error_msg = Some(format!("Model verification failed: {}", e));
+                // Advisory only — this must not block or move the operator.
+                // It is surfaced as a warning, not an error: the selection
+                // itself succeeded, and the scan may still work (the
+                // recursive agent falls back to its deterministic planner
+                // after repeated AI failures).
+                self.warn_msg = Some(format!("Model verification failed: {}", e));
             }
             UiEvent::ScanFinished(res) => {
                 self.scan_result = Some(res);
@@ -596,20 +640,11 @@ impl App {
         );
 
         // Status.
-        let status = self
-            .status_msg
-            .as_deref()
-            .or_else(|| self.error_msg.as_deref())
-            .unwrap_or(if self.api_key.is_some() {
-                "Saved provider loaded — Enter to list models, E to re-enter the key, Ctrl+U to clear"
-            } else {
-                "No provider — press Enter to enter your NVIDIA API key"
-            });
-        let status_color = if self.error_msg.is_some() {
-            Color::Red
+        let (status, status_color) = self.status_line(if self.api_key.is_some() {
+            "Saved provider loaded — Enter to list models, E to re-enter the key, Ctrl+U to clear"
         } else {
-            Color::Cyan
-        };
+            "No provider — press Enter to enter your NVIDIA API key"
+        });
         f.render_widget(
             Paragraph::new(status)
                 .style(Style::default().fg(status_color))
@@ -674,7 +709,7 @@ impl App {
                     self.error_msg = Some("No models loaded".into());
                     return Ok(());
                 }
-                self.verify_selected_model().await;
+                self.select_model_and_advance().await;
             }
             KeyCode::Char('r') => {
                 // Refresh model list.
@@ -705,10 +740,68 @@ impl App {
         }
     }
 
-    /// Ping the selected model to verify it works with this key.
-    async fn verify_selected_model(&mut self) {
+    /// **Enter selects the model and moves straight on to the next section.**
+    ///
+    /// Verification is *advisory, not a gate*. The old flow made the
+    /// transition conditional on a live chat ping: `Enter` spawned the
+    /// ping, and only a successful ping advanced the screen. A provider
+    /// that is unreachable, throttled, unauthorised, or simply slow turned
+    /// model selection into a dead end — the operator pressed Enter, the
+    /// screen did not move, and there was no way past it except `Esc` and
+    /// a fresh key. Selection is a local decision; it must never depend on
+    /// a network round-trip.
+    ///
+    /// The model is applied and persisted immediately, the operator
+    /// advances, and the verification runs detached in the background. A
+    /// failed verification is reported as a **warning** on whichever
+    /// screen the operator is on by then — it never traps them here, and
+    /// it never silently reads as "verified".
+    async fn select_model_and_advance(&mut self) {
         let model = self.model_list[self.model_idx].clone();
-        let nv_arc = self.nv.clone().unwrap();
+
+        // Clear any stale message *before* persisting: `persist_provider`
+        // reports a save failure through `error_msg`, and clearing it
+        // afterwards would swallow that failure.
+        self.error_msg = None;
+        self.warn_msg = None;
+
+        // Apply the selection to the live client.
+        if let Some(nv_arc) = &self.nv {
+            if let Ok(mut guard) = nv_arc.lock() {
+                if let Some(nv) = guard.as_mut() {
+                    nv.model = model.clone();
+                }
+            }
+        }
+
+        // Persist key + model for the next launch. This sets `status_msg`
+        // on success, so the selection message is written *after* it.
+        self.persist_provider(Some(model.clone()));
+
+        self.status_msg = Some(format!(
+            "Model selected: {} — verifying in background…",
+            model
+        ));
+
+        // Advance immediately — never wait on the network to move on.
+        self.screen = screen_after_model_selection(&self.target);
+
+        // Advisory verification, detached.
+        self.verify_model_in_background(model);
+    }
+
+    /// Spawn a background ping of the chosen model.
+    ///
+    /// The result arrives as [`UiEvent::ModelVerified`] or
+    /// [`UiEvent::VerifyFailed`] and is surfaced on whatever screen the
+    /// operator has reached by then. It never changes the screen.
+    fn verify_model_in_background(&mut self, model: String) {
+        let Some(nv_arc) = self.nv.clone() else {
+            self.warn_msg = Some(
+                "No NVIDIA client available — the scan will run without the agent.".into(),
+            );
+            return;
+        };
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
             let client = { nv_arc.lock().ok().and_then(|g| g.clone()) };
@@ -819,18 +912,17 @@ impl App {
         f.render_stateful_widget(list, chunks[1], &mut state);
 
         // Status / help.
-        let status = self
-            .status_msg
-            .as_deref()
-            .or_else(|| self.error_msg.as_deref())
-            .unwrap_or("Select a model and press Enter to verify");
-        let help = "↑/Down select · / filter · Enter verify · R refresh · E re-enter key · Esc back";
+        let (status, status_color) =
+            self.status_line("Select a model and press Enter to continue");
+        let help = "↑/Down select · / filter · Enter select & continue · R refresh · E re-enter key · Esc back";
         let status_chunk = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(1)])
             .split(chunks[2]);
         f.render_widget(
-            Paragraph::new(status).style(Style::default().fg(Color::Cyan)).wrap(Wrap { trim: true }),
+            Paragraph::new(status)
+                .style(Style::default().fg(status_color))
+                .wrap(Wrap { trim: true }),
             status_chunk[0],
         );
         f.render_widget(
@@ -973,18 +1065,17 @@ impl App {
         );
 
         // Help / status.
-        let status = self
-            .status_msg
-            .as_deref()
-            .or_else(|| self.error_msg.as_deref())
-            .unwrap_or("Enter target and press Enter to continue");
+        let (status, status_color) =
+            self.status_line("Enter target and press Enter to continue");
         let help = "Enter edit · Esc back";
         let status_chunk = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(1)])
             .split(chunks[2]);
         f.render_widget(
-            Paragraph::new(status).style(Style::default().fg(Color::Cyan)).wrap(Wrap { trim: true }),
+            Paragraph::new(status)
+                .style(Style::default().fg(status_color))
+                .wrap(Wrap { trim: true }),
             status_chunk[0],
         );
         f.render_widget(
@@ -1195,18 +1286,18 @@ impl App {
         f.render_widget(mod_list, right_chunks[1]);
 
         // Status / help.
-        let status = self
-            .status_msg
-            .as_deref()
-            .or_else(|| self.error_msg.as_deref())
-            .unwrap_or("Select modules (Space toggle, A all, N none), then Enter to start");
+        let (status, status_color) = self.status_line(
+            "Select modules (Space toggle, A all, N none), then Enter to start",
+        );
         let help = "1/2 engine · ↑/Down cursor · Space toggle · A all · N none · / filter · Enter start · Esc back";
         let status_chunk = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(1)])
             .split(right_chunks[2]);
         f.render_widget(
-            Paragraph::new(status).style(Style::default().fg(Color::Cyan)).wrap(Wrap { trim: true }),
+            Paragraph::new(status)
+                .style(Style::default().fg(status_color))
+                .wrap(Wrap { trim: true }),
             status_chunk[0],
         );
         f.render_widget(
@@ -1687,18 +1778,16 @@ impl App {
         self.findings_table_state = table_state;
 
         // Footer.
-        let status = self
-            .status_msg
-            .as_deref()
-            .or_else(|| self.error_msg.as_deref())
-            .unwrap_or("");
+        let (status, status_color) = self.status_line("");
         let help = "Tab/Shift+Tab switch · ↑/Down scroll · Enter copy · E export · R re-scan · Esc back";
         let footer_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(1)])
             .split(chunks[2]);
         f.render_widget(
-            Paragraph::new(status).style(Style::default().fg(Color::Cyan)).wrap(Wrap { trim: true }),
+            Paragraph::new(status)
+                .style(Style::default().fg(status_color))
+                .wrap(Wrap { trim: true }),
             footer_chunks[0],
         );
         f.render_widget(
@@ -2203,4 +2292,143 @@ pub async fn run_tui(
     result?;
     restored?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestrator::Opts;
+    use crate::state::SharedState;
+
+    /// An `App` with no provider configured.
+    ///
+    /// `api_key` is left as `None` on purpose: `persist_provider()` returns
+    /// early in that case, so these tests never touch the operator's real
+    /// `~/.config/nightcrawler/provider.toml`.
+    fn test_app() -> App {
+        let shared = SharedState::new("test".into());
+        App::new(shared, Opts::default(), Config::default())
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::from(KeyCode::Enter)
+    }
+
+    #[test]
+    fn model_selection_advances_to_target_entry() {
+        assert_eq!(screen_after_model_selection(""), Screen::TargetEntry);
+        assert_eq!(screen_after_model_selection("   "), Screen::TargetEntry);
+    }
+
+    #[test]
+    fn model_selection_advances_to_mode_select_when_target_is_known() {
+        assert_eq!(screen_after_model_selection("127.0.0.1"), Screen::ModeSelect);
+        assert_eq!(
+            screen_after_model_selection("example.com"),
+            Screen::ModeSelect
+        );
+    }
+
+    /// Regression: Enter on the model list must move the operator on.
+    ///
+    /// It used to advance only after a successful *chat* ping, so a key
+    /// that could list models but not complete a chat left the operator
+    /// stuck on the picker pressing Enter forever. Selection is local and
+    /// must never depend on the provider's health.
+    #[tokio::test]
+    async fn enter_selects_the_model_and_leaves_the_picker() {
+        let mut app = test_app();
+        app.screen = Screen::ModelSelect;
+        app.model_list = vec!["nemotron/first".to_string(), "nemotron/second".to_string()];
+        app.model_idx = 1;
+
+        app.handle_model_select_key(enter()).await.unwrap();
+
+        assert_eq!(
+            app.screen,
+            Screen::TargetEntry,
+            "Enter must leave the model picker even when no provider is configured"
+        );
+        assert!(
+            app.status_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("nemotron/second"),
+            "the selected model must be named in the status line"
+        );
+    }
+
+    /// Same regression, with a target already known: the operator goes
+    /// straight to the engine/module picker.
+    #[tokio::test]
+    async fn enter_selects_the_model_and_advances_past_the_picker_with_a_target() {
+        let mut app = test_app();
+        app.screen = Screen::ModelSelect;
+        app.target = "127.0.0.1".into();
+        app.model_list = vec!["nemotron/first".to_string()];
+
+        app.handle_model_select_key(enter()).await.unwrap();
+
+        assert_eq!(app.screen, Screen::ModeSelect);
+    }
+
+    /// A failed background verification is a warning, not an error, and it
+    /// must not move the operator off the screen they are on.
+    #[tokio::test]
+    async fn a_failed_verification_warns_without_blocking_or_moving() {
+        let mut app = test_app();
+        app.screen = Screen::TargetEntry;
+
+        app.handle_ui_event(UiEvent::VerifyFailed("HTTP 403".into()))
+            .await;
+
+        assert_eq!(app.screen, Screen::TargetEntry);
+        assert!(app.error_msg.is_none(), "an advisory failure is not an error");
+        assert!(
+            app.warn_msg
+                .as_deref()
+                .unwrap_or("")
+                .contains("HTTP 403"),
+            "the failure must still be visible to the operator"
+        );
+    }
+
+    /// A successful background verification must not re-trigger the
+    /// transition — the operator already moved on when they selected.
+    #[tokio::test]
+    async fn a_successful_verification_does_not_move_the_operator_again() {
+        let mut app = test_app();
+        app.screen = Screen::TargetEntry;
+
+        app.handle_ui_event(UiEvent::ModelVerified {
+            model: "nemotron/first".into(),
+            note: "chat verified".into(),
+        })
+        .await;
+
+        assert_eq!(
+            app.screen,
+            Screen::TargetEntry,
+            "verification is advisory and must not yank the operator to another screen"
+        );
+        assert!(app.warn_msg.is_none());
+    }
+
+    /// The footer must show a hard error in preference to a stale status
+    /// message — otherwise a rejected key is displayed as information.
+    #[test]
+    fn errors_outrank_warnings_and_status_in_the_footer() {
+        let mut app = test_app();
+        app.status_msg = Some("stale informational line".into());
+        app.warn_msg = Some("advisory warning".into());
+
+        let (msg, color) = app.status_line("fallback");
+        assert_eq!(msg, "advisory warning");
+        assert_eq!(color, Color::Yellow);
+
+        app.error_msg = Some("hard error".into());
+        let (msg, color) = app.status_line("fallback");
+        assert_eq!(msg, "hard error");
+        assert_eq!(color, Color::Red);
+    }
 }
