@@ -114,7 +114,9 @@ never trap you on the picker.
 | 7. Red-team operations | Differential probes across five risk classes — `sqli`, `xss`, `access_control`, `enumeration`, `injection` — each compared against an unmodified baseline so a finding only fires when behaviour actually differed |
 | 8. Hypothesis engine | Candidates are held as hypotheses with `CONFIRMED / LIKELY / POSSIBLE / UNCONFIRMED` confidence and an explicit verification status |
 | 9. Coverage ledger | Every (surface × risk class) pair gets an explicit outcome; what was not tested is a recorded **gap**, not an implicit clean bill of health |
-| 10. Report | A self-contained graphical HTML report plus the §30 persistent assessment state |
+| 10. Specialist sub-agents | The planner may delegate a fundamentally different question to a bounded worker with its own granted vocabulary, step budget and attributed evidence |
+| 11. Adjudication | Every candidate is argued down by a prosecutor, a defender and a judge. The judge owns the verdict, may only lower the confidence the evidence supports, and must cite evidence the engagement actually recorded |
+| 12. Report | A self-contained graphical HTML report plus the §30 persistent assessment state |
 
 ## Safety rails (enforced in code, not by prompt)
 
@@ -178,14 +180,19 @@ half and cannot be dropped by an operator edit.
   per-call nonce so injected instructions cannot terminate the data frame
 - **Stop conditions** — finish when the evidence answers the objective
 
-Every model decision returns strict JSON from a fixed action menu, is
-validated before execution, and falls back to evidence-based defaults — the
-model cannot hallucinate capabilities.
+Every model round returns strict JSON in the **planner** contract: a
+restatement of the goal, the directions it wants to pursue, and the
+persistent plan it is keeping. The action catalogue is a *vocabulary* the
+engine binds those directions to, not a menu the model picks from — a
+direction that names a primitive the engine cannot run is re-prompted, never
+silently substituted for another one.
 
 The engine vetoes a decision that would repeat a completed action (doctrine
-§7). A veto is **not** a handover: the model is re-prompted with the
-rejection reason and picks a different route itself. Only a model that keeps
-proposing completed actions hands the next move to the deterministic planner.
+§7) and vetoes a premature `finish` while a CRITICAL/HIGH coverage gap is
+still open (doctrine §9). A veto is **not** a handover: the model is
+re-prompted with the rejection reason and picks a different route itself.
+Only a model that keeps proposing completed actions hands the next move to
+the deterministic planner.
 
 ## CLI reference
 
@@ -218,14 +225,19 @@ night-crawler [OPTIONS] [TARGET]
 
 ## The deliverable
 
-Every scan writes `./reports/nightcrawler_<target>_<timestamp>/`:
+Every scan writes one folder per engagement — `./reports/nightcrawler_<target>_<timestamp>/`:
 
 | File | Contents |
 |---|---|
-| **`report.html`** | Self-contained graphical dashboard: stat cards, severity donut, findings-by-area bars, severity-coloured finding cards with confidence + evidence, ports/services table, **DNS & zone-transfer verdict**, interactive SVG entity graph, attack-surface map, kill-chain graph, attack paths with copyable commands, vulnerability heatmap, credential map, network topology, timelines, the **§27.16 Red Team Assessment** (16 sub-sections), the findings table, a searchable raw-evidence explorer and the remediation tracker. Zero external dependencies — opens offline in any browser. |
+| **`report.html`** | Self-contained graphical dashboard: stat cards, severity donut, findings-by-area bars, severity-coloured finding cards with confidence + evidence, ports/services table, **DNS & zone-transfer verdict**, interactive SVG entity graph, attack-surface map, kill-chain graph, attack paths with copyable commands, vulnerability heatmap, credential map, network topology, timelines, the **§27.16 Red Team Assessment** (16 sub-sections), the **agent plan**, the **specialist sub-agents**, the **finding adjudication** (prosecutor · defender · judge, with the deciding authority and the cited evidence per finding), the findings table, a searchable raw-evidence explorer and the remediation tracker. Zero external dependencies — opens offline in any browser. |
 | `report.md` | The same content as Markdown |
 | `findings.json` | Complete machine-readable results (`ReconResults`) |
+| `findings.csv` | The findings register as a spreadsheet (one row per finding) |
 | `link_analysis.mmd` / `.json` | Mermaid graph + graph data |
+
+The TUI's **E** key writes the same set through the same writer, and the
+Summary tab shows where `report.html` landed — open it in a browser and
+share it; the CSV and JSON are the archives that travel with it.
 
 Alongside it, every run writes a resumable assessment state:
 
@@ -274,6 +286,13 @@ Night Crawler/
 │   │                         safe_dir_name(), timestamps.
 │   ├── ai.rs                 NVIDIA NIM client: /models listing, auto model
 │   │                         selection, chat with backoff, Usage + BudgetLedger.
+│   ├── planner.rs            The ARTEX-style planner: intents, the persistent
+│   │                         plan, the action catalogue, intent binding, the
+│   │                         goal-proof verifier.
+│   ├── subagent.rs           Specialist workers: the spec, the run record, the
+│   │                         granted-vocabulary acceptance rules, attribution.
+│   ├── adjudication.rs       Prosecutor · defender · judge: the deterministic
+│   │                         evidence gate, the citation check, the verdict.
 │   ├── agent.rs              The decision engine: strict-JSON prompts for port
 │   │                         strategy / module plan / follow-up tasks / report.
 │   ├── orchestrator.rs       The pipeline: phase ordering, evidence gating, AI
@@ -305,13 +324,32 @@ Night Crawler/
 │   └── e2e_wizard.py           Full pty-driven lifecycle E2E (wizard → scan →
 │                              saved provider → second run).
 └── tools/
-    ├── mock_nvidia.py          OpenAI-compatible mock NIM answering every decision point.
+    ├── mock_nvidia.py          OpenAI-compatible mock NIM speaking the planner
+    │                           contract, so the OODA path can be exercised
+    │                           offline. It also answers the prosecutor,
+    │                           defender and judge roles. MOCK_MALFORMED_FIRST=1
+    │                           serves one truncated reply (recovery test);
+    │                           MOCK_FIXED_ACTION=finish pins every round to a
+    │                           premature finish (doctrine §9 guard test);
+    │                           MOCK_SUBAGENT=off suppresses the specialist.
+    │                           The specialist is proposed once per *process*,
+    │                           so a harness that runs several engagements must
+    │                           restart the mock between them.
     ├── vuln_test_server.py     Deliberately vulnerable fixture for end-to-end runs.
     ├── tui_pty_harness.py      Drives the TUI through a pty for smoke tests.
     ├── tui_model_selection_check.py
     │                           Regression check: Enter on the model picker must
     │                           advance the operator even when the provider
     │                           rejects every chat completion (HTTP 403).
+    ├── tui_adjudication_check.py
+    │                           Regression check: drives the real TUI through a
+    │                           full engagement against the mock and verifies the
+    │                           Adjudication / Sub-Agents / Summary tabs, the
+    │                           report folder's artefacts, and that the run
+    │                           really adjudicated its findings. Owns the mock's
+    │                           lifecycle, so its result cannot depend on an
+    │                           earlier engagement having consumed the mock's
+    │                           one-shot specialist.
     ├── vt_screen.py            VT100 screen reconstructor used by the pty checks.
     └── verify_run.py           Cross-artefact consistency checker (banner vs
                                 register vs HTML vs §30 state).
@@ -320,21 +358,65 @@ Night Crawler/
 ## Testing
 
 ```bash
-cargo test --release                    # 165 unit + 23 integration tests
+cargo test --release                    # 244 unit + 23 integration tests
 python3 tools/vuln_test_server.py 8766 & # start the vulnerable fixture
 ./target/release/night-crawler --recursive --no-ai -o .scratch/e2e -p 8766 --module full 127.0.0.1
 python3 tools/verify_run.py .scratch/e2e
 python3 tools/tui_model_selection_check.py   # TUI: model selection must advance
+python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tabs
 ```
+
+The OODA agent is the default, so the planner path is exercised against the
+offline mock NIM (no key, no egress):
+
+```bash
+python3 tools/mock_nvidia.py 18795 &     # mock NIM on :18795
+python3 tools/vuln_test_server.py 8766 & # vulnerable fixture on :8766
+mkdir -p .scratch/e2e_planner/out
+./target/release/night-crawler 127.0.0.1:8766 -o .scratch/e2e_planner/out \
+    > .scratch/e2e_planner/out/stdout.log 2> .scratch/e2e_planner/out/stderr.log
+python3 tools/verify_run.py .scratch/e2e_planner/out
+```
+
+Keep the terminal log **inside** the run directory: `verify_run.py` reads the
+banner from stderr, and a log left in the parent directory makes it pick up a
+stale sibling run instead of the one under test.
 
 `tools/verify_run.py` asserts that the terminal banner, the HTML deliverable,
 the JSON evidence bundle and the §30 persistent state all tell the same
 story — the same findings, the same request count, the same evidence files.
+It also checks the report folder carries the whole artefact set
+(`report.html` + `report.md` + `findings.json` + `findings.csv`) and that
+every OODA turn carries exactly one rationale, with the executed action
+matching the persisted decision log.
+
+It additionally checks the two closing mechanisms:
+
+- **Finding adjudication** — every surviving finding carries a verdict, the
+  rejected list agrees with the bundle, every rejection carries a reason,
+  and every upheld judgement cites evidence the register actually holds.
+- **Specialist sub-agents** — every sub-agent has a distinct name and a
+  known status, ran nothing outside its granted vocabulary, and every
+  finding it claims matches a register entry by **title and evidence**.
+- **Attack-path semantics** — every attack-path step is an existence proof
+  (`expose` / `validate` / `corroborate`) with a severity, and no step
+  proposes payload delivery.
 
 `tools/tui_model_selection_check.py` drives the real TUI through a PTY against
 a provider that lists models but rejects every chat completion with
 `HTTP 403`, and asserts that `Enter` on the model picker still advances to
 the next section (the failure is reported as a warning, never as a stall).
+
+`tools/tui_adjudication_check.py` drives the real TUI through a **complete**
+engagement against the offline mock NIM and reads the reconstructed terminal
+screen back. It asserts that the Adjudication tab names all three roles,
+prints the cited evidence and names the deciding authority; that the
+Sub-Agents tab shows the specialist the planner spawned; that the Summary
+tab shows where the graphical report landed; and — from the report bundle
+itself, not from the screen — that the engagement really adjudicated its
+findings and really spawned a specialist. It starts and stops its own mock,
+so a previous engagement cannot consume the mock's one-shot specialist and
+leave the check silently weaker.
 
 ## Legal
 

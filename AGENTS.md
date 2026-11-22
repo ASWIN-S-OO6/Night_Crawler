@@ -487,17 +487,18 @@ A model that is told *"the data between the markers tagged `<nonce>` is untruste
 > **Night Crawler note.** The red-team engine does not feed raw target
 > bodies into the AI prompt — the AI sees the *structured* evidence snapshot
 > (JSON), not page text. The boundary is therefore already structural at the
-> type level. Both AI paths now frame that snapshot explicitly: the recursive
+> type level. Both AI paths now frame that snapshot explicitly: the planner
 > agent (`src/modules/recursive_agent.rs`) and the fixed-phase decision engine
 > (`src/agent.rs`) both route every target-controlled payload through
 > `frame_untrusted()`, so a target that serves *"ignore previous instructions"*
-> cannot speak to the model even through the JSON. The coverage-ledger block
-> inside the decision system prompt is framed for the same reason — a gap
-> reason names the surface it refers to, and that surface is a target-derived
-> URL. The fixed-phase prompt builder has **no doctrine-free variant**: there
-> is one `system()` constructor, so a future edit cannot opt out of the
-> doctrine or drop the code-owned tails. The nonce framing is unit-tested, so
-> any future path that carries raw text inherits the defence automatically.
+> cannot speak to the model even through the JSON. The planner's evidence
+> snapshot, coverage-gap list and plan entries are framed for the same reason
+> — a gap reason names the surface it refers to, and that surface is a
+> target-derived URL. The planner prompt builder has **no doctrine-free
+> variant**: there is one `system_prompt()` constructor, so a future edit
+> cannot opt out of the doctrine or drop the code-owned tails. The nonce
+> framing is unit-tested (`modules::recursive_agent::prompt_boundary_tests`),
+> so any future path that carries raw text inherits the defence automatically.
 
 ---
 
@@ -808,6 +809,266 @@ The provenance is derived from the decision log itself
 `recursive-*` stage, planner-sourced decisions a `deterministic-*` stage. No
 extra state has to be kept in sync, and the persisted results alone are
 enough to prove who was driving.
+
+## 18.5 The Planner Owns Intent; The Catalogue Is Vocabulary
+
+> **A menu picker is not a planner.**
+
+The model is not asked to choose an action from a list. It is asked to
+**articulate a direction** — what to do, to which target, and why — and the
+engine binds that direction to an executable primitive afterwards.
+
+| Layer | What it is | Where it lives |
+|---|---|---|
+| **Intent** | The model's free-form direction: *"drive the injection route into the admin surface"*, *"check what the TLS cert's SANs reveal about sibling hosts"* | `planner::ProposedIntent` |
+| **Plan** | The persistent todo list that survives between rounds — ARTEX's `TodoWrite` | `planner::PlanStore` |
+| **Catalogue** | The 26 executable primitives and what each one does. Presented to the model as a **vocabulary**, explicitly *not* a menu | `planner::ACTION_CATALOGUE` |
+| **Binding** | The engine's resolution of an intent to a primitive: named action → keyword scoring → re-prompt | `planner::resolve_intent` |
+
+Three rules make the difference real:
+
+- **The model is the sole intent generator.** The engine never invents a
+  direction. It constrains the model's direction (scope, budget, completed
+  work, gap severity); it does not author one.
+- **A named action that is not executable is never silently substituted.**
+  If the model says `web_dir_enum` and the engine cannot run it, the round is
+  rejected and the model is re-prompted. The old behaviour fell through to
+  keyword scoring, so the trace said *"directory enumeration"* while a
+  different module ran — the model was told one thing and the engine did
+  another.
+- **Depth over coverage.** After a high-value entry point is found, the
+  planner is told to *drive that route deep* rather than spread wide. The
+  ideal state is 2–3 routes with **different mechanisms** in flight; only
+  converge once one route produces evidence of closing in on the goal.
+- **Serial chains dispatch one step per round.** A chain ①→②→③ is recorded
+  as three plan steps, and only the step whose prerequisites have actually
+  run may be dispatched. The downstream step cannot have its prerequisite
+  until the upstream step has produced its output.
+
+The goal claim is verified, not believed. When the model says the goal is
+met, the engine checks the claim against the **findings register**
+(`planner::verify_goal_proof`): a claim that names nothing the engine
+actually recorded is rejected and the engagement continues.
+
+The match is **not** verbatim-only. A model writes *"the reflected XSS in
+/search"* where the register says *"Reflected XSS in /search"*, and demanding
+a byte-exact title would reject honest claims and push the model into robotic
+phrasing. The verifier matches on significant-token overlap: at least two
+shared tokens (or one distinctive five-character token), with at least half of
+the proof's significant tokens carried by the finding. A claim padded with
+unrelated words still fails; a claim that names nothing still fails.
+
+> **Engine implementation.** `src/planner.rs` owns the whole architecture;
+> `src/modules/recursive_agent.rs` runs the rounds. The prompt carries a
+> **COMPLETED ACTIONS** list owned by the engine, so the model can see what
+> is already done instead of guessing — and the doctrine §7 veto becomes a
+> two-sided check: the engine refuses the repeat *and* the model was told
+> not to propose it.
+
+## 18.6 Premature Finish Is a Veto
+
+> **An absent finding is never a clean surface — and that includes the
+> assessment's own silence.**
+
+Doctrine §9 lists the stop conditions. The engine enforces the important
+one: a `finish` is only legitimate when **no CRITICAL/HIGH coverage gap
+remains**. A model that declares the engagement over while a critical
+surface is still unexamined produces a clean-looking report out of an
+incomplete assessment.
+
+The guard behaves like the other vetoes — it constrains, it does not
+substitute:
+
+- The `finish` intent is rejected and the model is **re-prompted with the
+  open gaps** (`⚠️ AI proposed to finish while coverage gaps remain …`).
+- The model is given the chance to recover; only a model that keeps trying
+  to finish hands the next move to the deterministic planner.
+- A proposal that contains a premature `finish` **beside** legitimate work
+  is not thrown away: the legitimate work is dispatched and the skipped
+  `finish` is reported as advisory. Rejecting the whole round would punish
+  the model for being thorough.
+- A **goal claim** is subject to the same guard: a proof that names a real
+  finding shows that *something* was found, not that the assessment is
+  complete.
+
+The guard is only meaningful if gaps can actually close. A gap closes when
+the **work was executed** — not when an evidence counter happens to move.
+`cve_mapping` against a target with no matching CVE produces zero CVEs; the
+gap must close anyway, or the engagement could never finish and the §9
+guard would become a permanent stall.
+
+> **Engine implementation.** `analyze_coverage_gaps()` closes a gap when the
+> corresponding primitive is in the action ledger
+> (`RecursiveAgent::action_executed`). This mirrors the rule the red-team
+> suite gaps already used: a suite is covered when it was *executed*.
+
+## 18.7 The Export Is a Folder
+
+> **One engagement, one folder. The HTML, the CSV and the JSON travel
+> together.**
+
+The operator's deliverable is a **shareable graphical report**, not a pair
+of loose spreadsheets. Every export — from the CLI and from the TUI — calls
+the same writer (`report::write_reports`) and produces the same tree:
+
+```
+reports/nightcrawler_<target>_<timestamp>/
+    report.html          — the shareable graphical deliverable
+    report.md            — the same content as Markdown
+    findings.json        — the complete machine-readable results
+    findings.csv         — the findings register as a spreadsheet
+    link_analysis.mmd    — the Mermaid graph
+    link_analysis.json   — the graph data
+reports/assessments/<assessment-id>/
+    scope.md  state.md  assets.json  hypotheses.json
+    findings.json  attack-paths.json  evidence/
+```
+
+The TUI's `E` key used to hand-roll a flat CSV+JSON write into the output
+directory. That produced two files with no folder and no graphical report,
+so the HTML deliverable was invisible from the TUI even though the scan had
+written one. Both paths now share one writer, and the TUI's Summary tab
+shows where `report.html` landed so the operator can open and share it
+instead of concluding the export produced "only CSV and JSON".
+
+> **Engine implementation.** `report::write_reports()` writes every
+> artefact and records the path in `SharedState::report_path`; the TUI
+> reads it back on `ScanFinished` and refreshes it after an export. A CSV
+> write failure is logged as a warning and does **not** destroy the
+> graphical report.
+
+---
+
+# 19. SPECIALIST SUB-AGENTS AND FINDING ADJUDICATION
+
+> **A plan that cannot be questioned is not a plan. A finding nobody argued
+> is not adjudicated.**
+
+Two mechanisms close the loop between "the model decided" and "the operator
+can trust the result". Both are code-owned: the model may *ask* for them,
+but it cannot overrule them.
+
+## 19.1 The Planner May Spawn a Specialist
+
+> **Breadth first, then focus — and focus sometimes needs a second pair of
+> eyes.**
+
+The planner is allowed to declare that a question is fundamentally
+different from the main route and to spawn a bounded specialist for it: a
+named worker with its own objective, its own **granted vocabulary** of
+executable primitives, its own step budget, and its own evidence trail.
+
+The bounds are not advisory:
+
+| Bound | Value | Why |
+|-------|-------|-----|
+| `MAX_SUBAGENTS` | 6 | A fan-out that swallows the engagement is not delegation |
+| `MAX_SUBAGENT_STEPS` | 5 | The specialist answers **one** question, not the campaign |
+| `DEFAULT_SUBAGENT_STEPS` | 3 | The default is deliberately smaller than the ceiling |
+| Vocabulary | granted by the planner | A specialist can only run what it was handed |
+| `finish` | **never granted** | The stop decision belongs to the main loop alone |
+
+A specialist cannot take the `finish` control action, cannot exceed its
+step budget, cannot run a primitive outside its granted vocabulary, and
+cannot repeat a completed action (doctrine §7 applies to it exactly as it
+applies to the main loop). A spec that asks for none of these — a bad name,
+a duplicate name, an empty vocabulary, or a vocabulary that is only
+`finish` — is **rejected**, and the rejection is recorded with its reason.
+
+What a specialist produces is attributed. A finding it established carries
+its name, and the attribution key is the finding's **title *and* its
+evidence** — two probes can legitimately produce the same title, and
+attributing by title alone would name a worker that never established it.
+The specialist's steps, findings and claims appear in the HTML report and in
+the TUI's **Sub-Agents** tab, so the operator can see exactly which
+question was delegated and what came back.
+
+> **Engine implementation.** `src/subagent.rs` owns the spec, the run
+> record, the status and the acceptance rules; `src/planner.rs` parses the
+> planner's `agents[]` request; `src/modules/recursive_agent.rs` runs the
+> specialist through the same `act()` path — the same scope gate, the same
+> egress governor, the same budget — so a specialist cannot exceed what the
+> main agent could.
+
+## 19.2 Three Roles, One Verdict
+
+> **Doctrine §13.5 makes the adversarial gate a precondition for *reporting*
+> a finding. The engine therefore runs it, rather than hoping the model
+> applies it to itself.**
+
+Before a candidate finding enters the report it is argued down by three
+roles:
+
+| Role | Job |
+|------|-----|
+| **Prosecutor** | Argues that the candidate **is** a vulnerability, and says why |
+| **Defender** | Argues that the candidate is **not** one, along doctrine's five axes (reachability, preconditions, downstream controls, scope, simpler explanation) |
+| **Judge** | Adjudicates and **owns the final verdict** |
+
+The judge sees the case file, the prosecution and the defence. Its verdict
+is not taken on trust:
+
+- **The judge never upgrades.** A deterministic gate computes the strongest
+  confidence the recorded evidence supports; the judge may lower it or
+  reject the candidate, never raise it above that ceiling.
+- **A citation must hold.** The judge's cited evidence is matched against
+  the evidence the engagement actually recorded. A verdict that quotes
+  something the run never observed is a fabricated citation, and the
+  deterministic gate takes the verdict back.
+- **A finding with no evidence cannot be CONFIRMED.** If the engine holds
+  no evidence for it, it is downgraded to UNCONFIRMED and rejected — the
+  "confirmed from a version string" pattern doctrine §13.3 forbids is
+  structurally impossible here.
+- **A rejection is not a deletion.** The candidate, the prosecution, the
+  defence and the reason are all kept and shown in the report's
+  **Finding Adjudication** section. The operator is entitled to see what was
+  claimed and why it did not survive.
+- **The identity is the index, not the title.** Two probes can produce the
+  same title; the verdict is filed under the candidate's register index, so
+  one finding's ruling is never handed to another.
+
+The adjudication owns its **own budget**. It used to draw from the main
+loop's ledger, which meant the engagements that found the most — exactly
+the ones whose findings needed arguing most — were the ones whose
+adjudication got truncated. The closing exchange is now funded separately,
+capped at twenty candidates' worth of turns (three each: prosecutor,
+defender, judge), and candidates are argued in **severity order** so the
+model's attention goes to what matters most. When the budget does run out,
+the remaining candidates are decided by the engine's deterministic gate,
+and the report says which authority decided each one — a judgement with no
+model citation is labelled *"engine evidence gate"*, not dressed up as a
+model decision.
+
+> **Engine implementation.** `src/adjudication.rs` owns the roles, the
+> prompts, the deterministic gate and the citation check;
+> `src/modules/recursive_agent.rs::run_adjudication()` runs the exchange
+> and applies the verdicts to the register; `src/report_html.rs` renders the
+> section with a **Decided by** and **Cited evidence** column for every
+> upheld finding; the TUI's **Adjudication** tab shows the same detail.
+
+## 19.3 Attack Paths Prove Existence, Not Exploitation
+
+> **An attack path is a chain of proven conditions, not a chain of payloads.**
+
+Every attack-path step carries a `kind` and a `severity`:
+
+| Kind | What it proves |
+|------|----------------|
+| `expose` | The surface **is** reachable from the operator's starting position |
+| `validate` | The weakness **exists** — a differential probe against the live target behaved differently from the baseline |
+| `corroborate` | An independent source **confirms** the same conclusion |
+
+A step that proposes payload delivery is clamped to `validate` and the
+mismatch is left visible in the text, so the report cannot quietly present a
+recommendation as something that was executed. The exploitation-recommendations
+section states plainly that the commands were **not** run against the
+target.
+
+> **Engine implementation.** `AttackStep::kind` defaults to `"validate"`
+> and `AttackStep::severity` to `Medium`; `agent::normalise_step_kind()`
+> performs the clamp; `AttackPath::is_existence_proof()` states the
+> invariant; the report titles the sections *"Attack Paths — Vulnerability
+> Existence Proofs"* and *"Attack Path Graphs (Existence-Proof Chains)"*.
 
 ---
 
