@@ -213,6 +213,52 @@ pub fn registrable_domain(domain: &str) -> String {
     last_two
 }
 
+/// Split an operator-supplied target into its host and optional port.
+///
+/// The operator may write `example.com`, `example.com:8443`, `127.0.0.1`,
+/// `127.0.0.1:8766`, `[::1]` or `[::1]:8766`.
+///
+/// This is the **single authority** for that split. It exists because the
+/// naive `input.parse::<IpAddr>()` check silently misclassified
+/// `127.0.0.1:8766` as a *domain*: the string is not a valid IP literal,
+/// so the engine tried to resolve it through DNS, got nothing, and then
+/// skipped the entire IP-target workflow — no port scan, no service
+/// detection, no web surface, no red-team suites. The engagement against
+/// a live web service produced zero findings and a two-turn trace.
+///
+/// A bare IPv6 literal contains several colons, so the bracket form has to
+/// be handled first: `[::1]:443` is host `::1` port `443`, while a bare
+/// `::1` is a host with no port at all.
+pub fn split_host_port(input: &str) -> (String, Option<u16>) {
+    let s = input.trim();
+    if s.is_empty() {
+        return (String::new(), None);
+    }
+    // Bracketed IPv6: `[::1]` or `[::1]:443`.
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            let host = s[1..end].to_string();
+            let port = s[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok());
+            return (host, port);
+        }
+    }
+    // A bare IPv6 literal has more than one colon and therefore no port.
+    if s.matches(':').count() > 1 {
+        return (s.to_string(), None);
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) => match port.parse::<u16>() {
+            Ok(p) => (host.to_string(), Some(p)),
+            // `host:not-a-port` is not a port; treat the whole thing as the
+            // host rather than guessing.
+            Err(_) => (s.to_string(), None),
+        },
+        None => (s.to_string(), None),
+    }
+}
+
 /// Is `host` equal to, or a subdomain of, `root`?
 ///
 /// Both sides are compared case-insensitively and without a trailing dot.
@@ -269,6 +315,58 @@ mod tests {
         assert_eq!(safe_dir_name(".."), "target");
         assert_eq!(safe_dir_name("."), "target");
         assert!(!safe_dir_name("..").contains(".."));
+    }
+
+    /// The target split is the single authority for `host:port`.
+    ///
+    /// The regression this exists for: `127.0.0.1:8766` failed the
+    /// `parse::<IpAddr>()` check, so the engine treated it as a domain,
+    /// failed to resolve it through DNS, and skipped the entire IP-target
+    /// workflow — the engagement never reached the web surface.
+    #[test]
+    fn split_host_port_separates_an_explicit_port() {
+        assert_eq!(
+            split_host_port("127.0.0.1:8766"),
+            ("127.0.0.1".to_string(), Some(8766))
+        );
+        assert_eq!(
+            split_host_port("example.com:8443"),
+            ("example.com".to_string(), Some(8443))
+        );
+        assert_eq!(
+            split_host_port("127.0.0.1"),
+            ("127.0.0.1".to_string(), None)
+        );
+        assert_eq!(
+            split_host_port("example.com"),
+            ("example.com".to_string(), None)
+        );
+    }
+
+    /// A bare IPv6 literal has several colons and carries no port; only the
+    /// bracketed URL form carries one.
+    #[test]
+    fn split_host_port_handles_ipv6() {
+        assert_eq!(
+            split_host_port("[::1]:8766"),
+            ("::1".to_string(), Some(8766))
+        );
+        assert_eq!(split_host_port("[::1]"), ("::1".to_string(), None));
+        assert_eq!(split_host_port("::1"), ("::1".to_string(), None));
+        assert_eq!(
+            split_host_port("2001:db8::1"),
+            ("2001:db8::1".to_string(), None)
+        );
+    }
+
+    /// A colon that is not a port must not be split off.
+    #[test]
+    fn split_host_port_does_not_guess_a_port() {
+        assert_eq!(
+            split_host_port("example.com:notaport"),
+            ("example.com:notaport".to_string(), None)
+        );
+        assert_eq!(split_host_port(""), (String::new(), None));
     }
 
     #[test]

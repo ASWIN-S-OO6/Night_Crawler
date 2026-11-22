@@ -703,6 +703,7 @@ async fn main() -> Result<()> {
                 ("dashboard ", rp.clone()),
                 ("markdown  ", dir.join("report.md").display().to_string()),
                 ("evidence  ", dir.join("findings.json").display().to_string()),
+                ("findings-csv", dir.join("findings.csv").display().to_string()),
                 ("link-graph", dir.join("link_analysis.mmd").display().to_string()),
             ] {
                 panel_row(

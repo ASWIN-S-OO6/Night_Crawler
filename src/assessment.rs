@@ -153,6 +153,11 @@ pub fn persist(
         let _ = store.copy_report("report.md", &dir.join("report.md"));
         let _ = store.copy_report("report.html", &dir.join("report.html"));
         let _ = store.copy_report("findings.json", &dir.join("findings.json"));
+        // The CSV belongs to the same set: the assessment tree is the
+        // resumable archive of the engagement, and an archive that carries
+        // the HTML and the JSON but not the spreadsheet is missing half of
+        // the handover.
+        let _ = store.copy_report("findings.csv", &dir.join("findings.csv"));
     }
 
     Ok(store.dir)
@@ -344,6 +349,59 @@ pub fn render_state_md(results: &ReconResults) -> String {
     match results.module_log.last() {
         Some(line) => s.push_str(&format!("- {}\n", line)),
         None => s.push_str("- (no action was recorded)\n"),
+    }
+
+    // The plan the agent wrote. §30 requires the state to record where the
+    // engagement stands; the plan is the engagement's own account of what
+    // it intended to do and which steps are still open.
+    s.push_str("\n## Agent plan\n\n");
+    match &results.plan {
+        None => s.push_str("- No plan was recorded (this run did not use the planner loop).\n"),
+        Some(plan) => {
+            s.push_str(&format!(
+                "- **Goal** ({}): {}\n",
+                if plan.goal.met { "met" } else { "open" },
+                plan.goal.statement
+            ));
+            if !plan.goal.proof.is_empty() {
+                s.push_str(&format!("- **Proof**: {}\n", plan.goal.proof.join("; ")));
+            }
+            let families = plan.route_families();
+            if !families.is_empty() {
+                s.push_str(&format!(
+                    "- **Routes in flight**: {}\n",
+                    families.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if plan.steps.is_empty() {
+                s.push_str("- The planner recorded no steps.\n");
+            } else {
+                for step in &plan.steps {
+                    s.push_str(&format!(
+                        "- {} **{}** — {}{}\n",
+                        step.status.marker(),
+                        step.content,
+                        step.action.as_deref().unwrap_or("(unbound)"),
+                        if step.why.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {}", step.why)
+                        }
+                    ));
+                }
+            }
+            if !plan.rounds.is_empty() {
+                s.push_str(&format!(
+                    "- **Planner rounds**: {} (the most recent: {})\n",
+                    plan.rounds.len(),
+                    plan.rounds
+                        .last()
+                        .map(|r| r.summary.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("(no summary)")
+                ));
+            }
+        }
     }
 
     s.push_str("\n## Next recommended action\n\n");
@@ -709,9 +767,10 @@ fn short_digest(s: &str) -> String {
 
 /// A slug suitable for a filename, bounded to `max` characters.
 ///
-/// Unlike `slugify()`, an input that contains no alphanumeric character
-/// yields an empty string rather than the `"finding"` fallback — the
-/// affected-asset component must be able to be absent.
+/// An input that contains no alphanumeric character yields an empty string
+/// rather than a placeholder — the affected-asset component must be able to
+/// be absent. The caller appends a content digest, so two findings with
+/// similar titles cannot collide on disk.
 fn slugify_bounded(s: &str, max: usize) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -723,30 +782,6 @@ fn slugify_bounded(s: &str, max: usize) -> String {
     }
     let trimmed = out.trim_matches('_').to_string();
     trimmed.chars().take(max).collect()
-}
-
-/// A slug suitable for a filename.
-///
-/// Kept as the plain-slug helper; `slugify_bounded` is the one used by the
-/// evidence writer (it additionally caps the length and reserves space for
-/// the digest suffix, so two findings with similar titles cannot collide on
-/// disk). This one is exercised by the unit tests as the reference
-/// behaviour.
-fn slugify(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_').to_string();
-    if trimmed.is_empty() {
-        "finding".to_string()
-    } else {
-        trimmed.chars().take(80).collect()
-    }
 }
 
 #[cfg(test)]
@@ -819,6 +854,10 @@ mod tests {
             scope_denials: vec![],
             egress_profile: "balanced".into(),
             egress_hosts: vec![],
+            plan: None,
+            subagents: Vec::new(),
+            adjudication: None,
+            rejected_findings: Vec::new(),
         }
     }
 
@@ -909,10 +948,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The evidence-file slug must be filename-safe and bounded: the title
+    /// component is capped so a long title cannot push the content digest
+    /// off the end of the filesystem's name limit.
     #[test]
     fn slugify_is_filename_safe() {
-        assert_eq!(slugify("SQL Injection - /login!"), "sql_injection_login");
-        assert_eq!(slugify(""), "finding");
+        assert_eq!(
+            slugify_bounded("SQL Injection - /login!", 40),
+            "sql_injection_login"
+        );
+        assert_eq!(slugify_bounded("", 40), "");
+        assert_eq!(slugify_bounded("SQL Injection - /login!", 8), "sql_inje");
     }
 
     /// Build a finding for the evidence-naming tests.

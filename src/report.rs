@@ -17,6 +17,22 @@ pub fn write_reports(results: &ReconResults, out_root: &Path, shared: Option<&cr
     let json = serde_json::to_string_pretty(results).context("serialize findings")?;
     std::fs::write(dir.join("findings.json"), json)?;
 
+    // findings.csv — the findings register as a spreadsheet.
+    //
+    // The operator asked for the export to be a folder carrying HTML, CSV
+    // and JSON together. The JSON above is the machine-readable archive;
+    // the CSV is what gets pasted into a ticket tracker; the HTML below is
+    // the shareable graphical deliverable. All three belong in the same
+    // folder, or the operator has to hunt for the one they want.
+    //
+    // A CSV failure must not destroy the graphical report — the report is
+    // the deliverable, the spreadsheet is a convenience.
+    if let Err(e) = write_findings_csv(results, &dir.join("findings.csv")) {
+        if let Some(shared) = shared {
+            shared.log(format!("⚠️  findings CSV not written: {e}"));
+        }
+    }
+
     // graph exports
     let mermaid = build_mermaid_from_graph(&results.graph);
     std::fs::write(dir.join("link_analysis.mmd"), &mermaid)?;
@@ -72,6 +88,49 @@ pub fn write_reports(results: &ReconResults, out_root: &Path, shared: Option<&cr
     }
 
     Ok(html_path)
+}
+
+/// Write the findings register as CSV.
+///
+/// This is the same column set the TUI's original export produced, kept
+/// byte-for-byte compatible so an operator's existing ticketing workflow
+/// still works. The only change is *where* it lands: inside the report
+/// folder next to `report.html` and `findings.json`, instead of loose in
+/// the output directory where it was impossible to tell which engagement
+/// it belonged to.
+pub fn write_findings_csv(results: &ReconResults, path: &Path) -> Result<()> {
+    let mut wtr = csv::Writer::from_path(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    wtr.write_record(&[
+        "severity",
+        "category",
+        "title",
+        "confidence",
+        "cve",
+        "affected",
+        "evidence",
+        "description",
+        "remediation_priority",
+    ])?;
+    for f in &results.vulns {
+        let prio = f
+            .remediation_priority
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        wtr.write_record(&[
+            f.severity.label(),
+            "finding",
+            &f.title,
+            &f.confidence,
+            f.cve.as_deref().unwrap_or(""),
+            &f.affected,
+            &f.evidence,
+            &f.description,
+            &prio,
+        ])?;
+    }
+    wtr.flush()?;
+    Ok(())
 }
 
 /// Minimal, dependency-free HTML fallback used when the graphical renderer

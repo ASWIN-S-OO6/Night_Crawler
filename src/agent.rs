@@ -421,7 +421,7 @@ mod tests {
         let paths = deterministic_attack_paths(&target, &ports, &vulns, &[]);
 
         assert!(paths.len() >= 2, "expected vuln + service paths, got {}", paths.len());
-        // The critical vulnerability must produce an exploitable path.
+        // The critical vulnerability must produce an existence-proof path.
         let vuln_path = paths
             .iter()
             .find(|p| p.name.contains("CVE-2024-0001"))
@@ -429,13 +429,92 @@ mod tests {
         assert_eq!(vuln_path.severity, Severity::Critical);
         assert!(!vuln_path.steps.is_empty());
         assert!(vuln_path.steps.iter().any(|s| s.command.is_some()));
-        // The exposed SSH service must produce a credential-attack path.
-        assert!(paths.iter().any(|p| p.name.contains("credential attack")));
+        // The exposed SSH service must produce a reachability/authentication
+        // proof — NOT a credential-attack recipe. The old path proposed
+        // hydra spraying and psexec, which are exploitation steps and are
+        // outside the safety rails.
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.name.contains("port 22") && p.name.starts_with("Prove the exposed")),
+            "expected an exposed-service existence proof, got: {:?}",
+            paths.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
         // Every step must be ordered and describe an expected result.
         for p in &paths {
             for (i, step) in p.steps.iter().enumerate() {
                 assert_eq!(step.order, i + 1);
                 assert!(!step.expected_result.is_empty());
+            }
+        }
+    }
+
+    /// The attack path proves a vulnerability **exists**; it does not
+    /// exploit it. Any step that delivers a payload, sprays credentials
+    /// or pivots turns the path into an exploitation recipe and puts it
+    /// outside the safety rails.
+    #[test]
+    fn deterministic_attack_paths_never_propose_exploitation() {
+        let target = test_target();
+        let ports = vec![
+            test_port(22, "OpenSSH"),
+            test_port(445, "Samba"),
+            test_port(3389, "MS RDP"),
+            test_port(80, "Apache httpd"),
+        ];
+        let vulns = vec![test_vuln()];
+        let paths = deterministic_attack_paths(
+            &target,
+            &ports,
+            &vulns,
+            &["http://example.test".to_string()],
+        );
+
+        for path in &paths {
+            assert!(
+                path.is_existence_proof(),
+                "path is an exploitation recipe, not an existence proof: {}",
+                path.name
+            );
+            for step in &path.steps {
+                assert!(
+                    matches!(step.kind.as_str(), "expose" | "validate" | "corroborate"),
+                    "step kind {:?} is not an existence-proof kind: {}",
+                    step.kind,
+                    step.title
+                );
+                // The tool, the title and the command are where an
+                // exploitation recipe actually lives. The *description*
+                // is excluded on purpose: a step that says "no brute
+                // force, no password list" is a safety statement, and
+                // flagging it would punish the engine for stating the
+                // boundary it is respecting.
+                let recipe = format!(
+                    "{} {} {}",
+                    step.title,
+                    step.tool.clone().unwrap_or_default(),
+                    step.command.clone().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                for forbidden in [
+                    "hydra",
+                    "psexec",
+                    "password spray",
+                    "credential spray",
+                    "brute force",
+                    "brute-force",
+                    "msfvenom",
+                    "meterpreter",
+                    "reverse shell",
+                ] {
+                    assert!(
+                        !recipe.contains(forbidden),
+                        "step {:?} contains the exploitation marker {:?}: {}",
+                        step.title,
+                        forbidden,
+                        recipe
+                    );
+                }
             }
         }
     }
@@ -450,7 +529,13 @@ mod tests {
             &[],
             &["http://example.test".to_string()],
         );
-        assert!(paths.iter().any(|p| p.name.starts_with("Web attack surface")));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.name.contains("web condition") && p.name.contains("http://example.test")),
+            "expected a web existence-proof path, got: {:?}",
+            paths.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -495,6 +580,13 @@ pub struct AttackStepPlan {
     pub command: Option<String>,
     pub expected_result: String,
     pub evidence: Vec<String>,
+    /// `expose` | `validate` | `corroborate` — the existence-proof stage.
+    /// A model that omits it gets the default, `"validate"`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The severity of the condition this step establishes.
+    #[serde(default)]
+    pub severity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,38 +606,50 @@ pub struct AttackPathsResponse {
 }
 
 pub async fn generate_attack_paths(client: &NvClient, snapshot: &Value) -> Result<Vec<AttackPath>> {
-    let task = r#"You are an offensive-security professional analyzing recon results to build concrete, actionable attack paths. The operator will use these to validate and exploit the target.
+    let task = r#"You are an offensive-security professional analyzing recon results to build concrete, actionable attack paths.
+
+CRITICAL DISTINCTION — the attack path is an EXISTENCE PROOF, not an exploitation recipe.
+Every step in an attack path must answer the question "DOES THIS VULNERABILITY ACTUALLY EXIST, AND CAN I PROVE IT?" — never "how would I exploit it".
+
+An attack path is the chain of evidence that establishes a vulnerability:
+  1. expose    — establish reachability (the service, the endpoint, the parameter, the account)
+  2. validate  — establish the vulnerable BEHAVIOUR by differential comparison against a baseline
+  3. corroborate — confirm the same conclusion through an INDEPENDENT mechanism
+
+Do NOT write exploitation steps. Do NOT propose payloads that write data, spawn shells, dump tables, spray credentials, or persist. Delivery of the payload belongs to a separate "exploitation recommendations" report section and is the operator's decision, not this path's output.
 
 Create up to 5 ordered attack paths. Each path must:
 1. Start from ACTUALLY FOUND services/vulnerabilities in the data
-2. Chain logically: initial access -> privilege escalation -> lateral movement -> impact
-3. Include specific tools/commands for each step
+2. Chain logically: exposure -> behavioural proof -> independent confirmation
+3. Use read-only, non-destructive probes (one request, compare against baseline)
 4. Reference ONLY evidence from the provided results
 
 Allowed severity: Critical, High, Medium, Low, Info
-Confidence: CONFIRMED (behaviorally verified), LIKELY (version/CVE match), POSSIBLE (exposure), UNCONFIRMED (lead)
+Confidence: CONFIRMED (behaviourally verified in this engagement), LIKELY (version/CVE match), POSSIBLE (exposure only), UNCONFIRMED (lead)
 
 JSON shape:
 {
   "attack_paths": [
     {
       "name": "short descriptive name",
-      "description": "what this path achieves",
+      "description": "what this path proves, and the condition it establishes",
       "steps": [
         {
           "order": 1,
           "title": "step name",
-          "description": "what to do and why",
-          "tool": "tool name (e.g. nmap, sqlmap, msfconsole, hydra, custom script)",
-          "command": "exact command to run",
-          "expected_result": "what success looks like",
+          "description": "what to probe and WHY THIS PROVES the condition",
+          "kind": "expose | validate | corroborate",
+          "severity": "Critical | High | Medium | Low | Info",
+          "tool": "tool name (e.g. nmap, curl, sqlmap --identify-only, custom script)",
+          "command": "exact READ-ONLY command to run",
+          "expected_result": "what a successful proof looks like (and what a negative looks like)",
           "evidence": ["specific finding titles/ports/CVEs from results that justify this step"]
         }
       ],
       "severity": "High",
       "confidence": "LIKELY",
       "prerequisites": ["what must be true before starting"],
-      "impact": "confidentiality/integrity/availability impact"
+      "impact": "confidentiality/integrity/availability impact IF the condition is real"
     }
   ]
 }
@@ -574,6 +678,14 @@ Only include paths that are actually supported by the evidence. If no viable pat
                 command: s.command,
                 expected_result: s.expected_result,
                 evidence: s.evidence,
+                kind: normalise_step_kind(s.kind.as_deref().unwrap_or("")),
+                severity: match s.severity.as_deref().unwrap_or("Medium") {
+                    "Critical" => Severity::Critical,
+                    "High" => Severity::High,
+                    "Medium" => Severity::Medium,
+                    "Low" => Severity::Low,
+                    _ => Severity::Info,
+                },
             }).collect(),
             severity: match p.severity.as_str() {
                 "Critical" => Severity::Critical,
@@ -590,6 +702,24 @@ Only include paths that are actually supported by the evidence. If no viable pat
     Ok(paths)
 }
 
+/// Normalise a step kind to one of the three existence-proof kinds.
+///
+/// A model that says `"exploit"`, `"payload"` or `"exploitation"` in a
+/// path step has skipped the existence question. The engine does not
+/// silently rewrite the model's step — but it does not get to call a
+/// payload-delivery step an existence proof either. The kind is clamped
+/// to `"validate"` and the *text* is left exactly as the model wrote it,
+/// so the operator can see the mismatch in the report.
+pub(crate) fn normalise_step_kind(kind: &str) -> String {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "expose" | "reach" | "reachability" | "discovery" => "expose".to_string(),
+        "corroborate" | "corroboration" | "confirm" | "verify" | "independent" => {
+            "corroborate".to_string()
+        }
+        _ => "validate".to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic (AI-free) intelligence generators
 //
@@ -603,6 +733,21 @@ Only include paths that are actually supported by the evidence. If no viable pat
 // ---------------------------------------------------------------------------
 
 /// Build attack paths from raw scan evidence without the AI.
+///
+/// **Every path is an existence proof.** A path answers *"does this
+/// vulnerability exist, and what evidence proves it?"* — it never
+/// delivers the payload. Payload delivery lives in the separate
+/// *Exploitation Recommendations* section, which is advice for the
+/// operator to act on, not proof produced by this engagement.
+///
+/// The three stage kinds are:
+///
+/// - `expose` — establish reachability (the service, the endpoint, the
+///   parameter);
+/// - `validate` — establish the vulnerable behaviour by differential
+///   comparison against a baseline;
+/// - `corroborate` — confirm the same conclusion through an independent
+///   mechanism (doctrine §4's self-check).
 pub fn deterministic_attack_paths(
     target: &crate::types::TargetInfo,
     ports: &[crate::types::PortResult],
@@ -622,208 +767,272 @@ pub fn deterministic_attack_paths(
         .collect::<Vec<_>>()
         .join(",");
 
-    // ---- Path A: exploit a confirmed high/critical vulnerability --------
+    // ---- Path A: prove a confirmed high/critical vulnerability ---------
     if let Some(v) = vulns
         .iter()
         .filter(|v| matches!(v.severity, Severity::Critical | Severity::High))
         .max_by_key(|v| v.remediation_priority.unwrap_or(0))
     {
         let cve = v.cve.clone().unwrap_or_else(|| v.title.clone());
-        let title = format!("Exploit {} on {}", cve, v.affected);
+        let title = format!("Prove {} is present on {}", cve, v.affected);
         paths.push(AttackPath {
             name: title.clone(),
-            description: format!("{} — {}", v.description, v.evidence),
+            description: format!(
+                "Existence proof for the {} finding on {}. The path establishes whether the condition is real; it does not exploit it.",
+                v.title, v.affected
+            ),
             steps: vec![
                 AttackStep {
                     order: 1,
-                    title: "Confirm the vulnerability is present".to_string(),
+                    title: "Establish the service is reachable".to_string(),
                     description: format!(
-                        "Validate {} against {} before attempting any exploitation.",
-                        cve, v.affected
+                        "Confirm the affected service on {} answers on the recorded port. Reachability is the precondition for every later proof.",
+                        v.affected
                     ),
                     tool: Some("nmap".to_string()),
                     command: Some(format!(
-                        "nmap -sV -p {} --script {} {}",
+                        "nmap -Pn -sV -p {} {}",
                         if port_list.is_empty() { "1-65535".to_string() } else { port_list.clone() },
-                        cve,
                         ip
                     )),
-                    expected_result: "Service banner and script output corroborate the finding."
-                        .to_string(),
+                    expected_result:
+                        "The service answers and its banner matches the version the finding names."
+                            .to_string(),
                     evidence: vec![v.evidence.clone()],
+                    kind: "expose".to_string(),
+                    severity: v.severity.clone(),
                 },
                 AttackStep {
                     order: 2,
-                    title: "Assess exploitability and impact".to_string(),
-                    description:
-                        "Review the CVE record and any public exploit references before touching production."
-                            .to_string(),
-                    tool: Some("searchsploit".to_string()),
-                    command: Some(format!("searchsploit {}", cve)),
+                    title: "Reproduce the vulnerable behaviour against a baseline".to_string(),
+                    description: format!(
+                        "Send one benign, read-only request and compare its response with the unmodified baseline request. A difference attributable to the {} condition establishes existence; no difference means the finding is NOT reproduced.",
+                        cve
+                    ),
+                    tool: Some("curl".to_string()),
+                    command: Some(format!(
+                        "curl -sS -D - -o /dev/null '{}'   # then repeat with the affected parameter/vector and diff the two responses",
+                        v.affected
+                    )),
                     expected_result:
-                        "Exploit availability and PoC references confirmed or ruled out.".to_string(),
-                    evidence: vec![cve.clone()],
+                        "A measured response difference tied to the affected component — the proof that the condition exists. A clean comparison is a valid negative result."
+                            .to_string(),
+                    evidence: vec![v.evidence.clone()],
+                    kind: "validate".to_string(),
+                    severity: v.severity.clone(),
                 },
                 AttackStep {
                     order: 3,
-                    title: "Remediate".to_string(),
+                    title: "Corroborate through an independent mechanism".to_string(),
+                    description:
+                        "Confirm the same conclusion through a different check (a second vector, a different tool, or the vendor advisory's own detection signature). Doctrine §4: a conclusion reached only by one route is not yet a conclusion."
+                            .to_string(),
+                    tool: Some("nmap".to_string()),
+                    command: Some(format!(
+                        "nmap -Pn --script {} -p {} {}",
+                        cve,
+                        if port_list.is_empty() { "1-65535".to_string() } else { port_list.clone() },
+                        ip
+                    )),
+                    expected_result:
+                        "The independent check agrees with the differential result; disagreement downgrades the finding to LIKELY."
+                            .to_string(),
+                    evidence: vec![cve.clone()],
+                    kind: "corroborate".to_string(),
+                    severity: v.severity.clone(),
+                },
+                AttackStep {
+                    order: 4,
+                    title: "Record the verdict and the remediation".to_string(),
                     description: v.next_steps.first().cloned().unwrap_or_else(|| {
                         "Patch or upgrade the affected component and re-verify.".to_string()
                     }),
                     tool: None,
                     command: None,
-                    expected_result: "Service no longer matches the vulnerable product/version."
-                        .to_string(),
+                    expected_result:
+                        "A written verdict: CONFIRMED (behaviour reproduced), LIKELY (one route only), or REFUTED (clean comparison)."
+                            .to_string(),
                     evidence: vec![],
+                    kind: "corroborate".to_string(),
+                    severity: v.severity.clone(),
                 },
             ],
-            severity: v.severity,
+            severity: v.severity.clone(),
             confidence: v.confidence.clone(),
             prerequisites: vec![format!("Network reachability to {}", v.affected)],
-            impact: format!("Potential compromise of {} via {}", v.affected, cve),
+            impact: format!(
+                "If proven real: {} via {} on {}.",
+                v.description, cve, v.affected
+            ),
         });
     }
 
-    // ---- Path B: exposed remote-access service -> credential attack -----
+    // ---- Path B: exposed remote-access service -> prove the exposure ---
+    //
+    // The old version of this path proposed hydra credential spraying and
+    // psexec. That is an *exploitation* recipe, it is outside the safety
+    // rails (no uncontrolled credential attacks), and it proved nothing
+    // about the target's actual configuration. The proof of a remote-
+    // access exposure is much smaller: the service answers, it allows
+    // anonymous or unauthenticated access to something, and that access
+    // reaches a resource it should not.
     for port in open_ports.iter().filter(|p| [22u16, 23, 3389, 445, 21].contains(p)) {
         let svc = ports
             .iter()
             .find(|p| p.port == *port)
             .and_then(|p| p.product.clone())
             .unwrap_or_else(|| format!("service/{}", port));
-        let (tool, cmd) = match port {
-            22 => (
-                "hydra",
-                format!("hydra -L users.txt -P passwords.txt -t 4 -s {} {} ", ip, svc),
-            ),
-            23 => (
-                "hydra",
-                format!("hydra -L users.txt -P passwords.txt -t 4 -s {} {} ", ip, svc),
-            ),
-            3389 => ("crowdmap", format!("crowdmap -u rdp -p {} ", ip)),
-            445 => (
-                "enum4linux",
-                format!(r"enum4linux -S -u '{}' -p '{}' {}", ip, ip, ip),
-            ),
-            _ => (
-                "hydra",
-                format!("hydra -L users.txt -P passwords.txt -t 4 -s {} {} ", ip, svc),
-            ),
-        };
         paths.push(AttackPath {
-            name: format!("Exposed {} service on port {} — credential attack", svc, port),
+            name: format!("Prove the exposed {} service on port {} is reachable", svc, port),
             description: format!(
-                "Port {} is externally reachable exposing {}. A rate-limited credential attack is the highest-value next move.",
+                "Port {} is externally reachable exposing {}. This path establishes reachability and the authentication posture of the service — not a credential attack.",
                 port, svc
             ),
             steps: vec![
                 AttackStep {
                     order: 1,
-                    title: "Enumerate valid usernames".to_string(),
+                    title: "Confirm the service answers on the recorded port".to_string(),
                     description:
-                        "Identify valid accounts before attempting any password testing.".to_string(),
-                    tool: Some("enum4linux".to_string()),
+                        "Establish reachability and capture the service banner. This is the precondition for the authentication checks."
+                            .to_string(),
+                    tool: Some("nmap".to_string()),
                     command: Some(format!(
-                        r"enum4linux -u '\\{}\U' -p '\\{}\P' {}",
-                        ip, ip, ip
+                        "nmap -Pn -sV -p {} {}",
+                        port, ip
                     )),
-                    expected_result: "A list of valid accounts, or a clear negative result."
-                        .to_string(),
+                    expected_result:
+                        "The service answers and the banner matches the recorded product."
+                            .to_string(),
                     evidence: vec![format!("tcp/{}/open", port)],
+                    kind: "expose".to_string(),
+                    severity: Severity::High,
                 },
                 AttackStep {
                     order: 2,
-                    title: "Rate-limited credential testing".to_string(),
+                    title: "Determine the authentication posture (anonymous access)".to_string(),
                     description:
-                        "Test a small, rate-limited password set against discovered accounts. Respect lockout policy."
+                        "Check whether the protocol offers an unauthenticated or guest path. A single anonymous attempt proves the posture; no brute force, no password list."
                             .to_string(),
-                    tool: Some(tool.to_string()),
-                    command: Some(cmd),
+                    tool: Some("enum4linux".to_string()),
+                    command: Some(format!(
+                        r"enum4linux -S -u '' -p '' {}   # anonymous session only",
+                        ip
+                    )),
                     expected_result:
-                        "A valid credential pair, or confirmation the accounts resist the tested set."
+                        "Either a guest/anonymous listing (the exposure is real and measurable) or an explicit authentication refusal (the exposure is limited to the open port)."
                             .to_string(),
                     evidence: vec![format!("tcp/{}/open", port)],
+                    kind: "validate".to_string(),
+                    severity: Severity::High,
                 },
                 AttackStep {
                     order: 3,
-                    title: "Post-authentication assessment".to_string(),
+                    title: "Corroborate the posture from a second angle".to_string(),
                     description:
-                        "Enumerate privileges, shares, and scheduled tasks to establish the blast radius."
+                        "Re-check the same property with a different tool or transport so the conclusion does not rest on one probe's behaviour."
                             .to_string(),
-                    tool: Some("impacket".to_string()),
+                    tool: Some("nmap".to_string()),
                     command: Some(format!(
-                        "psexec.py -h - 'DOMAIN/user:pass'@{} 'whoami /priv'",
-                        ip
+                        "nmap -Pn --script banner,safe -p {} {}",
+                        port, ip
                     )),
-                    expected_result: "Authenticated context with privilege listing captured."
-                        .to_string(),
+                    expected_result:
+                        "The second check agrees with the first; disagreement downgrades the exposure to POSSIBLE."
+                            .to_string(),
                     evidence: vec![],
+                    kind: "corroborate".to_string(),
+                    severity: Severity::Medium,
                 },
             ],
             severity: Severity::High,
             confidence: "POSSIBLE".to_string(),
             prerequisites: vec![format!("Network reachability to tcp/{}", port)],
             impact: format!(
-                "Potential unauthorized access via the exposed {} service.",
+                "If the anonymous/guest posture is confirmed: unauthorized access to {} may be possible.",
                 svc
             ),
         });
     }
 
-    // ---- Path C: web service -> application-layer attack ----------------
+    // ---- Path C: web service -> prove the application-level condition --
     if let Some(base) = web_bases.first() {
         paths.push(AttackPath {
-            name: format!("Web attack surface at {}", base),
+            name: format!("Prove the web condition at {}", base),
             description:
-                "HTTP surface exposed — enumerate application attack vectors before attempting exploitation."
+                "HTTP surface exposed. This path establishes which application conditions are actually present, by comparing each response with an unmodified baseline. It does not exploit them."
                     .to_string(),
             steps: vec![
                 AttackStep {
                     order: 1,
-                    title: "Enumerate directories and hidden content".to_string(),
+                    title: "Establish the reachable web surface".to_string(),
                     description:
-                        "Discover hidden paths that may expose admin interfaces or sensitive files."
+                        "Discover the paths that actually answer. Reachability is the precondition for every application-level proof."
                             .to_string(),
-                    tool: Some("feroxbuster".to_string()),
+                    tool: Some("ffuf".to_string()),
                     command: Some(format!(
-                        "feroxbuster -u {} -w wordlist.txt -d 3 --auto-bail",
-                        base
+                        "ffuf -u {}/FUZZ -w wordlist.txt -mc all -fc 404 -s",
+                        base.trim_end_matches('/')
                     )),
                     expected_result:
-                        "A list of reachable paths including any administrative or sensitive endpoints."
+                        "The list of reachable paths — the surfaces the later proofs apply to."
                             .to_string(),
                     evidence: vec![base.clone()],
+                    kind: "expose".to_string(),
+                    severity: Severity::Medium,
                 },
                 AttackStep {
                     order: 2,
-                    title: "Active vulnerability scan".to_string(),
+                    title: "Compare each candidate against an unmodified baseline".to_string(),
                     description:
-                        "Run an active web scanner to detect injection, traversal, and auth flaws."
+                        "For each parameterised surface, send one benign request and one benign variant, and diff the two responses. A parameter whose response changes under a harmless variation is a candidate; an unchanged response is a clean result."
                             .to_string(),
                     tool: Some("zap".to_string()),
-                    command: Some(format!("zap-baseline.py -t {}", base)),
+                    command: Some(format!(
+                        "zap-baseline.py -t {}   # passive baseline; no active payload",
+                        base
+                    )),
                     expected_result:
-                        "A prioritized list of web alerts with request/response evidence.".to_string(),
+                        "A per-surface comparison: which parameters changed, which did not, and what the difference was."
+                            .to_string(),
                     evidence: vec![base.clone()],
+                    kind: "validate".to_string(),
+                    severity: Severity::Medium,
                 },
                 AttackStep {
                     order: 3,
-                    title: "Validate the highest-severity alert".to_string(),
+                    title: "Corroborate the candidate independently".to_string(),
                     description:
-                        "Manually reproduce the top alert to confirm it is a true positive before escalation."
+                        "Reproduce the difference through a different mechanism — a second request shape, a second tool, or the advisory's own detection signature. Doctrine §4's self-check."
                             .to_string(),
                     tool: None,
                     command: None,
-                    expected_result: "Confirmed or dismissed finding with captured request/response."
-                        .to_string(),
+                    expected_result:
+                        "An independent reproduction (CONFIRMED) or a single-route result downgraded to LIKELY."
+                            .to_string(),
                     evidence: vec![],
+                    kind: "corroborate".to_string(),
+                    severity: Severity::Medium,
+                },
+                AttackStep {
+                    order: 4,
+                    title: "Record the verdict".to_string(),
+                    description:
+                        "Write down what was proven, what was tested and found clean, and what remains unproven. An untested surface is a gap, not a clean surface."
+                            .to_string(),
+                    tool: None,
+                    command: None,
+                    expected_result:
+                        "A per-surface verdict with the measured evidence attached."
+                            .to_string(),
+                    evidence: vec![],
+                    kind: "corroborate".to_string(),
+                    severity: Severity::Low,
                 },
             ],
             severity: Severity::Medium,
             confidence: "POSSIBLE".to_string(),
             prerequisites: vec![format!("HTTP reachability to {}", base)],
-            impact: "Potential application compromise, data exposure, or authentication bypass."
-                .to_string(),
+            impact: "If proven real: potential application compromise, data exposure, or authentication bypass.".to_string(),
         });
     }
 

@@ -358,6 +358,39 @@ pub struct ReconResults {
     pub egress_profile: String,
     /// Per-host request counters from the egress governor.
     pub egress_hosts: Vec<(String, u64)>,
+    /// The persistent plan the planner wrote — ARTEX's `TodoStore`.
+    ///
+    /// It is the engagement's own record of *what it intended to do and
+    /// why*, as opposed to the list of modules that ran. The operator reads
+    /// it in the report and in the persisted state: an engagement that
+    /// leaves a plan behind is visibly an agent, not a script.
+    #[serde(default)]
+    pub plan: Option<crate::planner::PlanStore>,
+    /// The specialist sub-agents the planner created and the engine ran.
+    ///
+    /// Each entry records what the specialist was asked, what it was
+    /// allowed to do, what it actually did, and which findings it
+    /// established. The attack paths and the findings table draw their
+    /// attribution from here.
+    #[serde(default)]
+    pub subagents: Vec<crate::subagent::SubAgentRun>,
+    /// The finding adjudication — the prosecutor/defender/judge exchange
+    /// that decides which findings the report is allowed to call
+    /// vulnerabilities.
+    ///
+    /// `None` when the engagement did not run the adjudication (a
+    /// fixed-phase run without a model, or an engagement with no
+    /// candidate findings).
+    #[serde(default)]
+    pub adjudication: Option<crate::adjudication::Adjudication>,
+    /// The findings the judge rejected.
+    ///
+    /// These are kept, not deleted: a finding the judge threw out is part
+    /// of the engagement's record, and the operator is entitled to see
+    /// what was claimed, what was argued against it, and why it did not
+    /// survive.
+    #[serde(default)]
+    pub rejected_findings: Vec<crate::adjudication::RejectedFinding>,
 }
 
 /// How the engagement's action sequence was actually driven.
@@ -558,6 +591,32 @@ pub struct AttackPath {
     pub impact: String,
 }
 
+impl AttackPath {
+    /// The worst severity across the path's steps.
+    ///
+    /// The path's own severity is the *condition* the chain establishes.
+    /// Keeping the two in step means the path header and its steps cannot
+    /// contradict each other in the report.
+    pub fn worst_step_severity(&self) -> Severity {
+        self.steps
+            .iter()
+            .map(|s| s.severity.clone())
+            .min_by_key(|s| s.rank())
+            .unwrap_or(Severity::Medium)
+    }
+
+    /// Whether the path is an existence proof rather than an exploitation
+    /// recipe.
+    ///
+    /// A path that contains an `exploit` step is *not* an existence proof:
+    /// it has skipped past "does the vulnerability exist?" and started
+    /// delivering the payload. The doctrine requires the two to be
+    /// separate, so the report labels such a path accordingly.
+    pub fn is_existence_proof(&self) -> bool {
+        !self.steps.iter().any(|s| s.kind == "exploit")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttackStep {
     pub order: usize,
@@ -567,6 +626,41 @@ pub struct AttackStep {
     pub command: Option<String>,
     pub expected_result: String,
     pub evidence: Vec<String>,
+    /// What kind of step this is.
+    ///
+    /// The doctrine's attack path is an **existence proof**, not an
+    /// exploitation recipe: every step establishes *whether a
+    /// vulnerability is really there*. The kinds are:
+    ///
+    /// - `"expose"` — establish reachability (the surface, the service,
+    ///   the endpoint, the parameter);
+    /// - `"validate"` — establish the vulnerable behaviour by differential
+    ///   comparison against a baseline;
+    /// - `"corroborate"` — confirm the same conclusion through an
+    ///   independent mechanism (doctrine §4's self-check);
+    /// - `"exploit"` — deliver the payload. **Never used inside an attack
+    ///   path**; payload delivery belongs to the separate *Exploitation
+    ///   Recommendations* section, which is advice, not proof.
+    ///
+    /// `#[serde(default = "default_step_kind")]` keeps older result
+    /// files readable, and the default is `"validate"` — an old path is
+    /// read as an existence proof, which is the safe direction.
+    #[serde(default = "default_step_kind")]
+    pub kind: String,
+    /// The severity of the condition this step establishes. A path's
+    /// severity is the *worst* step severity, not a separate judgement.
+    #[serde(default = "default_step_severity")]
+    pub severity: Severity,
+}
+
+/// The default step kind for an attack-path step: an existence proof.
+pub fn default_step_kind() -> String {
+    "validate".to_string()
+}
+
+/// The default step severity for an attack-path step.
+pub fn default_step_severity() -> Severity {
+    Severity::Medium
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

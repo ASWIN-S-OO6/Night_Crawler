@@ -81,10 +81,15 @@ impl ScopePolicy {
             .trim_start_matches("http://")
             .trim_start_matches("https://");
         let input = input.trim_end_matches('/');
+        // The scope root is the **host**, never `host:port`. A URL parser
+        // hands back the bare host, so a root of `127.0.0.1:8766` would
+        // never match the host `127.0.0.1` — every request would be
+        // refused, including the ones against the operator's own target.
+        let (host, _port) = crate::util::split_host_port(input);
         // An IPv6 literal may arrive bracketed (`[2001:db8::1]`). The
         // brackets are URL syntax — the scope root must be the bare address
         // so it matches the host a URL parser hands back.
-        let input = input.trim_start_matches('[').trim_end_matches(']');
+        let input = host.trim_start_matches('[').trim_end_matches(']');
         let mut roots: Vec<String> = Vec::new();
 
         if input_kind == "ip" || input.parse::<std::net::IpAddr>().is_ok() {

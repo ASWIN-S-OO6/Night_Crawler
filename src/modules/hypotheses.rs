@@ -717,6 +717,10 @@ mod tests {
             scope_denials: Vec::new(),
             egress_profile: String::new(),
             egress_hosts: Vec::new(),
+            plan: None,
+            subagents: Vec::new(),
+            adjudication: None,
+            rejected_findings: Vec::new(),
         }
     }
 

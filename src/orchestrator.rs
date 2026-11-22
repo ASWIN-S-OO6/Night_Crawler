@@ -217,7 +217,13 @@ async fn run_scan_inner(
         .trim_end_matches('/')
         .to_string();
 
-    let as_ip: Option<IpAddr> = target_str_clean.parse().ok();
+    // Split the operator's target into host and explicit port. `127.0.0.1:8766`
+    // is an **IP target with a port**, not a domain: the naive
+    // `parse::<IpAddr>()` check rejected it, the engine fell through to DNS
+    // resolution and then skipped the whole IP-target workflow.
+    let (host_part, explicit_port) = crate::util::split_host_port(&target_str_clean);
+
+    let as_ip: Option<IpAddr> = host_part.parse().ok();
 
     let mut target = if let Some(ip) = as_ip {
         TargetInfo {
@@ -240,10 +246,10 @@ async fn run_scan_inner(
             mac_address: None,
         }
     } else {
-        let ips = modules::dnsrecon::resolve_a(&resolver, &target_str_clean).await;
+        let ips = modules::dnsrecon::resolve_a(&resolver, &host_part).await;
         if ips.is_empty() {
             shared.failed("Resolve Target", "domain does not resolve");
-            return Err(anyhow!("could not resolve domain: {}", target_str_clean));
+            return Err(anyhow!("could not resolve domain: {}", host_part));
         }
         let ip = ips
             .iter()
@@ -254,7 +260,7 @@ async fn run_scan_inner(
             input_kind: "domain".into(),
             input: target_str_clean.clone(),
             ip,
-            hostname: Some(strip_domain(&target_str_clean)),
+            hostname: Some(strip_domain(&host_part)),
             reverse_dns: None,
             inferred_domain: None,
             alive: false,
@@ -442,12 +448,22 @@ async fn run_scan_inner(
     // Phase 4: Port scan
     // ------------------------------------------------------------------
     shared.running("Port Scan");
-    let ports = parse_ports(ports_spec.as_deref().unwrap_or("top"))?;
+    let mut ports = parse_ports(ports_spec.as_deref().unwrap_or("top"))?;
+    // A port the operator named in the target string (`host:8766`) is a
+    // port the operator asked for: it is probed even when it is not in the
+    // default top-1000 list. Without this, the engine scans past the
+    // service the operator pointed at and concludes the host has no web
+    // surface at all.
+    let explicit = explicit_port.filter(|p| !ports.contains(p));
+    if let Some(p) = explicit {
+        ports.push(p);
+        ports.sort_unstable();
+    }
+    let ports_total = ports.len() as u64;
     let progress = Arc::new(AtomicU64::new(0));
     {
         let progress = progress.clone();
         let shared = shared.clone();
-        let ports_total = ports.len() as u64;
         tokio::spawn(async move {
             loop {
                 let cur = progress.load(Ordering::Relaxed);
@@ -467,14 +483,25 @@ async fn run_scan_inner(
     let open_ports: Vec<u16>;
     let mut port_results: Vec<PortResult> = Vec::new();
     if modules::nmap::nmap_available() {
-        let spec = match ports.len() {
-            0..=500 => "top500".to_string(), // let nmap pick its own top set
-            n if n >= 60000 => "1-65535".to_string(),
-            _ => ports
+        // With an explicitly named port the port list is authoritative:
+        // nmap must be given that exact list, not its own "top500"
+        // shorthand, which would drop the named port again.
+        let spec = if explicit.is_some() {
+            ports
                 .iter()
                 .map(|p| p.to_string())
                 .collect::<Vec<_>>()
-                .join(","),
+                .join(",")
+        } else {
+            match ports.len() {
+                0..=500 => "top500".to_string(), // let nmap pick its own top set
+                n if n >= 60000 => "1-65535".to_string(),
+                _ => ports
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            }
         };
         shared.log(format!("nmap available: running nmap -sV -O with NSE scripts (ports: {})…", spec));
         match modules::nmap::nmap_scan(ip, &host_header, &spec, 4).await {
@@ -904,6 +931,10 @@ async fn run_scan_inner(
                 scope_denials: Vec::new(),
                 egress_profile: String::new(),
                 egress_hosts: Vec::new(),
+                plan: None,
+                subagents: Vec::new(),
+                adjudication: None,
+                rejected_findings: Vec::new(),
             });
             let decision =
                 tokio::time::timeout(Duration::from_secs(300), agent::plan_modules(client, &snap)).await;
@@ -2271,9 +2302,16 @@ fn merge_redteam_results(into: &mut RedTeamResults, from: RedTeamResults) {
             into.scope_denials.push(d);
         }
     }
+    // The per-host egress counters are **summed**, not max'd.
+    //
+    // Every suite here runs against its own `RedTeamContext` with its own
+    // `EgressGovernor`, so each table is the traffic *that context*
+    // produced. Taking the max dropped the smaller suite's traffic while
+    // `requests_issued` was summed — the two figures then disagreed, and
+    // doctrine §16.3 makes their agreement an invariant.
     for (host, sent) in from.egress_hosts {
         match into.egress_hosts.iter_mut().find(|(h, _)| *h == host) {
-            Some(slot) => slot.1 = slot.1.max(sent),
+            Some(slot) => slot.1 += sent,
             None => into.egress_hosts.push((host, sent)),
         }
     }
@@ -2381,6 +2419,10 @@ fn assemble_results(    cve_refs: &[DorkResult],
         scope_denials: Vec::new(),
         egress_profile: String::new(),
         egress_hosts: Vec::new(),
+        plan: None,
+        subagents: Vec::new(),
+        adjudication: None,
+        rejected_findings: Vec::new(),
     }
 }
 

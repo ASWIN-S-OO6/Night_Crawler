@@ -176,6 +176,15 @@ pub fn build_html(results: &ReconResults) -> String {
     // Raw evidence explorer
     h.push_str(&evidence_explorer_block(results));
 
+    // The plan the agent wrote (ARTEX's TodoStore).
+    h.push_str(&plan_block(results));
+
+    // The specialist sub-agents the planner created and the engine ran.
+    h.push_str(&subagents_block(results));
+
+    // The finding adjudication — prosecutor, defender, judge.
+    h.push_str(&adjudication_block(results));
+
     // AI Decisions
     h.push_str(&ai_decisions_block(results));
 
@@ -1010,7 +1019,7 @@ fn attack_paths_graph_block(results: &ReconResults) -> String {
     let paths_json = js_json(&results.attack_paths);
     
     let mut h = String::new();
-    h.push_str(&section_open("Attack Paths", "🛤️"));
+    h.push_str(&section_open("Attack Path Graphs (Existence-Proof Chains)", "🛤️"));
     h.push_str(r###"<div id="attack-path-graph" class="viz-container" style="height:500px;"></div>"###);
     h.push_str(&section_close());
     
@@ -1079,7 +1088,7 @@ function initAttackPathGraph() {
   // Arrow markers
   const defs = svg.append("defs");
   ["recon", "exploit", "lateral", "persist", "impact", "cred", "default"].forEach(type => {
-    const colors = {recon: "#22d3ee", exploit: "#ef4444", lateral: "#f97316", persist: "#e879f9", impact: "#f87171", cred: "#34d399", default: "#64748b"};
+    const colors = {recon: "#22d3ee", expose: "#22d3ee", validate: "#38bdf8", corroborate: "#34d399", exploit: "#ef4444", lateral: "#f97316", persist: "#e879f9", impact: "#f87171", cred: "#34d399", default: "#64748b"};
     const color = colors[type] || colors.default;
     svg.append("defs").append("marker")
       .attr("id", "ap-arrow-" + type)
@@ -1132,7 +1141,7 @@ function initAttackPathGraph() {
       }
     });
 
-  const colors = {recon: "#22d3ee", exploit: "#ef4444", lateral: "#f97316", persist: "#e879f9", impact: "#f87171", cred: "#34d399", default: "#64748b"};
+  const colors = {recon: "#22d3ee", expose: "#22d3ee", validate: "#38bdf8", corroborate: "#34d399", exploit: "#ef4444", lateral: "#f97316", persist: "#e879f9", impact: "#f87171", cred: "#34d399", default: "#64748b"};
 
   node.append("circle")
     .attr("r", 25)
@@ -1703,7 +1712,7 @@ function initAttackPathGraphInteractive() {
         .style("width", "30px")
         .style("height", "30px")
         .style("border-radius", "50%")
-        .style("background", step.kind === "recon" ? "#22d3ee" : step.kind === "exploit" ? "#ef4444" : step.kind === "lateral" ? "#f97316" : step.kind === "persist" ? "#e879f9" : step.kind === "impact" ? "#f87171" : "#34d399")
+        .style("background", step.kind === "recon" || step.kind === "expose" ? "#22d3ee" : step.kind === "validate" ? "#38bdf8" : step.kind === "corroborate" ? "#34d399" : step.kind === "exploit" ? "#ef4444" : step.kind === "lateral" ? "#f97316" : step.kind === "persist" ? "#e879f9" : step.kind === "impact" ? "#f87171" : "#34d399")
         .style("display", "flex")
         .style("align-items", "center")
         .style("justify-content", "center")
@@ -2212,22 +2221,69 @@ window.initEvidenceExplorer = initEvidenceExplorer;
 
 fn attack_paths_block(results: &ReconResults) -> String {
     let mut h = String::new();
-    h.push_str(&section_open("Attack Paths (Detailed)", "🛤️"));
-    
+    h.push_str(&section_open("Attack Paths — Vulnerability Existence Proofs", "🛤️"));
+
+    h.push_str(
+        "<p class='muted'>Each path below is an <b>existence proof</b>: an ordered chain of \
+         read-only probes that establishes <i>whether a vulnerability is really present</i> and \
+         what evidence demonstrates it. A path does <b>not</b> deliver the payload — payload \
+         delivery is the operator's decision and appears separately under \
+         <b>Exploitation Recommendations</b>.</p>",
+    );
+
     if results.attack_paths.is_empty() {
         h.push_str("<p class='muted'>No attack paths generated.</p>");
     } else {
         for (i, path) in results.attack_paths.iter().enumerate() {
             h.push_str(&format!("<div class='finding'><h3>Path {}: {}</h3>", i + 1, html_escape(&path.name)));
-            h.push_str(&format!("<div class='meta'>Severity: {:?} | Steps: {}</div>", path.severity, path.steps.len()));
+            h.push_str(&format!(
+                "<div class='meta'>Severity: {:?} | Steps: {} | Purpose: {} | Confidence: {}</div>",
+                path.severity,
+                path.steps.len(),
+                if path.is_existence_proof() {
+                    "existence proof"
+                } else {
+                    "contains payload delivery — review before acting"
+                },
+                html_escape(&path.confidence)
+            ));
+            if !path.description.is_empty() {
+                h.push_str(&format!("<p>{}</p>", html_escape(&path.description)));
+            }
             h.push_str("<ol style='margin-top: 10px; padding-left: 20px;'>");
             for step in &path.steps {
-                h.push_str(&format!("<li><b>{}</b> — {}</li>", html_escape(&step.title), html_escape(&step.description)));
+                h.push_str(&format!(
+                    "<li><span class='badge'>{}</span> <b>{}</b> <span class='muted'>(severity: {:?})</span><br>{}<br><span class='muted'><i>Proves:</i> {}</span></li>",
+                    html_escape(&step.kind),
+                    html_escape(&step.title),
+                    step.severity,
+                    html_escape(&step.description),
+                    html_escape(&step.expected_result)
+                ));
                 if let Some(cmd) = &step.command {
                     h.push_str(&format!("<pre>{}</pre>", html_escape(cmd)));
                 }
+                if !step.evidence.is_empty() {
+                    h.push_str(&format!(
+                        "<div class='muted'><b>Evidence:</b> {}</div>",
+                        html_escape(&step.evidence.join(" · "))
+                    ));
+                }
             }
-            h.push_str("</ol></div>");
+            h.push_str("</ol>");
+            if !path.prerequisites.is_empty() {
+                h.push_str(&format!(
+                    "<div class='muted'><b>Prerequisites:</b> {}</div>",
+                    html_escape(&path.prerequisites.join(" · "))
+                ));
+            }
+            if !path.impact.is_empty() {
+                h.push_str(&format!(
+                    "<div class='muted'><b>Impact if proven real:</b> {}</div>",
+                    html_escape(&path.impact)
+                ));
+            }
+            h.push_str("</div>");
         }
     }
     h.push_str(&section_close());
@@ -2389,7 +2445,14 @@ window.exportRedteamJSON = exportRedteamJSON;
 fn exploitation_recommendations_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Exploitation Recommendations", "💥"));
-    
+
+    h.push_str(
+        "<p class='muted'>These are <b>recommendations for the operator</b>, derived from the \
+         conditions the attack paths proved. They were <b>not executed</b> by this engagement: \
+         payload delivery is deliberately kept out of the existence-proof paths above and out of \
+         the automated run, and remains a decision for the operator with the target owner.</p>",
+    );
+
     if results.exploitation_recommendations.is_empty() {
         h.push_str("<p class='muted'>No exploitation recommendations.</p>");
     } else {
@@ -2811,6 +2874,380 @@ fn ai_decisions_block(results: &ReconResults) -> String {
         }
         h.push_str("</ol>");
     }
+    h.push_str(&section_close());
+    h
+}
+
+/// The engagement plan the agent wrote — ARTEX's persistent `TodoStore`.
+///
+/// This is the difference between a module list and a plan: the steps are
+/// in the model's own words, they carry the reason each one exists, and
+/// they survive across rounds. The operator can see what the agent
+/// *intended*, not only what it ran.
+fn plan_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Agent Plan", "🗺️"));
+
+    let Some(plan) = &results.plan else {
+        h.push_str(
+            "<p class='muted'>No plan recorded — this run did not use the planner loop.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    };
+
+    // The goal anchor.
+    let goal_style = if plan.goal.met {
+        "background:#14532d;color:#86efac;border:1px solid #166534"
+    } else {
+        "background:#1e293b;color:#cbd5e1;border:1px solid #334155"
+    };
+    let goal_state = if plan.goal.met { "MET" } else { "OPEN" };
+    h.push_str(&format!(
+        "<div style='margin-bottom:14px;padding:10px 14px;border-radius:8px;{}'>\
+         <b style='font-size:13px;letter-spacing:.5px;'>GOAL {}</b>\
+         <div style='margin-top:6px;font-size:13px;'>{}</div>{}</div>",
+        goal_style,
+        goal_state,
+        html_escape(&plan.goal.statement),
+        if plan.goal.proof.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class='meta' style='margin-top:6px;'>Proof: {}</div>",
+                html_escape(&plan.goal.proof.join("; "))
+            )
+        }
+    ));
+
+    // The route families in flight — the doctrine asks for two or three
+    // routes with *different mechanisms*, and the report has to show
+    // whether the agent actually did that.
+    let families = plan.route_families();
+    if !families.is_empty() {
+        h.push_str(&format!(
+            "<div class='meta' style='margin-bottom:10px;'>Routes in flight: {}</div>",
+            html_escape(&families.into_iter().collect::<Vec<_>>().join(", "))
+        ));
+    }
+
+    // The steps.
+    if plan.steps.is_empty() {
+        h.push_str("<p class='muted'>The planner recorded no steps.</p>");
+    } else {
+        h.push_str("<table style='width:100%;border-collapse:collapse;'>");
+        h.push_str(
+            "<thead><tr><th style='text-align:left;padding:6px;'>Step</th>\
+             <th style='text-align:left;padding:6px;'>Status</th>\
+             <th style='text-align:left;padding:6px;'>Action</th>\
+             <th style='text-align:left;padding:6px;'>Why</th></tr></thead><tbody>",
+        );
+        for step in &plan.steps {
+            let (marker, colour) = match step.status {
+                crate::planner::StepStatus::Completed => ("✔", "#86efac"),
+                crate::planner::StepStatus::Failed => ("✖", "#fca5a5"),
+                crate::planner::StepStatus::Blocked => ("⊘", "#fde047"),
+                crate::planner::StepStatus::Ready => ("▶", "#93c5fd"),
+                crate::planner::StepStatus::Pending => ("☐", "#cbd5e1"),
+            };
+            h.push_str(&format!(
+                "<tr><td style='padding:6px;vertical-align:top;'>{} {}</td>\
+                 <td style='padding:6px;vertical-align:top;color:{};'>{}</td>\
+                 <td style='padding:6px;vertical-align:top;'>{}</td>\
+                 <td style='padding:6px;vertical-align:top;'>{}</td></tr>",
+                marker,
+                html_escape(&step.content),
+                colour,
+                html_escape(&format!("{:?}", step.status).to_lowercase()),
+                html_escape(step.action.as_deref().unwrap_or("—")),
+                html_escape(&step.why)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // The planner rounds — the model's own account of each turn.
+    if !plan.rounds.is_empty() {
+        h.push_str("<h3 style='margin-top:18px;font-size:14px;color:#93c5fd;'>Planner rounds</h3>");
+        h.push_str("<ol style='padding-left: 20px;'>");
+        for r in &plan.rounds {
+            h.push_str(&format!(
+                "<li style='margin-bottom:8px;'><b>Round {}</b> — {}</li>",
+                r.round,
+                html_escape(if r.summary.is_empty() {
+                    "(no summary)"
+                } else {
+                    r.summary.as_str()
+                })
+            ));
+            if !r.intents.is_empty() {
+                h.push_str(&format!(
+                    "<div class='meta'>Directions: {}</div>",
+                    html_escape(&r.intents.join(" · "))
+                ));
+            }
+            if r.goal_met {
+                h.push_str(&format!(
+                    "<div class='meta'>Goal claim: {}</div>",
+                    html_escape(&r.goal_evidence)
+                ));
+            }
+        }
+        h.push_str("</ol>");
+    }
+
+    h.push_str(&section_close());
+    h
+}
+
+/// The specialist sub-agents the planner created and the engine ran.
+///
+/// A sub-agent is a bounded worker inside the engagement's perimeter: it
+/// has one objective, a vocabulary the engine intersected with what it
+/// can actually execute, and a step budget. Its findings are attributed
+/// to it, so the operator can see *which* worker established *which*
+/// condition — and so the attack paths can cite the specialist that
+/// produced the evidence a step depends on.
+fn subagents_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Sub-Agents (Specialist Workers)", "🤖"));
+
+    h.push_str(
+        "<p class='muted'>The planner may spawn a <b>specialist</b> when the situation holds two \
+         or more fundamentally different open questions. Each specialist has one objective, a \
+         bounded action list (intersected with what this engine can actually execute) and a step \
+         budget. Every specialist runs inside the same scope gate, egress governor and request \
+         budget as the main loop.</p>",
+    );
+
+    if results.subagents.is_empty() {
+        h.push_str(
+            "<p class='muted'>No sub-agents were created in this engagement — the planner kept \
+             every question in the main context.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    }
+
+    for run in &results.subagents {
+        let status_colour = match run.status {
+            crate::subagent::SubAgentStatus::Completed => "#34d399",
+            crate::subagent::SubAgentStatus::Running => "#38bdf8",
+            crate::subagent::SubAgentStatus::Planned => "#93c5fd",
+            crate::subagent::SubAgentStatus::Failed => "#fbbf24",
+            crate::subagent::SubAgentStatus::Rejected => "#f87171",
+        };
+        h.push_str(&format!(
+            "<div class='finding'><h3>{} <span class='chip' style='background:{};color:#0b1220;'>{}</span></h3>",
+            html_escape(&run.name),
+            status_colour,
+            run.status.label()
+        ));
+        if !run.role.is_empty() {
+            h.push_str(&format!(
+                "<div class='meta'>Role: {}</div>",
+                html_escape(&run.role)
+            ));
+        }
+        if !run.objective.is_empty() {
+            h.push_str(&format!(
+                "<p><b>Objective:</b> {}</p>",
+                html_escape(&run.objective)
+            ));
+        }
+        if !run.actions_allowed.is_empty() {
+            h.push_str(&format!(
+                "<div class='meta'>Granted vocabulary: {}</div>",
+                html_escape(&run.actions_allowed.join(" · "))
+            ));
+        }
+        if !run.note.is_empty() {
+            h.push_str(&format!(
+                "<div class='meta'>Outcome: {}</div>",
+                html_escape(&run.note)
+            ));
+        }
+
+        if !run.steps.is_empty() {
+            h.push_str("<table style='width:100%;margin-top:10px;border-collapse:collapse;'>");
+            h.push_str(
+                "<tr><th style='text-align:left;padding:6px;'>#</th>\
+                 <th style='text-align:left;padding:6px;'>Action</th>\
+                 <th style='text-align:left;padding:6px;'>Why</th>\
+                 <th style='text-align:left;padding:6px;'>Outcome</th>\
+                 <th style='text-align:left;padding:6px;'>Findings</th></tr>",
+            );
+            for step in &run.steps {
+                h.push_str(&format!(
+                    "<tr><td style='padding:6px;'>{}</td>\
+                     <td style='padding:6px;'><code>{}</code></td>\
+                     <td style='padding:6px;'>{}</td>\
+                     <td style='padding:6px;'>{}</td>\
+                     <td style='padding:6px;'>{}</td></tr>",
+                    step.order,
+                    html_escape(&step.action),
+                    html_escape(&step.rationale),
+                    html_escape(&step.outcome),
+                    html_escape(&step.findings.join(" · "))
+                ));
+            }
+            h.push_str("</table>");
+        } else {
+            h.push_str("<p class='muted'>This specialist took no action.</p>");
+        }
+
+        if !run.findings.is_empty() {
+            h.push_str(&format!(
+                "<p><b>Findings established by this specialist:</b> {}</p>",
+                html_escape(&run.findings.join(" · "))
+            ));
+        }
+        if !run.evidence.is_empty() {
+            h.push_str("<p><b>Evidence notes:</b></p><ul>");
+            for e in &run.evidence {
+                h.push_str(&format!("<li>{}</li>", html_escape(e)));
+            }
+            h.push_str("</ul>");
+        }
+        h.push_str("</div>");
+    }
+
+    h.push_str(&section_close());
+    h
+}
+
+/// The finding adjudication — prosecutor, defender, judge.
+///
+/// Doctrine §13.5 makes the adversarial gate a requirement: a candidate
+/// stays a hypothesis until it has been actively argued down. The three
+/// roles and their exchange are rendered here, so the operator can audit
+/// *how* each verdict was reached, not just read it.
+fn adjudication_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Finding Adjudication (Prosecutor · Defender · Judge)", "⚖️"));
+
+    h.push_str(
+        "<p class='muted'>Before a candidate is reported as a vulnerability it is argued down. \
+         The <b>prosecutor</b> argues that it <i>is</i> a vulnerability; the <b>defender</b> \
+         argues that it <i>is not</i> along doctrine's five axes (reachability, preconditions, \
+         downstream controls, scope, simpler explanation); and the <b>judge</b> adjudicates and \
+         owns the final verdict. The judge's citations are checked against the evidence the \
+         engagement actually recorded — a verdict that quotes something the run never observed is \
+         overruled by the engine's deterministic evidence gate.</p>",
+    );
+
+    let Some(adj) = &results.adjudication else {
+        h.push_str(
+            "<p class='muted'>No adjudication was recorded — this run had no candidate findings, \
+             or no model was available to argue the case.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    };
+
+    h.push_str(&format!(
+        "<div class='meta'><b>Verdict authority:</b> {}</div>",
+        html_escape(&adj.judged_by)
+    ));
+    h.push_str(&format!(
+        "<div class='meta'><b>Outcome:</b> {}</div>",
+        html_escape(&adj.summary)
+    ));
+
+    if !adj.upheld.is_empty() {
+        h.push_str("<h3 style='margin-top:18px;font-size:14px;color:#86efac;'>Upheld findings</h3>");
+        h.push_str("<table style='width:100%;border-collapse:collapse;'>");
+        h.push_str(
+            "<tr><th style='text-align:left;padding:6px;'>Finding</th>\
+             <th style='text-align:left;padding:6px;'>Confidence</th>\
+             <th style='text-align:left;padding:6px;'>Decided by</th>\
+             <th style='text-align:left;padding:6px;'>Cited evidence</th>\
+             <th style='text-align:left;padding:6px;'>Rationale</th>\
+             <th style='text-align:left;padding:6px;'>Established by</th></tr>",
+        );
+        for j in &adj.upheld {
+            let colour = match j.confidence.as_str() {
+                "CONFIRMED" => "#ef4444",
+                "LIKELY" => "#f97316",
+                "POSSIBLE" => "#fbbf24",
+                _ => "#64748b",
+            };
+            // The cited evidence is shown so the operator can check the
+            // citation themselves rather than take the verdict on trust.
+            // A judgement with no citation was decided by the engine's
+            // deterministic evidence gate, not by the model.
+            let (decider, cited) = if j.evidence.is_empty() {
+                (
+                    "<span class='muted'>engine evidence gate</span>".to_string(),
+                    "<span class='muted'>— (no model citation: the engine's gate decided \
+                     this one)</span>"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "model judge".to_string(),
+                    j.evidence
+                        .iter()
+                        .map(|e| format!("<div><code>{}</code></div>", html_escape(e)))
+                        .collect::<Vec<String>>()
+                        .join(""),
+                )
+            };
+            h.push_str(&format!(
+                "<tr><td style='padding:6px;vertical-align:top;'>{}</td>\
+                 <td style='padding:6px;vertical-align:top;'><span class='chip' style='background:{};color:#0b1220;'>{}</span></td>\
+                 <td style='padding:6px;vertical-align:top;'>{}</td>\
+                 <td style='padding:6px;vertical-align:top;'>{}</td>\
+                 <td style='padding:6px;vertical-align:top;'>{}</td>\
+                 <td style='padding:6px;vertical-align:top;'>{}</td></tr>",
+                html_escape(&j.finding),
+                colour,
+                html_escape(&j.confidence),
+                decider,
+                cited,
+                html_escape(&j.rationale),
+                html_escape(j.attributed_to.as_deref().unwrap_or("main agent"))
+            ));
+        }
+        h.push_str("</table>");
+    }
+
+    if !adj.rejected.is_empty() {
+        h.push_str("<h3 style='margin-top:18px;font-size:14px;color:#f87171;'>Rejected findings</h3>");
+        h.push_str(
+            "<p class='muted'>These candidates were claimed and did not survive the gate. They \
+             are kept, not deleted: the operator is entitled to see what was asserted and why it \
+             did not stand.</p>",
+        );
+        for r in &adj.rejected {
+            h.push_str(&format!(
+                "<div class='finding'><h3>{}</h3>\
+                 <div class='meta'>Severity: {:?} | Claimed confidence: {}</div>\
+                 <p><b>Verdict:</b> {}</p>",
+                html_escape(&r.title),
+                r.severity,
+                html_escape(&r.original_confidence),
+                html_escape(&r.reason)
+            ));
+            if let Some(who) = r.attributed_to.as_deref() {
+                h.push_str(&format!(
+                    "<div class='meta'>Claimed by specialist: {}</div>",
+                    html_escape(who)
+                ));
+            }
+            if !r.prosecution.is_empty() {
+                h.push_str(&format!(
+                    "<p><b>Prosecution:</b> {}</p>",
+                    html_escape(&r.prosecution)
+                ));
+            }
+            if !r.defence.is_empty() {
+                h.push_str(&format!("<p><b>Defence:</b> {}</p>", html_escape(&r.defence)));
+            }
+            h.push_str("</div>");
+        }
+    }
+
     h.push_str(&section_close());
     h
 }
@@ -5018,6 +5455,10 @@ mod tests {
             scope_denials: Vec::new(),
             egress_profile: String::new(),
             egress_hosts: Vec::new(),
+            plan: None,
+            subagents: Vec::new(),
+            adjudication: None,
+            rejected_findings: Vec::new(),
         }
     }
 

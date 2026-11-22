@@ -3,6 +3,7 @@
 //! Core library for Night Crawler - scanning, agent, orchestration
 
 pub mod agent;
+pub mod adjudication;
 pub mod ai;
 pub mod assessment;
 pub mod config;
@@ -12,10 +13,12 @@ pub mod egress;
 pub mod graph;
 pub mod modules;
 pub mod orchestrator;
+pub mod planner;
 pub mod report;
 pub mod report_html;
 pub mod scope;
 pub mod state;
+pub mod subagent;
 pub mod tui;
 pub mod types;
 pub mod util;

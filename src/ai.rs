@@ -1,7 +1,20 @@
 use crate::types::AiPlan;
 use anyhow::{anyhow, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// The smallest token budget the client will request for a decision.
+const MIN_DECISION_TOKENS: u32 = 512;
+
+/// The largest token budget the client will escalate to.
+const MAX_DECISION_TOKENS: u32 = 32_000;
+
+/// How many times a decision may be re-issued with a larger token budget
+/// when the provider spent the whole budget on reasoning instead of
+/// answering.
+const MAX_TOKEN_ESCALATIONS: u32 = 2;
 
 /// OpenAI-compatible client for the NVIDIA NIM API (https://integrate.api.nvidia.com/v1).
 #[derive(Clone)]
@@ -10,6 +23,20 @@ pub struct NvClient {
     base_url: String,
     key: String,
     pub model: String,
+    /// Whether to ask the provider to switch its reasoning mode off.
+    ///
+    /// Nemotron's reasoning variants spend the entire `max_tokens` budget on
+    /// `reasoning_content` and can leave `content: null` behind, which
+    /// truncates the JSON the agent asked for into an unparseable
+    /// half-object. The provider honours
+    /// `chat_template_kwargs: {"enable_thinking": false}`, so the client
+    /// sends it by default.
+    ///
+    /// An endpoint that does not understand the parameter rejects the
+    /// request with HTTP 400; the flag then flips off for the rest of the
+    /// process and the parameter is omitted, so the client keeps working
+    /// against providers that predate it.
+    disable_thinking: Arc<AtomicBool>,
 }
 
 /// A verified model choice from `connect_and_select`.
@@ -41,6 +68,26 @@ pub struct ChatOutcome {
     pub text: String,
     /// The token accounting for the call.
     pub usage: Usage,
+    /// The provider's `finish_reason` (`stop`, `length`, …).
+    pub finish_reason: String,
+    /// The provider's `reasoning_content`, when the model emitted any.
+    ///
+    /// This is kept separate from [`ChatOutcome::text`] on purpose: the
+    /// reasoning trace is prose, and feeding it to a JSON parser is how a
+    /// reasoning model turns a good answer into an "unparseable decision".
+    pub reasoning: String,
+    /// The provider stopped because the token budget ran out — the reply may
+    /// be cut off mid-object.
+    pub truncated: bool,
+    /// How many HTTP attempts the call took.
+    pub attempts: u32,
+}
+
+impl ChatOutcome {
+    /// Whether the model produced a usable final answer.
+    pub fn has_content(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
 }
 
 /// The engagement budget for AI calls.
@@ -206,6 +253,157 @@ pub fn message_text(msg: &Value) -> Option<String> {
     }
 }
 
+/// The state of a JSON scan at the end of a string.
+struct JsonScan {
+    /// A string literal was still open when the text ended.
+    open_string: bool,
+    /// The open brackets, in the order they were opened.
+    ///
+    /// The *stack* matters, not just a count: an array closes with `]` and
+    /// an object with `}`, so a truncated plan nested in an array cannot be
+    /// repaired by appending a brace.
+    stack: Vec<u8>,
+    /// The byte offset just past the closing brace of the top-level
+    /// object, when the object closed cleanly.
+    ///
+    /// This matters: a reply wrapped in prose or a markdown fence has
+    /// content *after* the object, and `serde_json::from_str` rejects the
+    /// trailing text. The scanner finds where the object actually ends so
+    /// the parser can be handed exactly the object.
+    closed_at: Option<usize>,
+    /// The offsets of the commas that separate the top-level members.
+    ///
+    /// A reply that was cut off in the middle of a member — `"round":` with
+    /// no value — is repaired by dropping that member and closing the
+    /// structure at the previous member boundary.
+    top_commas: Vec<usize>,
+}
+
+/// Walk a JSON fragment and report where it ended.
+fn scan_json(fragment: &str) -> JsonScan {
+    let bytes = fragment.as_bytes();
+    let mut open_string = false;
+    let mut escaped = false;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut top_commas: Vec<usize> = Vec::new();
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if open_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' => escaped = true,
+                b'"' => open_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => open_string = true,
+            b'{' | b'[' => stack.push(b),
+            b'}' | b']' => {
+                stack.pop();
+                if stack.is_empty() {
+                    // The top-level object closed: everything after this
+                    // point is prose, not JSON.
+                    return JsonScan {
+                        open_string: false,
+                        stack,
+                        closed_at: Some(i + 1),
+                        top_commas,
+                    };
+                }
+            }
+            b',' if stack.len() == 1 => top_commas.push(i),
+            _ => {}
+        }
+    }
+    JsonScan {
+        open_string,
+        stack,
+        closed_at: None,
+        top_commas,
+    }
+}
+
+/// Close the brackets that are still open, in reverse order.
+fn close_brackets(stack: &[u8]) -> String {
+    let mut out = String::new();
+    for &b in stack.iter().rev() {
+        out.push(if b == b'[' { ']' } else { '}' });
+    }
+    out
+}
+
+/// Extract the first complete JSON object from a model reply.
+///
+/// Models routinely wrap their JSON in prose ("Here is the plan:") or a
+/// markdown fence. A strict `serde_json::from_str` rejects all of those and
+/// the agent treats the turn as a failure, even though the model produced a
+/// perfectly good plan. The extractor walks the text for the first `{` and
+/// then tracks string state and brace depth, so a `}` inside a string
+/// literal cannot end the object early.
+///
+/// A reply that was cut off by the token budget (`finish_reason: "length"`)
+/// is repaired rather than discarded: the open string is closed, the braces
+/// are balanced, and a trailing member that never received a value is
+/// dropped. The repaired object is *partial*, so the caller still treats a
+/// truncated plan as suspect — but it recovers the fields that did arrive
+/// instead of throwing the whole turn away.
+pub fn extract_json_object(text: &str) -> Option<Value> {
+    // Models sometimes wrap the object in prose that itself contains a
+    // brace. Try every `{` in order and take the first one that yields a
+    // usable object.
+    for (start, _) in text.match_indices('{') {
+        if let Some(v) = extract_from(&text[start..]) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Extract the JSON object that starts at the beginning of `candidate`.
+fn extract_from(candidate: &str) -> Option<Value> {
+    let scan = scan_json(candidate);
+
+    // A complete object parses directly — but only the object itself, not
+    // the prose or markdown fence that may follow it.
+    if let Some(end) = scan.closed_at {
+        if let Ok(v) = serde_json::from_str::<Value>(&candidate[..end]) {
+            return Some(v);
+        }
+    }
+
+    // The object was cut off. Repair it:
+    //   1. close the string that was still open,
+    //   2. close the brackets that were still open, in reverse order.
+    let mut repaired = String::from(candidate);
+    if scan.open_string {
+        repaired.push('"');
+    }
+    repaired.push_str(&close_brackets(&scan.stack));
+    if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
+        return Some(v);
+    }
+
+    // Still invalid — the truncation happened in the middle of a member
+    // (a key that never got its value, or a key that was itself cut off).
+    // Drop the trailing member and close the structure at the previous
+    // member boundary.
+    for &comma in scan.top_commas.iter().rev() {
+        let head = candidate[..comma].trim_end();
+        let sub = scan_json(head);
+        let mut attempt = String::from(head);
+        attempt.push_str(&close_brackets(&sub.stack));
+        if let Ok(v) = serde_json::from_str::<Value>(&attempt) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 impl NvClient {
     pub fn new(base_url: &str, key: &str, model: &str) -> Self {
         NvClient {
@@ -217,7 +415,31 @@ impl NvClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             key: key.to_string(),
             model: model.to_string(),
+            disable_thinking: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Build the chat request body.
+    ///
+    /// The `chat_template_kwargs` block is what keeps a reasoning model from
+    /// spending the whole token budget on its thinking and returning
+    /// `content: null`. It is dropped automatically if the provider rejects
+    /// it (see [`NvClient::chat_raw`]).
+    fn request_body(&self, system: &str, user: &str, temperature: f32, max_tokens: u32) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
+            "temperature": temperature,
+            "top_p": 0.9,
+            "max_tokens": max_tokens,
+        });
+        if self.disable_thinking.load(Ordering::Relaxed) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
+        body
     }
 
     /// A masked preview of the API key, safe to display in the UI.
@@ -320,7 +542,7 @@ impl NvClient {
     /// a generous budget.
     pub async fn ping(&self, model: &str) -> Result<()> {
         let url = format!("{}/chat/completions", self.base_url);
-        let body = serde_json::json!({
+        let mut body = json!({
             "model": model,
             "messages": [
                 {"role": "user", "content": "Reply with exactly: OK"}
@@ -328,6 +550,9 @@ impl NvClient {
             "temperature": 0.0,
             "max_tokens": 2048,
         });
+        if self.disable_thinking.load(Ordering::Relaxed) {
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
         let resp = self
             .http
             .post(&url)
@@ -375,34 +600,63 @@ impl NvClient {
         budget: &mut BudgetLedger,
     ) -> Result<ChatOutcome> {
         budget.note_turn();
-        let (text, usage) = self
-            .chat_with_usage(system, user, temperature, max_tokens, Duration::from_secs(600))
+        let outcome = self
+            .chat_raw(system, user, temperature, max_tokens, Duration::from_secs(600))
             .await?;
-        budget.note_usage(usage);
-        Ok(ChatOutcome { text, usage })
+        budget.note_usage(outcome.usage);
+        Ok(outcome)
     }
 
-    /// Like [`NvClient::chat_with_timeout`], but returns the token usage the
-    /// provider reported.
-    pub async fn chat_with_usage(
+    /// A chat call that issues the request and escalates the token budget
+    /// when the provider spent it on reasoning instead of answering.
+    ///
+    /// The reasoning models on NVIDIA's catalogue answer with
+    /// `reasoning_content` and, when the budget is small, with
+    /// `content: null` and `finish_reason: "length"`. The agent then saw an
+    /// empty decision, counted a failure, and — after two of them —
+    /// abandoned the model for the rest of the engagement. This method
+    /// recognises that shape and re-issues the request with a larger budget
+    /// instead of treating it as a model failure.
+    pub async fn chat_raw(
         &self,
         system: &str,
         user: &str,
         temperature: f32,
         max_tokens: u32,
         timeout: Duration,
-    ) -> Result<(String, Usage)> {
-        let body = serde_json::json!({
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user}
-            ],
-            "temperature": temperature,
-            "top_p": 0.9,
-            "max_tokens": max_tokens,
-        });
+    ) -> Result<ChatOutcome> {
+        let mut tokens = max_tokens.max(MIN_DECISION_TOKENS);
+        let mut escalations = 0u32;
 
+        loop {
+            let outcome = self.chat_once(system, user, temperature, tokens, timeout).await?;
+
+            // The provider answered, but only with its reasoning trace: the
+            // token budget was consumed before any final content was
+            // produced. Give it more room.
+            if !outcome.has_content() && !outcome.reasoning.trim().is_empty() && escalations < MAX_TOKEN_ESCALATIONS {
+                escalations += 1;
+                tokens = tokens.saturating_mul(4).min(MAX_DECISION_TOKENS);
+                continue;
+            }
+
+            // A truncated reply that *did* carry content is returned as-is:
+            // the caller repairs the partial JSON rather than losing the
+            // fields that arrived.
+            return Ok(outcome);
+        }
+    }
+
+    /// One HTTP round-trip against the chat endpoint.
+    async fn chat_once(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        max_tokens: u32,
+        timeout: Duration,
+    ) -> Result<ChatOutcome> {
+        let body = self.request_body(system, user, temperature, max_tokens);
         let url = format!("{}/chat/completions", self.base_url);
         const MAX_ATTEMPTS: u32 = 4;
         let backoffs = [4u64, 10, 20];
@@ -437,14 +691,46 @@ impl NvClient {
                 let msg = v
                     .pointer("/choices/0/message")
                     .ok_or_else(|| anyhow!("no content in response: {}", truncate_value(&v)))?;
-                let content = message_content_only(msg)
-                    .or_else(|| message_text(msg))
-                    .ok_or_else(|| anyhow!("empty content: {}", truncate_value(&v)))?;
-                return Ok((content, usage));
+                let finish_reason = v
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(|f| f.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reasoning = msg
+                    .get("reasoning_content")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                // Only the final content is the model's answer. The
+                // reasoning trace is prose; feeding it to a JSON parser is
+                // how a reasoning model turns a good answer into an
+                // "unparseable decision".
+                let text = message_content_only(msg).unwrap_or_default();
+                return Ok(ChatOutcome {
+                    text,
+                    usage,
+                    finish_reason: finish_reason.clone(),
+                    reasoning,
+                    truncated: finish_reason == "length",
+                    attempts: attempt,
+                });
             }
 
             let err_body = resp.text().await.unwrap_or_default();
             let code = status.as_u16();
+
+            // A provider that does not know `chat_template_kwargs` rejects
+            // the request. Drop the parameter and try again rather than
+            // failing the engagement over an optimisation.
+            if code == 400
+                && self.disable_thinking.load(Ordering::Relaxed)
+                && (err_body.contains("chat_template_kwargs")
+                    || err_body.contains("enable_thinking"))
+            {
+                self.disable_thinking.store(false, Ordering::Relaxed);
+                continue;
+            }
+
             let retryable = code == 429 || code == 408 || code >= 500;
             if retryable && attempt < MAX_ATTEMPTS {
                 let wait = backoffs[(attempt - 1) as usize % backoffs.len()];
@@ -459,6 +745,32 @@ impl NvClient {
         }
     }
 
+    /// Like [`NvClient::chat_raw`], but returns the token usage the
+    /// provider reported.
+    pub async fn chat_with_usage(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        max_tokens: u32,
+        timeout: Duration,
+    ) -> Result<(String, Usage)> {
+        let outcome = self.chat_raw(system, user, temperature, max_tokens, timeout).await?;
+        if outcome.has_content() {
+            return Ok((outcome.text, outcome.usage));
+        }
+        // No final content: fall back to the reasoning trace so a caller
+        // that only needs *some* signal (the health check) still works.
+        let text = message_text(
+            &json!({
+                "content": outcome.text,
+                "reasoning_content": outcome.reasoning,
+            }),
+        )
+        .ok_or_else(|| anyhow!("empty content from NVIDIA chat completion"))?;
+        Ok((text, outcome.usage))
+    }
+
     /// Like `chat`, but with a per-request timeout override (long reports on
     /// slow/free tiers can legitimately exceed the default budget).
     pub async fn chat_with_timeout(
@@ -469,70 +781,10 @@ impl NvClient {
         max_tokens: u32,
         timeout: Duration,
     ) -> Result<String> {
-        let body = serde_json::json!({
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user}
-            ],
-            "temperature": temperature,
-            "top_p": 0.9,
-            "max_tokens": max_tokens,
-        });
-
-        let url = format!("{}/chat/completions", self.base_url);
-        const MAX_ATTEMPTS: u32 = 4;
-        let backoffs = [4u64, 10, 20];
-
-        let mut attempt = 0u32;
-        loop {
-            attempt += 1;
-            let resp = match self
-                .http
-                .post(&url)
-                .bearer_auth(&self.key)
-                .timeout(timeout)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    if attempt < MAX_ATTEMPTS {
-                        let wait = backoffs[(attempt - 1) as usize % backoffs.len()];
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
-                        continue;
-                    }
-                    return Err(anyhow!("NVIDIA chat request failed after {} attempts: {}", attempt, e));
-                }
-            };
-
-            let status = resp.status();
-            if status.is_success() {
-                let v: Value = resp.json().await.context("bad chat JSON")?;
-                let msg = v
-                    .pointer("/choices/0/message")
-                    .ok_or_else(|| anyhow!("no content in response: {}", truncate_value(&v)))?;
-                let content = message_content_only(msg)
-                    .or_else(|| message_text(msg))
-                    .ok_or_else(|| anyhow!("empty content: {}", truncate_value(&v)))?;
-                return Ok(content);
-            }
-
-            let err_body = resp.text().await.unwrap_or_default();
-            let code = status.as_u16();
-            let retryable = code == 429 || code == 408 || code >= 500;
-            if retryable && attempt < MAX_ATTEMPTS {
-                let wait = backoffs[(attempt - 1) as usize % backoffs.len()];
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                continue;
-            }
-            return Err(anyhow!(
-                "NVIDIA API HTTP {}: {}",
-                code,
-                api_error_detail(&err_body)
-            ));
-        }
+        let (text, _usage) = self
+            .chat_with_usage(system, user, temperature, max_tokens, timeout)
+            .await?;
+        Ok(text)
     }
 
     /// Legacy decision API kept for compatibility: module plan.
@@ -749,6 +1001,128 @@ mod tests {
     fn message_text_empty_is_none() {
         let v: Value = serde_json::from_str(r#"{"content": null}"#).unwrap();
         assert!(message_text(&v).is_none());
+    }
+
+    // ---- Reasoning-model tolerance -------------------------------------
+
+    /// A reasoning model that spent its whole budget on thinking returns
+    /// `content: null` and `finish_reason: "length"`. The content-only
+    /// accessor must report that there is no answer — the caller must not
+    /// mistake the reasoning prose for the model's decision.
+    #[test]
+    fn content_only_reports_nothing_when_the_model_only_reasoned() {
+        let v: Value = serde_json::from_str(
+            r#"{"content": null, "reasoning_content": "I should run a port scan..."}"#,
+        )
+        .unwrap();
+        assert!(message_content_only(&v).is_none());
+    }
+
+    /// The reasoning trace must never leak into the JSON parser — that is
+    /// exactly how a good answer became an "unparseable decision".
+    #[test]
+    fn the_reasoning_trace_is_not_the_answer() {
+        let reasoning = "Let me think about this. The user wants JSON. I will emit JSON.";
+        let v: Value =
+            serde_json::from_str(&format!(r#"{{"content": null, "reasoning_content": "{}"}}"#, reasoning))
+                .unwrap();
+        assert!(message_content_only(&v).is_none());
+        // The fallback accessor *does* surface the reasoning, but only as a
+        // last resort and clearly separate from the final content.
+        assert_eq!(message_text(&v).as_deref(), Some(reasoning));
+    }
+
+    // ---- Tolerant JSON extraction --------------------------------------
+
+    #[test]
+    fn json_extraction_handles_a_plain_object() {
+        let v = extract_json_object(r#"{"action_type":"port_scan"}"#).unwrap();
+        assert_eq!(v["action_type"], "port_scan");
+    }
+
+    /// Models routinely wrap their JSON in prose or a markdown fence.
+    #[test]
+    fn json_extraction_handles_prose_and_code_fences() {
+        let reply = "Sure! Here is the plan:\n```json\n{\"action_type\":\"port_scan\",\
+                     \"rationale\":\"map the ports\"}\n```\nHope that helps.";
+        let v = extract_json_object(reply).unwrap();
+        assert_eq!(v["action_type"], "port_scan");
+        assert_eq!(v["rationale"], "map the ports");
+    }
+
+    /// A reply cut off mid-string is repaired: the fields that arrived are
+    /// recovered instead of the whole turn being thrown away.
+    #[test]
+    fn json_extraction_repairs_a_truncated_object() {
+        let reply = r#"{"goal":"map the surface","intents":[{"summary":"run the sql injection suite on the search parameter","action":"sqli_testing","why":"the surface is untested and a boolean difference was seen""#;
+        let v = extract_json_object(reply).expect("truncated object must be repaired");
+        assert_eq!(v["goal"], "map the surface");
+        let intent = &v["intents"][0];
+        assert_eq!(intent["action"], "sqli_testing");
+        // The truncated `why` string is closed and kept.
+        assert!(intent["why"].as_str().unwrap().contains("boolean difference"));
+    }
+
+    /// A reply cut off *before* a member's value arrived must not produce a
+    /// half-member — the trailing key is dropped.
+    #[test]
+    fn json_extraction_drops_a_member_that_never_got_a_value() {
+        let reply = r#"{"goal":"map the surface","intents":[{"summary":"run sqli","action":"sqli_testing"}],"round":"#;
+        let v = extract_json_object(reply).expect("truncated object must be repaired");
+        assert_eq!(v["goal"], "map the surface");
+        assert!(v.get("round").is_none());
+        assert_eq!(v["intents"][0]["action"], "sqli_testing");
+    }
+
+    /// A key that was itself cut off is dropped with its incomplete value.
+    #[test]
+    fn json_extraction_drops_a_member_whose_key_was_cut_off() {
+        let reply = r#"{"goal":"map the surface","rou"#;
+        let v = extract_json_object(reply).expect("truncated object must be repaired");
+        assert_eq!(v["goal"], "map the surface");
+        assert_eq!(v.as_object().unwrap().len(), 1);
+    }
+
+    /// A `}` inside a string literal must not end the object early.
+    #[test]
+    fn json_extraction_respects_braces_inside_strings() {
+        let reply = r#"{"summary":"send a UNION SELECT } payload","action":"sqli_testing"}"#;
+        let v = extract_json_object(reply).unwrap();
+        assert_eq!(v["action"], "sqli_testing");
+        assert!(v["summary"].as_str().unwrap().contains("}"));
+    }
+
+    #[test]
+    fn json_extraction_returns_none_for_prose_only() {
+        assert!(extract_json_object("I am not going to answer with JSON.").is_none());
+    }
+
+    #[test]
+    fn json_extraction_returns_none_for_an_empty_string() {
+        assert!(extract_json_object("").is_none());
+    }
+
+    /// The request body must carry the `enable_thinking` switch, because a
+    /// reasoning model otherwise consumes the whole budget and returns
+    /// `content: null`.
+    #[test]
+    fn the_request_body_disables_thinking_by_default() {
+        let client = NvClient::new("http://localhost:1/v1", "key", "model");
+        let body = client.request_body("sys", "user", 0.2, 4096);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["content"], "user");
+    }
+
+    /// An endpoint that rejects `chat_template_kwargs` must not break the
+    /// engagement: the flag flips off and the parameter is dropped.
+    #[test]
+    fn the_thinking_switch_can_be_dropped_for_older_endpoints() {
+        let client = NvClient::new("http://localhost:1/v1", "key", "model");
+        client.disable_thinking.store(false, Ordering::Relaxed);
+        let body = client.request_body("sys", "user", 0.2, 4096);
+        assert!(body.get("chat_template_kwargs").is_none());
     }
 
     #[test]

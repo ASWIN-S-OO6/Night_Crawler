@@ -100,6 +100,10 @@ fn screen_after_model_selection(target: &str) -> Screen {
 pub enum ResultsTab {
     Summary,
     Findings,
+    /// The prosecutor / defender / judge exchange over each candidate.
+    Adjudication,
+    /// The specialist sub-agents the planner spawned.
+    SubAgents,
     AttackPaths,
     ExploitationRecs,
     Evidence,
@@ -156,7 +160,19 @@ pub struct App {
     /// Red-team modules selected (Suite::parse strings).
     selected_modules: Vec<String>,
     /// Current cursor for multi-select.
+    ///
+    /// The cursor indexes the **filtered** module list, not the full
+    /// catalogue. Keeping the two in step is what makes the `/` filter
+    /// real: typing `sql` narrows the list and the cursor moves inside
+    /// the narrowed list, so Space always toggles the row the operator
+    /// is looking at.
     module_cursor: usize,
+    /// Filter text for the red-team module list.
+    ///
+    /// Deliberately separate from `model_filter`: the two filters live
+    /// on different screens and sharing one buffer meant the module
+    /// filter typed into the model screen's field, where it did nothing.
+    module_filter: String,
     /// Whether we've already started a scan this session.
     scan_started: bool,
     /// Result of the completed scan.
@@ -172,6 +188,13 @@ pub struct App {
     event_rx: mpsc::UnboundedReceiver<UiEvent>,
     /// Status bar message.
     status_msg: Option<String>,
+    /// Absolute path of the graphical HTML report for the current results.
+    ///
+    /// The scan writes `report.html` itself; the TUI has to *know where it
+    /// landed* or the operator is left with a graphical deliverable they
+    /// cannot find. The path is shown on the Summary tab and refreshed by
+    /// the export action.
+    report_path: Option<String>,
     /// Error message to display.
     error_msg: Option<String>,
     /// Advisory warning to display.
@@ -214,6 +237,24 @@ impl App {
             .clone()
             .unwrap_or_else(config::default_base_url);
 
+        // Seed the red-team selection from the CLI so an operator who
+        // launched with `--module sqli` does not silently lose that
+        // choice when the TUI takes over. The ids are canonicalised to
+        // the catalogue's own names so the selection list always matches
+        // the rows the operator sees.
+        let initial_modules: Vec<String> = {
+            let mut out: Vec<String> = Vec::new();
+            for m in &cli_opts.modules {
+                if let Some(suite) = crate::modules::redteam::Suite::parse(m) {
+                    let id = suite.name().to_string();
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+            out
+        };
+
         App {
             screen: Screen::ApiKeyEntry,
             shared,
@@ -229,8 +270,9 @@ impl App {
             target: String::new(),
             target_is_domain: true,
             scan_mode: ScanMode::Recursive,
-            selected_modules: Vec::new(),
+            selected_modules: initial_modules,
             module_cursor: 0,
+            module_filter: String::new(),
             scan_started: false,
             scan_result: None,
             results_tab: ResultsTab::Summary,
@@ -239,6 +281,7 @@ impl App {
             event_tx: tx,
             event_rx: rx,
             status_msg: None,
+            report_path: None,
             error_msg: None,
             warn_msg: None,
             input_buffer: String::new(),
@@ -396,6 +439,10 @@ impl App {
                 self.results_tab = ResultsTab::Summary;
                 self.findings_table_state = TableState::default();
                 self.evidence_scroll = 0;
+                // The scan writes the graphical report itself; pick up where
+                // it landed so the operator can find and share it without
+                // pressing export first.
+                self.report_path = self.shared.with(|s| s.report_path.clone());
             }
             UiEvent::ProviderSaved(res) => {
                 match res {
@@ -1095,14 +1142,20 @@ impl App {
                     self.input_mode = InputMode::None;
                 }
                 KeyCode::Char(c) => {
-                    self.model_filter.push(c);
-                    // filter is just visual here; selection uses module_cursor
+                    self.module_filter.push(c);
+                    // The cursor indexes the filtered list, so a narrowing
+                    // filter has to pull it back into range.
+                    self.module_cursor = 0;
                 }
                 KeyCode::Backspace => {
-                    self.model_filter.pop();
+                    self.module_filter.pop();
+                    self.module_cursor = 0;
                 }
                 KeyCode::Esc => {
-                    self.model_filter.clear();
+                    // Esc clears the filter and leaves filter mode — the
+                    // same two-step the model screen uses.
+                    self.module_filter.clear();
+                    self.module_cursor = 0;
                     self.input_mode = InputMode::None;
                 }
                 _ => {}
@@ -1123,25 +1176,39 @@ impl App {
                 }
             }
             KeyCode::Down => {
-                let max = REDTEAM_MODULES.len().saturating_sub(1);
+                let max = self.filtered_modules().len().saturating_sub(1);
                 if self.module_cursor < max {
                     self.module_cursor += 1;
                 }
             }
             KeyCode::Char(' ') => {
-                // Toggle module.
-                let name = REDTEAM_MODULES[self.module_cursor].id;
+                // Toggle the module under the cursor — which is a row of
+                // the *filtered* list, so Space always acts on the row
+                // the operator is looking at.
+                let Some(module) = self.cursor_module() else {
+                    return Ok(());
+                };
+                let name = module.id;
                 if self.selected_modules.iter().any(|s| s == name) {
                     self.selected_modules.retain(|s| s != name);
                 } else {
                     self.selected_modules.push(name.into());
                 }
+                self.normalise_selection();
             }
-            KeyCode::Char('a') => {
-                // Select all.
-                self.selected_modules = REDTEAM_MODULES.iter().map(|m| m.id.into()).collect();
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                // Select every module currently visible. With no filter
+                // that is the whole catalogue; with a filter it is the
+                // rows the operator narrowed to — which is what they
+                // are looking at.
+                for module in self.filtered_modules() {
+                    if !self.selected_modules.iter().any(|s| s == module.id) {
+                        self.selected_modules.push(module.id.into());
+                    }
+                }
+                self.normalise_selection();
             }
-            KeyCode::Char('n') => {
+            KeyCode::Char('n') | KeyCode::Char('N') => {
                 // Select none.
                 self.selected_modules.clear();
             }
@@ -1150,11 +1217,54 @@ impl App {
             }
             KeyCode::Char('/') => {
                 self.input_mode = InputMode::ModuleFilter;
-                self.model_filter.clear();
+                self.module_filter.clear();
+                self.module_cursor = 0;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// The red-team modules currently visible under the module filter.
+    ///
+    /// The filter matches the module id, the display name and the
+    /// description, case-insensitively, so the operator can type
+    /// `sqli`, `sql`, `access` or `idor` and land on the right subset.
+    fn filtered_modules(&self) -> Vec<&'static RedTeamModule> {
+        let needle = self.module_filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return REDTEAM_MODULES.iter().collect();
+        }
+        REDTEAM_MODULES
+            .iter()
+            .filter(|m| {
+                m.id.to_ascii_lowercase().contains(&needle)
+                    || m.name.to_ascii_lowercase().contains(&needle)
+                    || m.desc.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// The module under the cursor, if the filtered list has one.
+    fn cursor_module(&self) -> Option<&'static RedTeamModule> {
+        self.filtered_modules().get(self.module_cursor).copied()
+    }
+
+    /// Keep the selection de-duplicated and in catalogue order.
+    ///
+    /// The order matters for two reasons: the summary line the operator
+    /// reads stays stable between keystrokes, and the module list that
+    /// reaches the engine is deterministic rather than dependent on the
+    /// order the operator happened to press Space in.
+    fn normalise_selection(&mut self) {
+        let mut out: Vec<String> = Vec::new();
+        for module in REDTEAM_MODULES {
+            let id = module.id;
+            if self.selected_modules.iter().any(|s| s == id) && !out.iter().any(|s| s == id) {
+                out.push(id.into());
+            }
+        }
+        self.selected_modules = out;
     }
 
     fn render_mode_select(&self, f: &mut Frame, area: Rect) {
@@ -1172,11 +1282,12 @@ impl App {
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
             .split(inner);
 
-        // Left: scan mode.
+        // Left: scan mode + the selection summary.
         let left_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(7),
+                Constraint::Length(4),
                 Constraint::Min(0),
             ])
             .split(chunks[0]);
@@ -1218,21 +1329,76 @@ impl App {
             );
         f.render_widget(mode_list, left_chunks[0]);
 
+        // The selection summary. The operator has to be able to see, at
+        // a glance, exactly what the engine is going to probe — a
+        // multi-select with no read-back is how the wrong thing gets
+        // run.
+        let summary = if self.selected_modules.is_empty() {
+            (
+                "No operations selected".to_string(),
+                "Press Space on an operation, or A to select every visible one",
+                Color::Yellow,
+            )
+        } else {
+            let names: Vec<String> = self
+                .selected_modules
+                .iter()
+                .map(|id| {
+                    REDTEAM_MODULES
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| m.name.to_string())
+                        .unwrap_or_else(|| id.clone())
+                })
+                .collect();
+            (
+                format!(
+                    "{} selected: {}",
+                    names.len(),
+                    names.join(", ")
+                ),
+                "Every selected operation is an existence proof — no payload is delivered",
+                Color::Green,
+            )
+        };
+        let summary_lines = vec![
+            Line::from(Span::styled(
+                summary.0,
+                Style::default().fg(summary.2).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                summary.1,
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        f.render_widget(
+            Paragraph::new(summary_lines)
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .title(" SELECTED RED-TEAM OPERATIONS ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                ),
+            left_chunks[1],
+        );
+
         // Right: red-team modules.
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Min(0),
+                Constraint::Min(6),
+                Constraint::Length(11),
                 Constraint::Length(3),
             ])
             .split(chunks[1]);
 
         // Filter bar.
         let filter_text = if self.input_mode == InputMode::ModuleFilter {
-            format!("Filter: {}_", self.model_filter)
-        } else if !self.model_filter.is_empty() {
-            format!("Filter: {} (Esc to clear)", self.model_filter)
+            format!("Filter: {}_", self.module_filter)
+        } else if !self.module_filter.is_empty() {
+            format!("Filter: {} (Esc to clear)", self.module_filter)
         } else {
             "Filter: (press / to filter)".into()
         };
@@ -1252,8 +1418,10 @@ impl App {
             right_chunks[0],
         );
 
-        // Module list.
-        let mod_items: Vec<ListItem> = REDTEAM_MODULES
+        // Module list — the *filtered* list, with the cursor indexing
+        // into it.
+        let visible = self.filtered_modules();
+        let mod_items: Vec<ListItem> = visible
             .iter()
             .enumerate()
             .map(|(i, m)| {
@@ -1276,24 +1444,82 @@ impl App {
             })
             .collect();
 
-        let mod_list = List::new(mod_items)
-            .block(
-                Block::default()
-                    .title(format!(" RED-TEAM MODULES ({}) ", self.selected_modules.len()))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let mod_title = if self.module_filter.is_empty() {
+            format!(" RED-TEAM OPERATIONS ({}) ", self.selected_modules.len())
+        } else {
+            format!(
+                " RED-TEAM OPERATIONS — {} shown, {} selected ",
+                visible.len(),
+                self.selected_modules.len()
+            )
+        };
+        let mod_list = List::new(mod_items).block(
+            Block::default()
+                .title(mod_title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(mod_list, right_chunks[1]);
+
+        // Detail pane — what the highlighted operation actually sends and
+        // what its evidence proves. The operator chooses between
+        // operations; they need to know what each one *is*, not only its
+        // name.
+        let detail = match self.cursor_module() {
+            Some(m) => vec![
+                Line::from(Span::styled(
+                    m.name.to_string(),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    m.desc.to_string(),
+                    Style::default().fg(Color::White),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "PROBES (what is sent)",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    m.probes.to_string(),
+                    Style::default().fg(Color::Gray),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "PROVES (what the evidence establishes)",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    m.proves.to_string(),
+                    Style::default().fg(Color::Gray),
+                )),
+            ],
+            None => vec![Line::from(Span::styled(
+                "No operation matches the current filter — clear it with Esc.",
+                Style::default().fg(Color::DarkGray),
+            ))],
+        };
+        f.render_widget(
+            Paragraph::new(detail)
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .title(" OPERATION DETAIL ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                ),
+            right_chunks[2],
+        );
 
         // Status / help.
         let (status, status_color) = self.status_line(
-            "Select modules (Space toggle, A all, N none), then Enter to start",
+            "Select the red-team operations to run (Space toggle, A all visible, N none), then Enter to start",
         );
-        let help = "1/2 engine · ↑/Down cursor · Space toggle · A all · N none · / filter · Enter start · Esc back";
+        let help = "1/2 engine · ↑/Down cursor · Space toggle · A all visible · N none · / filter · Enter start · Esc back";
         let status_chunk = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(right_chunks[2]);
+            .split(right_chunks[3]);
         f.render_widget(
             Paragraph::new(status)
                 .style(Style::default().fg(status_color))
@@ -1320,14 +1546,22 @@ impl App {
             return Ok(());
         }
 
+        // The selection is the operator's explicit statement of what to
+        // probe. An empty selection used to be silently rewritten to
+        // "full", which meant the TUI ran a suite the operator never
+        // chose and reported it as if they had. The engine now refuses
+        // and says exactly what to do.
+        if self.selected_modules.is_empty() {
+            self.status_msg = Some(
+                "No red-team operations selected — press Space on an operation (or A for all) before starting"
+                    .into(),
+            );
+            return Ok(());
+        }
+
         // Build Opts from CLI + TUI selections.
         let mut opts = self.cli_opts.clone();
         opts.modules = self.selected_modules.clone();
-
-        // If no modules explicitly selected and web surface may exist, default to full.
-        if opts.modules.is_empty() {
-            opts.modules.push("full".into());
-        }
 
         self.scan_started = true;
         self.screen = Screen::Scanning;
@@ -1579,7 +1813,9 @@ impl App {
             KeyCode::Tab => {
                 self.results_tab = match self.results_tab {
                     ResultsTab::Summary => ResultsTab::Findings,
-                    ResultsTab::Findings => ResultsTab::AttackPaths,
+                    ResultsTab::Findings => ResultsTab::Adjudication,
+                    ResultsTab::Adjudication => ResultsTab::SubAgents,
+                    ResultsTab::SubAgents => ResultsTab::AttackPaths,
                     ResultsTab::AttackPaths => ResultsTab::ExploitationRecs,
                     ResultsTab::ExploitationRecs => ResultsTab::Evidence,
                     ResultsTab::Evidence => ResultsTab::RawJson,
@@ -1592,7 +1828,9 @@ impl App {
                 self.results_tab = match self.results_tab {
                     ResultsTab::Summary => ResultsTab::RawJson,
                     ResultsTab::Findings => ResultsTab::Summary,
-                    ResultsTab::AttackPaths => ResultsTab::Findings,
+                    ResultsTab::Adjudication => ResultsTab::Findings,
+                    ResultsTab::SubAgents => ResultsTab::Adjudication,
+                    ResultsTab::AttackPaths => ResultsTab::SubAgents,
                     ResultsTab::ExploitationRecs => ResultsTab::AttackPaths,
                     ResultsTab::Evidence => ResultsTab::ExploitationRecs,
                     ResultsTab::RawJson => ResultsTab::Evidence,
@@ -1657,52 +1895,57 @@ impl App {
         Ok(())
     }
 
+    /// Export the engagement to the reports folder.
+    ///
+    /// The export is the **full report set**, not a pair of loose files:
+    /// `report.html` (the shareable graphical deliverable), `report.md`,
+    /// `findings.json`, `findings.csv`, the graph exports and the §30
+    /// persistent assessment tree — all inside one
+    /// `nightcrawler_<target>_<timestamp>/` folder under the output
+    /// directory.
+    ///
+    /// This used to hand-roll a flat CSV+JSON write into the output
+    /// directory. That produced two files with no folder and no graphical
+    /// report, so the operator's shareable HTML deliverable was invisible
+    /// from the TUI even though the scan itself had written one. The TUI
+    /// now calls the same [`crate::report::write_reports`] the CLI calls,
+    /// so both paths produce the same artefacts.
     async fn export_results(&mut self) -> Result<()> {
-        if let Some(Ok(results)) = &self.scan_result {
-            let dir = std::path::Path::new(&self.cli_opts.output_dir);
-            std::fs::create_dir_all(dir)?;
-
-            let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let base = format!("nightcrawler_{}_{}", results.target.input.replace('/', "_"), ts);
-
-            // JSON
-            let json_path = dir.join(format!("{}.json", base));
-            std::fs::write(&json_path, serde_json::to_string_pretty(results)?)?;
-
-            // CSV findings
-            let csv_path = dir.join(format!("{}_findings.csv", base));
-            let mut wtr = csv::Writer::from_path(&csv_path)?;
-            wtr.write_record(&[
-                "severity",
-                "category",
-                "title",
-                "confidence",
-                "cve",
-                "affected",
-                "evidence",
-                "description",
-                "remediation_priority",
-            ])?;
-            for f in &results.vulns {
-                let prio = f
-                    .remediation_priority
-                    .map(|p| p.to_string())
-                    .unwrap_or_default();
-                wtr.write_record(&[
-                    f.severity.label(),
-                    "finding",
-                    &f.title,
-                    &f.confidence,
-                    f.cve.as_deref().unwrap_or(""),
-                    &f.affected,
-                    &f.evidence,
-                    &f.description,
-                    &prio,
-                ])?;
+        // Clone out of `self.scan_result` so the borrow of `self` ends
+        // before the status message is written.
+        let results = match self.scan_result.as_ref() {
+            Some(Ok(r)) => r.clone(),
+            Some(Err(e)) => {
+                self.error_msg = Some(format!("Nothing to export: {}", e));
+                return Ok(());
             }
-            wtr.flush()?;
+            None => {
+                self.error_msg = Some("Nothing to export — no results yet".into());
+                return Ok(());
+            }
+        };
 
-            self.status_msg = Some(format!("Exported to {} and {}", json_path.display(), csv_path.display()));
+        let dir = std::path::Path::new(&self.cli_opts.output_dir);
+        std::fs::create_dir_all(dir)?;
+
+        match crate::report::write_reports(&results, dir, None) {
+            Ok(html) => {
+                let html = html.to_string_lossy().to_string();
+                let folder = std::path::Path::new(&html)
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| dir.display().to_string());
+                self.report_path = Some(html.clone());
+                self.status_msg = Some(format!(
+                    "Exported graphical report + CSV + JSON → {}",
+                    folder
+                ));
+                self.shared
+                    .agent_reason(&format!("Graphical report written to {}", html));
+            }
+            Err(e) => {
+                self.error_msg = Some(format!("Export failed: {}", e));
+            }
         }
         Ok(())
     }
@@ -1743,6 +1986,8 @@ impl App {
         let tabs = Tabs::new(vec![
             "Summary",
             "Findings",
+            "Adjudication",
+            "Sub-Agents",
             "Attack Paths",
             "Exploitation Recs",
             "Evidence",
@@ -1751,10 +1996,12 @@ impl App {
         .select(match self.results_tab {
             ResultsTab::Summary => 0,
             ResultsTab::Findings => 1,
-            ResultsTab::AttackPaths => 2,
-            ResultsTab::ExploitationRecs => 3,
-            ResultsTab::Evidence => 4,
-            ResultsTab::RawJson => 5,
+            ResultsTab::Adjudication => 2,
+            ResultsTab::SubAgents => 3,
+            ResultsTab::AttackPaths => 4,
+            ResultsTab::ExploitationRecs => 5,
+            ResultsTab::Evidence => 6,
+            ResultsTab::RawJson => 7,
         })
         .block(Block::default().borders(Borders::BOTTOM))
         .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
@@ -1770,6 +2017,8 @@ impl App {
             ResultsTab::Findings => {
                 self.render_findings_tab(f, chunks[1], results, &mut table_state)
             }
+            ResultsTab::Adjudication => self.render_adjudication_tab(f, chunks[1], results),
+            ResultsTab::SubAgents => self.render_subagents_tab(f, chunks[1], results),
             ResultsTab::AttackPaths => self.render_attack_paths_tab(f, chunks[1], results),
             ResultsTab::ExploitationRecs => self.render_exploitation_recs_tab(f, chunks[1], results),
             ResultsTab::Evidence => self.render_evidence_tab(f, chunks[1], results),
@@ -1779,7 +2028,7 @@ impl App {
 
         // Footer.
         let (status, status_color) = self.status_line("");
-        let help = "Tab/Shift+Tab switch · ↑/Down scroll · Enter copy · E export · R re-scan · Esc back";
+        let help = "Tab/Shift+Tab switch · ↑/Down scroll · Enter copy · E export HTML/CSV/JSON · R re-scan · Esc back";
         let footer_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Length(1)])
@@ -1813,7 +2062,7 @@ impl App {
         let c_low = sev_counts.get(&Severity::Low).copied().unwrap_or(0);
         let c_info = sev_counts.get(&Severity::Info).copied().unwrap_or(0);
 
-        let left_text = vec![
+        let mut left_text = vec![
             Line::from(vec![
                 Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
                 Span::styled(&r.target.input, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
@@ -1875,13 +2124,38 @@ impl App {
                 Span::styled("  Server-Side Inj:   ", Style::default().fg(Color::DarkGray)),
                 Span::styled(r.redteam.injection.len().to_string(), Style::default().fg(Color::White)),
             ]),
+            Line::from(""),
+            Line::from(Span::styled("GRAPHICAL REPORT", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))),
         ];
+        // The graphical HTML report is the shareable deliverable. The
+        // terminal can show counts; it cannot show an attack-surface graph,
+        // a kill-chain graph or an interactive findings table. Say where the
+        // report is, so the operator opens it instead of squinting at the
+        // TUI and concluding the export produced "only CSV and JSON".
+        match self.report_path.as_deref() {
+            Some(p) => {
+                left_text.push(Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(p, Style::default().fg(Color::Green)),
+                ]));
+                left_text.push(Line::from(Span::styled(
+                    "  open report.html in a browser — share it",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            None => {
+                left_text.push(Line::from(Span::styled(
+                    "  (not exported yet — press E)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
         let left = Paragraph::new(left_text).block(
             Block::default()
                 .title(" SUMMARY ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray)),
-        );
+        ).wrap(Wrap { trim: true });
         f.render_widget(left, chunks[0]);
 
         // Right: ports / services / top attack paths.
@@ -1935,6 +2209,20 @@ impl App {
         r: &ReconResults,
         table_state: &mut TableState,
     ) {
+        // Which findings the judge actually ruled on. The confidence a
+        // finding carries after adjudication is the *judged* confidence,
+        // so the table has to say so — otherwise a reader cannot tell a
+        // confidence the engine recorded from one the judge assigned.
+        let judged: Vec<&str> = r
+            .adjudication
+            .as_ref()
+            .map(|adj| {
+                let mut names: Vec<&str> = adj.upheld.iter().map(|j| j.finding.as_str()).collect();
+                names.extend(adj.rejected.iter().map(|j| j.title.as_str()));
+                names
+            })
+            .unwrap_or_default();
+
         let rows: Vec<Row> = r
             .vulns
             .iter()
@@ -1947,10 +2235,20 @@ impl App {
                     Severity::Low => Color::Cyan,
                     Severity::Info => Color::DarkGray,
                 };
+                let was_judged = judged.iter().any(|t| *t == v.title);
+                // The adjudicated confidence is the one in the register —
+                // `run_adjudication()` writes the judge's verdict back
+                // into it — so the cell shows the judged value and a
+                // scales marker says where it came from.
+                let confidence_text = if was_judged {
+                    format!("⚖ {}", v.confidence)
+                } else {
+                    v.confidence.clone()
+                };
                 Row::new(vec![
                     Cell::from(v.severity.label()),
                     Cell::from(v.title.clone()),
-                    Cell::from(v.confidence.clone()),
+                    Cell::from(confidence_text).style(Style::default().fg(confidence_color(&v.confidence))),
                     Cell::from(v.cve.clone().unwrap_or_else(|| "-".into())),
                     Cell::from(v.affected.clone()),
                     Cell::from(v.evidence.clone()),
@@ -1968,7 +2266,7 @@ impl App {
         let widths = [
             Constraint::Length(6),
             Constraint::Min(20),
-            Constraint::Length(12),
+            Constraint::Length(14),
             Constraint::Length(18),
             Constraint::Min(15),
             Constraint::Min(20),
@@ -1978,11 +2276,21 @@ impl App {
 
         let table = Table::new(rows, widths)
             .header(Row::new(vec![
-                "SEV", "TITLE", "CONFIDENCE", "CVE", "AFFECTED", "EVIDENCE", "DESCRIPTION", "PRIO"
+                "SEV",
+                "TITLE",
+                "CONFIDENCE",
+                "CVE",
+                "AFFECTED",
+                "EVIDENCE",
+                "DESCRIPTION",
+                "PRIO",
             ]).style(Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)))
             .block(
                 Block::default()
-                    .title(format!(" FINDINGS ({}) ", r.vulns.len()))
+                    .title(format!(
+                        " FINDINGS ({}) — ⚖ = adjudicated by the judge ",
+                        r.vulns.len()
+                    ))
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::DarkGray)),
             )
@@ -1990,6 +2298,281 @@ impl App {
             .column_spacing(1);
 
         f.render_stateful_widget(table, area, table_state);
+    }
+
+    /// The finding adjudication — prosecutor, defender, judge.
+    ///
+    /// The operator has to be able to audit *how* a verdict was reached,
+    /// not only read it. A finding that survived because the judge cited
+    /// recorded evidence and a finding that survived because the engine's
+    /// deterministic gate allowed it are different claims, and the tab
+    /// says which one applies.
+    fn render_adjudication_tab(&self, f: &mut Frame, area: Rect, r: &ReconResults) {
+        let mut lines: Vec<Line> = Vec::new();
+
+        let Some(adj) = &r.adjudication else {
+            lines.push(Line::from(Span::styled(
+                "No adjudication was recorded — this run had no candidate findings, or no model \
+                 was available to argue the case.",
+                Style::default().fg(Color::DarkGray),
+            )));
+            let p = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .title(" FINDING ADJUDICATION ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                )
+                .wrap(Wrap { trim: true });
+            f.render_widget(p, area);
+            return;
+        };
+
+        lines.push(Line::from(vec![
+            Span::styled("Verdict authority: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(&adj.judged_by, Style::default().fg(Color::Cyan)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Outcome: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(&adj.summary, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        ]));
+        lines.push(Line::from(""));
+
+        // Upheld findings.
+        lines.push(Line::from(Span::styled(
+            "UPHELD",
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )));
+        if adj.upheld.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (none)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        for j in &adj.upheld {
+            let colour = confidence_color(&j.confidence);
+            lines.push(Line::from(vec![
+                Span::styled("  ⚖ ", Style::default().fg(Color::Cyan)),
+                Span::styled(&j.finding, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" [{}]", j.confidence),
+                    Style::default().fg(colour).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("      {}", j.rationale),
+                Style::default().fg(Color::Gray),
+            )));
+            // The judge's citations are shown so the operator can check
+            // them rather than take the verdict on trust. A judgement with
+            // no citation was decided by the engine's evidence gate.
+            if j.evidence.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "      decided by: engine evidence gate (no model citation)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                for e in &j.evidence {
+                    lines.push(Line::from(Span::styled(
+                        format!("      cited: {}", e),
+                        Style::default().fg(Color::Cyan),
+                    )));
+                }
+            }
+            if let Some(who) = j.attributed_to.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    format!("      established by: {}", who),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+
+        // Rejected findings.
+        lines.push(Line::from(Span::styled(
+            "REJECTED",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+        if adj.rejected.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (none)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        for j in &adj.rejected {
+            lines.push(Line::from(vec![
+                Span::styled("  ✖ ", Style::default().fg(Color::Red)),
+                Span::styled(&j.title, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!(" [{} claimed]", j.original_confidence),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("      {}", j.reason),
+                Style::default().fg(Color::Gray),
+            )));
+            if !j.prosecution.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("      prosecution: {}", j.prosecution),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            if !j.defence.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("      defence:     {}", j.defence),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+
+        // Candidates the register held but the exchange did not mention
+        // are still shown: a candidate that was silently dropped is
+        // exactly the kind of inaccuracy this gate exists to prevent.
+        //
+        // The comparison is **count-based per title**, because two probes
+        // can legitimately produce findings with the same title. Matching
+        // on the title alone would see one upheld judgement with that
+        // title and conclude that both copies were reviewed, hiding the
+        // one that was never argued.
+        let mut register_counts: HashMap<&str, usize> = HashMap::new();
+        for v in &r.vulns {
+            *register_counts.entry(v.title.as_str()).or_insert(0) += 1;
+        }
+        let mut judged_counts: HashMap<&str, usize> = HashMap::new();
+        for j in &adj.upheld {
+            *judged_counts.entry(j.finding.as_str()).or_insert(0) += 1;
+        }
+        for j in &adj.rejected {
+            // A rejected candidate was argued and thrown out, so it counts
+            // as reviewed for the purpose of this list.
+            *judged_counts.entry(j.title.as_str()).or_insert(0) += 1;
+        }
+        let unmentioned: Vec<&crate::types::VulnFinding> = r
+            .vulns
+            .iter()
+            .filter(|v| {
+                let judged = judged_counts.get(v.title.as_str()).copied().unwrap_or(0);
+                let held = register_counts.get(v.title.as_str()).copied().unwrap_or(0);
+                judged < held
+            })
+            .collect();
+        if !unmentioned.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "NOT REVIEWED",
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )));
+            for v in unmentioned {
+                lines.push(Line::from(Span::styled(
+                    format!("  • {} [{}]", v.title, v.confidence),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
+
+        let p = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" FINDING ADJUDICATION — PROSECUTOR · DEFENDER · JUDGE ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: true });
+        f.render_widget(p, area);
+    }
+
+    /// The specialist sub-agents the planner spawned.
+    fn render_subagents_tab(&self, f: &mut Frame, area: Rect, r: &ReconResults) {
+        let mut lines: Vec<Line> = Vec::new();
+
+        if r.subagents.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "No sub-agents were created in this engagement — the planner kept every question \
+                 in the main context.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+
+        for run in &r.subagents {
+            let status_colour = match run.status {
+                crate::subagent::SubAgentStatus::Completed => Color::Green,
+                crate::subagent::SubAgentStatus::Running => Color::Cyan,
+                crate::subagent::SubAgentStatus::Planned => Color::Blue,
+                crate::subagent::SubAgentStatus::Failed => Color::Yellow,
+                crate::subagent::SubAgentStatus::Rejected => Color::Red,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("🤖 {} ", run.name),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}]", run.status.label()),
+                    Style::default().fg(status_colour).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if !run.role.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("   Role: {}", run.role),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            if !run.objective.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("   Objective: {}", run.objective),
+                    Style::default().fg(Color::White),
+                )));
+            }
+            if !run.actions_allowed.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("   Vocabulary: {}", run.actions_allowed.join(", ")),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            for step in &run.steps {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("   {}. ", step.order), Style::default().fg(Color::Yellow)),
+                    Span::styled(&step.action, Style::default().fg(Color::White)),
+                    Span::styled(format!(" — {}", step.rationale), Style::default().fg(Color::DarkGray)),
+                ]));
+                if !step.outcome.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("      outcome: {}", step.outcome),
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
+                if !step.findings.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("      findings: {}", step.findings.join(", ")),
+                        Style::default().fg(Color::Green),
+                    )));
+                }
+            }
+            if !run.findings.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("   Established: {}", run.findings.join(", ")),
+                    Style::default().fg(Color::Green),
+                )));
+            }
+            if !run.note.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("   Note: {}", run.note),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+
+        let p = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" SUB-AGENTS (SPECIALIST WORKERS) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: true });
+        f.render_widget(p, area);
     }
 
     fn render_attack_paths_tab(&self, f: &mut Frame, area: Rect, r: &ReconResults) {
@@ -2176,36 +2759,75 @@ impl App {
 }
 
 /// Red-team module definitions for the mode select screen.
+///
+/// Each entry says three things, because the operator has to be able to
+/// tell *what a module does* from *what it proves* from *whether it
+/// exploits*:
+///
+/// * `desc` — the one-line summary shown in the list;
+/// * `probes` — what the module actually sends (the mechanism);
+/// * `proves` — what evidence the module produces when it finds
+///   something (the finding's proof basis).
+///
+/// Every one of these modules is an **existence proof**: it sends a
+/// bounded, read-only probe and compares the result against a baseline.
+/// None of them delivers the payload — payload delivery stays in the
+/// separate exploitation-recommendations output, where the operator
+/// decides whether to act on it.
 const REDTEAM_MODULES: &[RedTeamModule] = &[
     RedTeamModule {
         id: "full",
         name: "Full Red-Team Suite",
         desc: "SQLi + XSS + Access Control + Enumeration + Server-Side Injection",
+        probes: "Runs every differential probe set below, one bounded request per candidate \
+                 surface, each compared against an unmodified baseline.",
+        proves: "Which of the five risk classes actually differ from the baseline on this \
+                 target — and, for the ones that do, the exact request/response pair.",
     },
     RedTeamModule {
         id: "sqli",
         name: "SQL Injection",
         desc: "Error/boolean/union/time-based differential validation",
+        probes: "Paired requests per parameter: one unmodified control, one benign variant \
+                 (boolean flip, UNION column count, error trigger, time delay).",
+        proves: "A response that measurably differs from its own baseline — and the measured \
+                 difference (bytes, status, latency, marker echo).",
     },
     RedTeamModule {
         id: "xss",
         name: "Cross-Site Scripting",
         desc: "Reflected, stored (round-trip), DOM source→sink analysis",
+        probes: "A unique marker is injected and then looked for in the response body, in a \
+                 stored round-trip, and in the DOM's source→sink flow.",
+        proves: "The marker appearing unescaped in a response the target actually served — \
+                 with the reflected location quoted.",
     },
     RedTeamModule {
         id: "access_control",
         name: "Broken Access Control / IDOR",
         desc: "Unauth object access, IDOR substitution, method-level authz, path bypass, CORS",
+        probes: "One request per object with an identifier that belongs to a different \
+                 principal, plus method/path/CORS variations against the same endpoint.",
+        proves: "A resource returned to an identity that should not have received it — the \
+                 substituted identifier and the returned object quoted.",
     },
     RedTeamModule {
         id: "enumeration",
         name: "Enumeration",
         desc: "Parameter inventory, hidden params, sensitive files, bounded user enum",
+        probes: "A bounded request set against the discovered parameter space and the \
+                 conventional sensitive-file paths.",
+        proves: "Which parameters, paths and identifiers the target actually exposes — and, \
+                 where it exceeds its own baseline, by how much.",
     },
     RedTeamModule {
         id: "injection",
         name: "Server-Side Injection",
         desc: "SSTI markers, SSRF loopback differential, command injection, CRLF, open redirect",
+        probes: "Paired probes per class: template marker, loopback-only URL, benign command \
+                 echo, header split, redirect target swap — each against a baseline.",
+        proves: "The class-specific differential: the rendered template, the loopback \
+                 response, the echoed command output, the injected header, the swapped target.",
     },
 ];
 
@@ -2213,6 +2835,25 @@ struct RedTeamModule {
     id: &'static str,
     name: &'static str,
     desc: &'static str,
+    /// What the module sends.
+    probes: &'static str,
+    /// What evidence the module produces when it finds something.
+    proves: &'static str,
+}
+
+/// The colour a confidence label is rendered in.
+///
+/// The ladder is the engine's own (doctrine §5): CONFIRMED is the
+/// strongest claim and therefore the most alarming, UNCONFIRMED is the
+/// weakest and the least alarming. Getting this backwards would make
+/// the terminal shout about a lead and whisper about a proven issue.
+fn confidence_color(label: &str) -> Color {
+    match label.trim().to_ascii_uppercase().as_str() {
+        "CONFIRMED" => Color::Red,
+        "LIKELY" => Color::LightRed,
+        "POSSIBLE" => Color::Yellow,
+        _ => Color::DarkGray,
+    }
 }
 
 /// Helper to center a rect.
