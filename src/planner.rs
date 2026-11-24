@@ -217,20 +217,22 @@ impl PlanStore {
     /// Merge a planner round into the plan.
     ///
     /// New steps are appended; steps the model reports as already satisfied
-    /// are marked complete; steps that map onto an existing open step are
+    /// are marked complete; steps that describe work already on the plan are
     /// not duplicated. The round's narrative is recorded verbatim so the
     /// report can show what the model was thinking.
+    ///
+    /// Completion is reconciled **after** the new steps are present. The old
+    /// order applied `completed_ids` only to steps that already existed, so
+    /// a model that declared a newly proposed step complete in the same
+    /// round was ignored. Equivalent-content deduplication also used to
+    /// consider only open steps: a completed step could therefore be added
+    /// again on the next round and become pending work all over again.
     pub fn merge_round(
         &mut self,
         round: PlanRound,
         new_steps: Vec<PlanStep>,
         completed_ids: &[String],
     ) {
-        for id in completed_ids {
-            if let Some(step) = self.steps.iter_mut().find(|s| &s.id == id) {
-                step.status = StepStatus::Completed;
-            }
-        }
         for mut step in new_steps {
             // A step that is already on the list is *the same step* — the
             // model restates its plan every round, so the same text comes
@@ -240,12 +242,12 @@ impl PlanStore {
             // wording of the step scores higher on a different primitive
             // when the round is re-merged. A plan whose steps change their
             // meaning between rounds is not a plan.
+            //
+            // Completed steps participate in this lookup too. Their status
+            // is evidence that the work is finished; treating an equivalent
+            // restatement as fresh work resurrects a completed route.
             if let Some(existing) = self.steps.iter_mut().find(|existing| {
-                existing.is_open()
-                    && existing
-                        .content
-                        .trim()
-                        .eq_ignore_ascii_case(step.content.trim())
+                equivalent_content(&existing.content, &step.content)
             }) {
                 if existing.action.is_none() && step.action.is_some() {
                     existing.action = step.action.take();
@@ -255,12 +257,164 @@ impl PlanStore {
                 }
                 continue;
             }
-            if step.id.is_empty() {
+
+            // A round-local identifier can collide with an identifier minted
+            // by an earlier round. Reusing it would make a later
+            // `completed` declaration ambiguous, so only a genuinely new id
+            // is accepted; collisions receive a fresh plan id.
+            if step.id.is_empty() || self.steps.iter().any(|existing| existing.id == step.id) {
                 step.id = self.mint_id("s");
             }
             self.steps.push(step);
         }
+
+        // Apply the model's completion declaration only after every step is
+        // present. This covers both an existing plan id and a step merged by
+        // this very round.
+        self.complete_ids(completed_ids);
         self.rounds.push(round);
+    }
+
+    /// Merge the exploration intents produced by a planner round.
+    ///
+    /// Intents and steps are two views of the same unit of work: the step
+    /// is the persistent todo, while the intent is the direction that was
+    /// proposed in this particular round. Both therefore need to survive
+    /// the round. Equivalent restatements are folded into the earlier
+    /// intent so a repeated direction cannot create a second open record.
+    ///
+    /// The earlier binding wins. A later restatement may be scored onto a
+    /// different primitive by keyword matching, but changing the meaning
+    /// of work already recorded on the plan would make the plan and the
+    /// execution trace disagree.
+    pub fn merge_intents(&mut self, new_intents: Vec<ExplorationIntent>) {
+        for mut intent in new_intents {
+            if let Some(existing) = self
+                .intents
+                .iter_mut()
+                .find(|existing| equivalent_content(&existing.summary, &intent.summary))
+            {
+                if existing.action.is_none() && intent.action.is_some() {
+                    existing.action = intent.action.take();
+                }
+                if existing.target.is_none() && intent.target.is_some() {
+                    existing.target = intent.target.take();
+                }
+                if existing.why.trim().is_empty() && !intent.why.trim().is_empty() {
+                    existing.why = intent.why;
+                }
+                continue;
+            }
+
+            if intent.id.is_empty() || self.intents.iter().any(|existing| existing.id == intent.id) {
+                intent.id = self.mint_id("i");
+            }
+            self.intents.push(intent);
+        }
+    }
+
+    /// Reconcile plan state with the engine's completed-action ledger.
+    ///
+    /// The plan and the ledger are two views of the same execution history.
+    /// The model may restate a step after its action has already run, or a
+    /// specialist may complete work before the main loop sees the proposal
+    /// that mentioned it. In either case, the step that maps onto the
+    /// completed primitive is complete work — not pending work waiting to
+    /// be run a second time.
+    pub fn reconcile_completed_actions(&mut self, completed_actions: &[String]) {
+        if completed_actions.is_empty() {
+            return;
+        }
+        for step in self.steps.iter_mut() {
+            if step.status == StepStatus::Completed {
+                continue;
+            }
+            if step
+                .action
+                .as_deref()
+                .is_some_and(|action| completed_actions.iter().any(|done| done == action))
+            {
+                step.status = StepStatus::Completed;
+            }
+        }
+        for intent in self.intents.iter_mut() {
+            if intent.status == StepStatus::Completed {
+                continue;
+            }
+            if intent
+                .action
+                .as_deref()
+                .is_some_and(|action| completed_actions.iter().any(|done| done == action))
+            {
+                intent.status = StepStatus::Completed;
+            }
+        }
+    }
+
+    /// Mark the plan steps named by the model as complete.
+    fn complete_ids(&mut self, completed_ids: &[String]) {
+        for id in completed_ids {
+            if let Some(step) = self.steps.iter_mut().find(|step| &step.id == id) {
+                step.status = StepStatus::Completed;
+            }
+            if let Some(intent) = self.intents.iter_mut().find(|intent| &intent.id == id) {
+                intent.status = StepStatus::Completed;
+            }
+        }
+    }
+
+    /// Record why a planner round did not produce useful work.
+    ///
+    /// A rejected round is not deleted: the operator has to see that the
+    /// proposal was refused and why, and the persisted plan has to retain
+    /// the same history. A round record is created when one does not exist
+    /// yet, so a refusal that happened before the round was merged is
+    /// still persisted.
+    ///
+    /// The rejected proposal's **own words are discarded**. The engine
+    /// authored reason replaces the model's summary and directions, so a
+    /// refused direction can never be read back out of the plan as work
+    /// that was planned and merely left undone. The model's words live in
+    /// exactly one place — the ⚠️ rejection message in the operator trace.
+    pub fn reject_round(&mut self, round: usize, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(record) = self.rounds.iter_mut().find(|record| record.round == round) {
+            record.rejected = Some(reason);
+            record.summary.clear();
+            record.intents.clear();
+            record.goal_met = false;
+            record.goal_evidence.clear();
+        } else {
+            self.rounds.push(PlanRound {
+                round,
+                summary: String::new(),
+                goal_met: false,
+                goal_evidence: String::new(),
+                intents: Vec::new(),
+                rejected: Some(reason),
+            });
+        }
+    }
+
+    /// The rejection reason recorded for a planner round.
+    pub fn round_rejection(&self, round: usize) -> Option<String> {
+        self.rounds
+            .iter()
+            .find(|record| record.round == round)
+            .and_then(|record| record.rejected.clone())
+    }
+
+    /// Strike the goal claim from a round.
+    ///
+    /// The engine refuses a goal claim that names nothing it recorded. The
+    /// round itself still produced work, so it is not *rejected* — but the
+    /// plan must not carry a goal claim the engagement never made, and the
+    /// report must not print one as if the model had earned it.
+    pub fn strike_goal_claim(&mut self, round: usize) {
+        if let Some(record) = self.rounds.iter_mut().find(|record| record.round == round) {
+            record.goal_met = false;
+            record.goal_evidence.clear();
+        }
     }
 
     /// The next step to dispatch, honouring serial-chain dependencies.
@@ -354,10 +508,26 @@ impl PlanStore {
     }
 
     /// Mint a fresh identifier.
+    /// Mint an identifier that is guaranteed not to collide.
+    ///
+    /// The counter alone is not enough: the merge path mints an id when
+    /// the incoming one collides, and a counter that starts at 1 hands
+    /// back `s1` — which is exactly the id that was already taken. The
+    /// result was a plan carrying the same id on several steps, so the
+    /// model's `completed: ["s3"]` declaration could complete the wrong
+    /// step, and the report showed the operator a list of steps whose
+    /// identifiers meant nothing. The loop makes uniqueness structural
+    /// rather than a property the caller has to check.
     fn mint_id(&mut self, prefix: &str) -> String {
-        let id = format!("{}{}", prefix, self.next_id);
-        self.next_id += 1;
-        id
+        loop {
+            let id = format!("{}{}", prefix, self.next_id);
+            self.next_id += 1;
+            let taken = self.steps.iter().any(|s| s.id == id)
+                || self.intents.iter().any(|i| i.id == id);
+            if !taken {
+                return id;
+            }
+        }
     }
 }
 
@@ -861,12 +1031,21 @@ pub fn named_action_in_text(text: &str) -> Option<&'static str> {
             // `finish — …`). "finish the enumeration" is a *sentence*,
             // and reading it as a request to end the engagement would
             // truncate the assessment on an innocent phrase.
+            //
+            // A **chain marker** is the third way a primitive is named:
+            // "enumeration step 1 of 3" is how a serial chain is written
+            // down, and it is a primitive reference — the word *step*
+            // after the name is a position, not prose. Without this, the
+            // step sat on the plan with no action bound to it, and the
+            // engine could not dispatch the very chain the model had
+            // carefully laid out.
             let strong = spec.name.contains('_')
                 || rest.is_empty()
                 || rest.starts_with(':')
                 || rest.starts_with('—')
                 || rest.starts_with('-')
-                || rest.starts_with('=');
+                || rest.starts_with('=')
+                || starts_with_chain_marker(rest);
             if strong {
                 return Some(spec.name);
             }
@@ -890,6 +1069,26 @@ pub fn named_action_in_text(text: &str) -> Option<&'static str> {
         }
     }
     best
+}
+
+/// Whether the text after a primitive name opens with a **chain marker**.
+///
+/// A serial chain is written as *"enumeration step 1 of 3"*, *"xss_testing
+/// stage 2"* or *"sqli_testing phase 1"*. The marker says *where in the
+/// chain this step sits*, which is not prose — it is the model naming the
+/// primitive and its position. The marker must be followed by a number, so
+/// "step by step" and "phase of the engagement" do not qualify.
+fn starts_with_chain_marker(rest: &str) -> bool {
+    let lower = rest.to_ascii_lowercase();
+    for marker in ["step", "stage", "phase"] {
+        if let Some(after) = lower.strip_prefix(marker) {
+            let after = after.trim_start();
+            if after.starts_with(|c: char| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `needle` appears in `haystack` as a whole word.
@@ -1257,6 +1456,59 @@ fn significant_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Words that carry no direction, dropped before two pieces of free text
+/// are compared.
+const CONTENT_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "was", "were", "has", "have", "had", "its",
+    "from", "into", "onto", "over", "under", "via", "per", "are", "but", "not", "all", "any",
+    "can", "did", "does", "done", "found", "just", "now", "one", "our", "out", "run", "see",
+    "you", "your", "then", "than", "too", "very", "will", "would", "should", "could", "may",
+    "might", "must", "also", "more", "most", "some", "such", "only", "own", "same", "other",
+    "next", "new", "old", "use", "using", "used", "make", "made", "get", "got", "let",
+];
+
+/// The meaningful words of a piece of plan text, as a set.
+///
+/// Splitting on non-alphanumerics means a URL, a path and a payload marker
+/// all reduce to their component words, so `"/search"` and `"search"` are
+/// the same direction.
+fn normalise_content(text: &str) -> std::collections::BTreeSet<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .filter(|t| !CONTENT_STOPWORDS.contains(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Whether two pieces of free text describe the same unit of work.
+///
+/// The model restates its plan in its own words every round, so exact
+/// string equality is too strict: *"probe /search for SQL injection"* and
+/// *"probe /search for SQL injection behaviour"* are the same step, and
+/// treating them as two steps made the plan grow with every round while
+/// the earlier binding was silently replaced.
+///
+/// The comparison is deliberately conservative. Two texts match when their
+/// significant words are identical, or when one side's words are a subset
+/// of the other's — that is, one restatement carries strictly more detail
+/// than the other and adds no new direction. A text with fewer than two
+/// significant words never matches anything, because a single common word
+/// ("probe") is not a direction.
+fn equivalent_content(a: &str, b: &str) -> bool {
+    let ta = normalise_content(a);
+    let tb = normalise_content(b);
+
+    if ta.len() < 2 || tb.len() < 2 {
+        return false;
+    }
+    if ta == tb {
+        return true;
+    }
+    // One side is the other plus (or minus) detail.
+    ta.iter().all(|w| tb.contains(w)) || tb.iter().all(|w| ta.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,6 +1523,144 @@ mod tests {
             "cve_mapping".into(),
             "finish".into(),
         ]
+    }
+
+    // -----------------------------------------------------------------
+    // equivalent_content — the plan's "is this the same step?" test
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn a_reworded_step_is_the_same_step() {
+        assert!(equivalent_content(
+            "probe /search for SQL injection",
+            "Probe the /search endpoint for SQL injection behaviour"
+        ));
+    }
+
+    #[test]
+    fn a_step_with_more_detail_is_the_same_step() {
+        assert!(equivalent_content(
+            "probe /search for SQL injection",
+            "probe /search for SQL injection behaviour and try a boolean payload"
+        ));
+    }
+
+    #[test]
+    fn a_different_direction_is_not_the_same_step() {
+        assert!(!equivalent_content(
+            "probe /search for SQL injection",
+            "enumerate /admin for user accounts"
+        ));
+    }
+
+    #[test]
+    fn a_single_shared_word_is_not_a_direction() {
+        // "probe" alone must never merge two unrelated steps.
+        assert!(!equivalent_content("probe", "probe the login form"));
+        assert!(!equivalent_content("", "probe the login form"));
+    }
+
+    /// The plan must not grow a second copy of a step the model restated,
+    /// and the earlier binding must survive the restatement.
+    #[test]
+    fn a_restated_step_keeps_its_earlier_binding() {
+        let mut plan = PlanStore::new(EngagementGoal::new("find weaknesses"));
+        let first = PlanStep {
+            id: "s1".into(),
+            content: "probe /search for SQL injection".into(),
+            action: Some("sqli_testing".into()),
+            why: "the search parameter is the entry point".into(),
+            chain: None,
+            step: 0,
+            status: StepStatus::Pending,
+        };
+        let round = PlanRound {
+            round: 1,
+            summary: "first".into(),
+            goal_met: false,
+            goal_evidence: String::new(),
+            intents: vec![],
+            rejected: None,
+        };
+        plan.merge_round(round, vec![first], &[]);
+
+        let second = PlanStep {
+            id: "s1".into(),
+            content: "Probe the /search endpoint for SQL injection behaviour".into(),
+            action: Some("web_dir_enum".into()),
+            why: String::new(),
+            chain: None,
+            step: 0,
+            status: StepStatus::Pending,
+        };
+        let round2 = PlanRound {
+            round: 2,
+            summary: "second".into(),
+            goal_met: false,
+            goal_evidence: String::new(),
+            intents: vec![],
+            rejected: None,
+        };
+        plan.merge_round(round2, vec![second], &[]);
+
+        assert_eq!(plan.steps.len(), 1, "the restatement must not add a step");
+        assert_eq!(
+            plan.steps[0].action.as_deref(),
+            Some("sqli_testing"),
+            "the earlier binding must survive the restatement"
+        );
+    }
+
+    /// A completed step must not be resurrected as pending work by a
+    /// restatement on a later round.
+    #[test]
+    fn a_restatement_does_not_resurrect_completed_work() {
+        let mut plan = PlanStore::new(EngagementGoal::new("find weaknesses"));
+        let step = PlanStep {
+            id: "s1".into(),
+            content: "probe /search for SQL injection".into(),
+            action: Some("sqli_testing".into()),
+            why: String::new(),
+            chain: None,
+            step: 0,
+            status: StepStatus::Pending,
+        };
+        let round = PlanRound {
+            round: 1,
+            summary: "first".into(),
+            goal_met: false,
+            goal_evidence: String::new(),
+            intents: vec![],
+            rejected: None,
+        };
+        plan.merge_round(round, vec![step], &["s1".into()]);
+        assert_eq!(plan.steps[0].status, StepStatus::Completed);
+
+        let again = PlanStep {
+            id: "s2".into(),
+            content: "probe /search for SQL injection again".into(),
+            action: Some("sqli_testing".into()),
+            why: String::new(),
+            chain: None,
+            step: 0,
+            status: StepStatus::Pending,
+        };
+        let round2 = PlanRound {
+            round: 2,
+            summary: "second".into(),
+            goal_met: false,
+            goal_evidence: String::new(),
+            intents: vec![],
+            rejected: None,
+        };
+        plan.merge_round(round2, vec![again], &[]);
+
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(
+            plan.steps[0].status,
+            StepStatus::Completed,
+            "completed work must stay completed"
+        );
     }
 
     /// The planner must be able to understand a direction that never names
@@ -1661,5 +2051,186 @@ mod tests {
             Some("redteam_full"),
             "a re-merged step must keep the binding it was given"
         );
+    }
+
+    /// A rejected round must be **visible** in the persisted plan.
+    ///
+    /// The operator has to be able to see that the planner asked for
+    /// something and was refused. A rejection that only existed in a log
+    /// line was gone by the time the report was written, and the plan
+    /// looked like a complete record of what the planner tried.
+    #[test]
+    fn a_rejected_round_is_recorded_with_its_reason() {
+        let mut plan = PlanStore::new(EngagementGoal::new("test"));
+        plan.reject_round(1, "'sqli_testing' is not executable against this target right now");
+        assert_eq!(plan.round_count(), 1, "a rejection is still a round");
+        assert_eq!(
+            plan.round_rejection(1).as_deref(),
+            Some("'sqli_testing' is not executable against this target right now")
+        );
+    }
+
+    /// A rejected round must not carry the model's own words.
+    ///
+    /// The refused proposal's summary and directions live in exactly one
+    /// place — the ⚠️ rejection message in the operator trace. If they
+    /// also survived on the plan, the report would print a direction the
+    /// engine never carried out as if it were part of the plan.
+    #[test]
+    fn a_rejected_round_drops_the_models_own_words() {
+        let mut plan = PlanStore::new(EngagementGoal::new("test"));
+        plan.merge_round(
+            PlanRound {
+                round: 1,
+                summary: "I will drive the injection route deeper".into(),
+                goal_met: false,
+                goal_evidence: String::new(),
+                intents: vec!["probe the admin surface".into()],
+                rejected: None,
+            },
+            vec![],
+            &[],
+        );
+        plan.reject_round(1, "the direction could not be bound");
+        let round = plan.rounds.last().expect("the round is still there");
+        assert!(round.summary.is_empty(), "the rejected summary must be dropped");
+        assert!(round.intents.is_empty(), "the rejected directions must be dropped");
+        assert!(round.rejected.is_some(), "the reason must be kept");
+    }
+
+    /// Reconciliation keeps the plan in step with the action ledger.
+    ///
+    /// The plan and the ledger are two views of the same execution
+    /// history. A step whose primitive has already run is finished work —
+    /// even when the model restates it in a later round. Without this,
+    /// doctrine §7 was enforced only on the dispatch path and the plan
+    /// kept re-opening completed work.
+    #[test]
+    fn reconciliation_completes_a_step_whose_action_already_ran() {
+        let mut plan = PlanStore::new(EngagementGoal::new("test"));
+        plan.merge_round(
+            PlanRound {
+                round: 1,
+                summary: String::new(),
+                goal_met: false,
+                goal_evidence: String::new(),
+                intents: vec![],
+                rejected: None,
+            },
+            vec![PlanStep {
+                id: "s1".into(),
+                content: "run the SQL injection suite".into(),
+                status: StepStatus::Pending,
+                chain: None,
+                step: 1,
+                action: Some("sqli_testing".into()),
+                why: String::new(),
+            }],
+            &[],
+        );
+        assert_eq!(plan.steps[0].status, StepStatus::Pending);
+        plan.reconcile_completed_actions(&["port_scan".to_string(), "sqli_testing".to_string()]);
+        assert_eq!(
+            plan.steps[0].status,
+            StepStatus::Completed,
+            "a step whose primitive already ran is finished work"
+        );
+    }
+
+    /// A goal claim the engine refused must not survive on the plan.
+    ///
+    /// The round still ran — only the claim was wrong — so the round is
+    /// not *rejected*. But the plan must not carry a goal the engagement
+    /// never asserted, and the report must not print one as if the model
+    /// had earned it.
+    #[test]
+    fn a_refused_goal_claim_is_struck_from_the_round() {
+        let mut plan = PlanStore::new(EngagementGoal::new("test"));
+        plan.merge_round(
+            PlanRound {
+                round: 1,
+                summary: "done".into(),
+                goal_met: true,
+                goal_evidence: "a finding that does not exist".into(),
+                intents: vec![],
+                rejected: None,
+            },
+            vec![],
+            &[],
+        );
+        plan.strike_goal_claim(1);
+        let round = plan.rounds.last().expect("the round is still there");
+        assert!(!round.goal_met, "the refused claim must not remain");
+        assert!(round.goal_evidence.is_empty());
+        assert!(round.rejected.is_none(), "the round itself still ran");
+    }
+
+    /// Merged steps must carry **distinct** identifiers.
+    ///
+    /// The merge path mints an id when the incoming one collides, and a
+    /// counter that starts at 1 hands back `s1` — the id that was
+    /// already taken. The plan then carried the same id on several steps,
+    /// so the model's `completed: ["s3"]` declaration could complete the
+    /// wrong step and the report showed identifiers that meant nothing.
+    #[test]
+    fn merged_steps_never_share_an_identifier() {
+        let mut plan = PlanStore::new(EngagementGoal::new("test"));
+        let step = |content: &str| PlanStep {
+            id: "s1".into(),
+            content: content.into(),
+            status: StepStatus::Pending,
+            chain: None,
+            step: 1,
+            action: None,
+            why: String::new(),
+        };
+        // Three rounds, each restating a different step under the same
+        // incoming id — the worst case for the collision path.
+        for (round, content) in [(1, "first"), (2, "second"), (3, "third")] {
+            plan.merge_round(
+                PlanRound {
+                    round,
+                    summary: String::new(),
+                    goal_met: false,
+                    goal_evidence: String::new(),
+                    intents: vec![],
+                    rejected: None,
+                },
+                vec![step(content)],
+                &[],
+            );
+        }
+        let mut ids: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "plan step ids must be unique: {ids:?}");
+    }
+
+    /// A serial-chain label names the primitive it belongs to.
+    ///
+    /// *"enumeration step 1 of 3"* is how a chain is written down. The
+    /// step used to sit on the plan with no action bound to it, so the
+    /// engine could not dispatch the very chain the model had laid out.
+    #[test]
+    fn a_chain_label_names_its_primitive() {
+        assert_eq!(
+            named_action_in_text("enumeration step 1 of 3"),
+            Some("enumeration")
+        );
+        assert_eq!(
+            named_action_in_text("sqli_testing stage 2"),
+            Some("sqli_testing")
+        );
+    }
+
+    /// The chain marker must not turn ordinary prose into a primitive.
+    ///
+    /// *"finish step by step"* must not end the engagement, and *"the
+    /// phase of the assessment"* must not bind to anything.
+    #[test]
+    fn a_chain_marker_needs_a_number() {
+        assert_eq!(named_action_in_text("finish step by step"), None);
+        assert_eq!(named_action_in_text("the phase of the assessment"), None);
     }
 }

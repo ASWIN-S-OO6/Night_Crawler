@@ -190,6 +190,19 @@ async fn hidden_parameter_fuzzing(ctx: &RedTeamContext, discovered: &Discovered)
 // ---------------------------------------------------------------------------
 
 /// Check for publicly reachable sensitive files.
+///
+/// The probe is a **differential**, not a status-code check. A web server
+/// that answers every path with HTTP 200 and a branded catch-all page —
+/// which is what most CDNs and single-page-application hosts do — would
+/// otherwise make every one of the eighteen sensitive paths look like an
+/// exposed file. The live run that motivated this showed `.git/HEAD`,
+/// `.git/config`, `.env` and ten other paths all returning HTTP 200 with
+/// a byte-identical 1731-byte body: the site's own home page.
+///
+/// So each root is fetched once as a baseline, and a path only counts as
+/// exposed when its response **differs** from that baseline. The
+/// baseline is quoted in the evidence so the operator can verify the
+/// comparison themselves.
 async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) -> Vec<RedTeamTest> {
     let mut findings = Vec::new();
     let mut roots: Vec<String> = ctx.bases.clone();
@@ -200,16 +213,35 @@ async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) ->
         if !ctx.budget_left() {
             break;
         }
+
+        // The baseline is the unmodified root. Everything the probe sees
+        // is compared against it.
+        let Some(base) = super::sqli::request(ctx, &root).await else { continue };
+
         let mut exposed: Vec<(String, u16, usize)> = Vec::new();
+        let mut catch_all: Vec<String> = Vec::new();
         for file in SENSITIVE_FILES {
             if !ctx.budget_left() {
                 break;
             }
             let url = format!("{}/{}", root.trim_end_matches('/'), file);
             let Some(resp) = super::sqli::request(ctx, &url).await else { continue };
-            if resp.status == 200 && resp.body_len > 0 && !is_soft_404(&resp.body) {
-                exposed.push((url.clone(), resp.status, resp.body_len));
+            if resp.status != 200 || resp.body_len == 0 {
+                continue;
             }
+            // The server answered 200 with the *same page* it serves for
+            // everything else — a catch-all, not a file.
+            if same_document(&resp.body, &base.body) {
+                catch_all.push(file.to_string());
+                continue;
+            }
+            // A body that still reads as a "not found" page is a soft 404
+            // even when the server answered 200.
+            if is_soft_404(&resp.body) {
+                catch_all.push(file.to_string());
+                continue;
+            }
+            exposed.push((url.clone(), resp.status, resp.body_len));
         }
         if exposed.is_empty() {
             continue;
@@ -219,6 +251,18 @@ async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) ->
             .map(|(u, s, l)| format!("{} (HTTP {}, {} bytes)", u, s, l))
             .collect::<Vec<_>>()
             .join(", ");
+        let baseline_note = format!(
+            "baseline GET {} -> HTTP {} ({} bytes); exposed paths return a different body",
+            root, base.status, base.body_len
+        );
+        let suppressed_note = if catch_all.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " — {} path(s) answered HTTP 200 with a body identical to the baseline and were treated as a catch-all page, not an exposed file",
+                catch_all.len()
+            )
+        };
         findings.push(RedTeamTest {
             category: redteam_cat::ENUMERATION.to_string(),
             technique: "sensitive file / source-control exposure".into(),
@@ -227,8 +271,8 @@ async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) ->
             payload: "n/a — file probe".into(),
             severity: Severity::Critical,
             confidence: "CONFIRMED".into(),
-            evidence: format!("publicly reachable: {}", list),
-            description: "Files that should never be served publicly are directly downloadable. Source-control metadata exposes the complete repository history, configuration backups expose database credentials, and repository/backup archives frequently contain production secrets. This is a direct path to code execution and data theft.".into(),
+            evidence: format!("publicly reachable: {}. {}{}", list, baseline_note, suppressed_note),
+            description: "Files that should never be served publicly are directly downloadable and their contents differ from the site's baseline response. Source-control metadata exposes the complete repository history, configuration backups expose database credentials, and repository/backup archives frequently contain production secrets. This is a direct path to code execution and data theft.".into(),
             remediation: "Remove these files from the web root, deny access at the web-server level (`/.git`, `/.env`, `*.bak`, `*.sql`, `*.zip`), rotate any credential that was exposed, and add `.gitignore`/deployment exclusions.".into(),
             mitre: Some("T1213".into()),
             cwe: Some("CWE-538".into()),
@@ -236,6 +280,25 @@ async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) ->
         });
     }
     findings
+}
+
+/// True when two response bodies are the same page.
+///
+/// Exact equality is the primary test. The length-plus-prefix comparison
+/// catches the common case where the server injects a per-request token
+/// (a CSRF nonce, a request id, a cache-buster) into an otherwise
+/// identical template: the body length may drift by a few bytes while
+/// the page is plainly the same.
+fn same_document(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 8 {
+        return false;
+    }
+    let head = la.min(lb).min(512);
+    a.get(..head) == b.get(..head)
 }
 
 /// Heuristic for a framework's "not found" page.

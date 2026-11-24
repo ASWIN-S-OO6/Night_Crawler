@@ -698,11 +698,11 @@ async fn run_scan_inner(
             .filter(|p| p.product.is_some())
             .map(|p| (p.product.clone().unwrap_or_default(), p.version.clone()))
             .collect();
-        for v in &vulns {
-            if let Some(cve) = &v.cve {
-                products.push((cve.clone(), None));
-            }
-        }
+        // A CVE *identifier* is not a product. The old code pushed the
+        // identifier into the product list, which sent it to the NVD
+        // keyword endpoint — an unverified fuzzy search whose hits could
+        // never be tied to the target. The local fingerprint already
+        // reports that CVE; the keyword search only added noise.
         products.truncate(10);
 
         if products.is_empty() {
@@ -745,7 +745,26 @@ async fn run_scan_inner(
             // Promote NVD product/version matches into the primary findings
             // set so the report's findings table, severity counts, risk score
             // and heatmaps all include the CVEs we actually matched.
+            //
+            // Only a **version-verified** match may become a finding: a CPE
+            // range that covered the product *and* version actually observed
+            // on the target. A keyword-search hit — the NVD fuzzy keyword
+            // endpoint answers with unrelated products, and a mirror search
+            // answers with whatever it felt like — is not a version match at
+            // all. Promoting those produced phantom findings such as
+            // "Cloudflare WARP CVE" on a target that never ran Cloudflare
+            // WARP, with an empty product field and a blank evidence string.
+            //
+            // The unverified hits stay in `results_cves` and are rendered as
+            // *candidate references*, not findings.
             for e in results_cves.iter().filter(|e| e.id != "NVD-UNAVAILABLE").take(20) {
+                if !e.is_version_verified() {
+                    shared.log(format!(
+                        "CVE {} — keyword/mirror match with no observed product+version; kept as a candidate reference, not a finding",
+                        e.id
+                    ));
+                    continue;
+                }
                 if vulns.iter().any(|v| v.cve.as_deref() == Some(e.id.as_str())) {
                     continue; // already reported by local fingerprint matching
                 }
@@ -764,6 +783,7 @@ async fn run_scan_inner(
                     Severity::Medium => 5,
                     _ => 3,
                 };
+                let version_label = e.version.clone().unwrap_or_else(|| "unknown".into());
                 vulns.push(VulnFinding {
                     title: format!(
                         "{} — {}",
@@ -775,8 +795,8 @@ async fn run_scan_inner(
                     cve: Some(e.id.clone()),
                     affected: format!("{} ({})", target.input, e.product),
                     evidence: format!(
-                        "NVD product/version match: {} — CVSS {:.1} ({})",
-                        e.product, e.score, e.severity
+                        "NVD product/version match: {} {} — CVSS {:.1} ({})",
+                        e.product, version_label, e.score, e.severity
                     ),
                     description: e.description.clone(),
                     reference: Some(e.url.clone()),
@@ -784,7 +804,10 @@ async fn run_scan_inner(
                     exploit_sources: e.exploit_sources.clone(),
                     remediation_priority: Some(prio),
                     next_steps: vec![
-                        format!("Review and patch/upgrade {} on the affected service", e.product),
+                        format!(
+                            "Review and patch/upgrade {} {} on the affected service",
+                            e.product, version_label
+                        ),
                         format!(
                             "Validate exploitability of {} against a staging replica before production changes",
                             e.id
@@ -891,6 +914,7 @@ async fn run_scan_inner(
             shared.thinking(true);
             let snap = evidence_snapshot(&ReconResults {
                 meta: Meta {
+                    schema_version: crate::types::RESULTS_SCHEMA_VERSION,
                     tool: "Night Crawler".into(),
                     version: env!("CARGO_PKG_VERSION").into(),
                     target_input: target.input.clone(),
@@ -1381,8 +1405,14 @@ async fn run_scan_inner(
             let suite_results = modules::redteam::run_suite(&ctx, suite).await;
 
             // Promote every red-team test into the primary findings list
-            // and the live finding feed.
+            // and the live finding feed. Hardening notes are observations,
+            // not vulnerabilities (doctrine §13.6): they are recorded in
+            // the red-team results and shown in their own report section,
+            // but they never enter the findings register.
             for t in suite_results.all() {
+                if t.is_hardening_note() {
+                    continue;
+                }
                 let v = t.to_vuln();
                 shared.finding(
                     t.severity,
@@ -1934,6 +1964,28 @@ async fn run_scan_inner(
     );
 
     // ------------------------------------------------------------------
+    // De-duplicate the findings register by root cause.
+    //
+    // Every downstream consumer — the findings table, the severity
+    // counts, the risk score, the ATT&CK heatmap, the remediation
+    // tracker, the attack paths and the exploitation recommendations —
+    // reads from this register. Five ports with the same permissive CORS
+    // policy are one finding with five affected assets, not five
+    // findings, and the report has to say so before those consumers
+    // compute anything.
+    {
+        let before = vulns.len();
+        crate::types::dedupe_findings(&mut vulns);
+        if before != vulns.len() {
+            shared.log(format!(
+                "findings register de-duplicated: {} entries collapsed to {} root causes",
+                before,
+                vulns.len()
+            ));
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Phase 20 (NEW): Attack Path Generation
     // ------------------------------------------------------------------
     let mut attack_paths: Vec<AttackPath> = Vec::new();
@@ -2363,6 +2415,7 @@ fn assemble_results(    cve_refs: &[DorkResult],
     let duration = started.elapsed().as_secs();
     ReconResults {
         meta: Meta {
+            schema_version: crate::types::RESULTS_SCHEMA_VERSION,
             tool: "Night Crawler".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             target_input: target.input.clone(),

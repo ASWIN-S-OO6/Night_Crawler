@@ -236,6 +236,15 @@ struct MergeOutcome {
     /// The proposed direction is `finish`, but a CRITICAL/HIGH coverage gap
     /// is still open — the engagement is not over yet (doctrine §9).
     premature_finish: Option<String>,
+    /// The round named no executable work at all.
+    ///
+    /// A planner round that proposes nothing is not a plan — it is a turn
+    /// that produced no work. The engine does not silently substitute a
+    /// primitive of its own for it: the model is re-prompted with the
+    /// reason, exactly as it is for a repeated action. Only a model that
+    /// keeps proposing empty rounds hands the next move to the
+    /// deterministic planner (doctrine §18.3).
+    empty: Option<String>,
 }
 
 /// Advanced finding types for enhanced recon
@@ -594,6 +603,25 @@ impl RecursiveAgent {
 
         self.shared.thinking(false);
         self.shared.log(format!("🤖 Recursive Agent complete: {}", self.state.completion_reason));
+
+        // De-duplicate the findings register by root cause before the
+        // adversarial gate runs.
+        //
+        // Five ports with the same permissive CORS policy are one finding
+        // with five affected assets, not five findings. The gate, the
+        // attack paths, the risk score and the report all read from this
+        // register, so the collapse has to happen before they do.
+        {
+            let before = self.vulns.len();
+            crate::types::dedupe_findings(&mut self.vulns);
+            if before != self.vulns.len() {
+                self.shared.log(format!(
+                    "findings register de-duplicated: {} entries collapsed to {} root causes",
+                    before,
+                    self.vulns.len()
+                ));
+            }
+        }
 
         // The adversarial gate (doctrine §13.5): before anything is
         // reported as a vulnerability, it is argued down. The three roles
@@ -958,6 +986,11 @@ impl RecursiveAgent {
             // rejection message and for the plan, which the report shows.
             let round_summary = proposal.summary.trim().to_string();
 
+            // A goal claim the engine refused must not survive into the
+            // plan as a claim the engagement made. The flag is applied
+            // after the round is merged.
+            let mut goal_claim_refused = false;
+
             // A goal claim is honoured only when it names something the
             // engine actually recorded (ARTEX's `prove_goal`) **and** no
             // CRITICAL/HIGH coverage gap is still open (doctrine §9).
@@ -1001,6 +1034,7 @@ impl RecursiveAgent {
                     (Some(_), Some(reason)) => {
                         // The proof is real but the engagement is not over.
                         rejected.push(reason.clone());
+                        self.plan.reject_round(round_no, reason.clone());
                         self.shared.log(format!(
                             "⚠️ Goal proof accepted but the engagement is not complete ({}); \
                              asking the planner to close the open gaps first",
@@ -1016,6 +1050,7 @@ impl RecursiveAgent {
                         continue;
                     }
                     (None, _) => {
+                        goal_claim_refused = true;
                         self.shared.log(
                             "⚠️ Goal proof rejected — the claim names nothing the engine recorded. \
                              Continuing the engagement.",
@@ -1049,8 +1084,32 @@ impl RecursiveAgent {
 
             // Merge the round into the persistent plan and work out which
             // step to dispatch.
+            //
+            // Before the merge, the plan is reconciled against the engine's
+            // completed-action ledger. The plan and the ledger are two
+            // views of the same execution history: a step whose primitive
+            // has already run is finished work, even when the model
+            // restates it in a later round. Without this reconciliation
+            // the plan kept re-opening work that was already done, and
+            // doctrine §7 was enforced only on the dispatch path.
+            let completed_actions: Vec<String> = self
+                .state
+                .action_history
+                .iter()
+                .map(|a| a.action_type.clone())
+                .collect();
+            self.plan.reconcile_completed_actions(&completed_actions);
+
             let available = self.get_available_actions();
             let merge = self.merge_proposal(&proposal, &available, round_no);
+
+            // A goal claim the engine refused is struck from the plan.
+            // The round still ran — only the claim was wrong — so the
+            // round is *not* marked rejected; it simply no longer records
+            // a goal the engagement never asserted.
+            if goal_claim_refused {
+                self.plan.strike_goal_claim(round_no);
+            }
 
             // A direction the engine cannot bind to an executable primitive
             // is rejected and re-prompted: the planner is expected to
@@ -1091,10 +1150,16 @@ impl RecursiveAgent {
                     .map(|r| ("unexecutable", r))
                     .or_else(|| merge.repeated.as_deref().map(|r| ("completed", r)))
                     .or_else(|| merge.premature_finish.as_deref().map(|r| ("premature", r)))
+                    .or_else(|| merge.empty.as_deref().map(|r| ("empty", r)))
             };
 
             if let Some((kind, reason)) = rejection {
                 rejected.push(reason.to_string());
+                // The refusal is persisted on the plan. A round that was
+                // refused must not disappear from the history — the
+                // operator has to be able to see that the planner asked
+                // for something and was told why it did not happen.
+                self.plan.reject_round(round_no, reason.to_string());
                 let (message, handover) = match kind {
                     "unexecutable" => (
                         format!(
@@ -1113,6 +1178,15 @@ impl RecursiveAgent {
                         ),
                         "⚠️ AI kept proposing completed actions — handing the next move to the \
                          deterministic planner",
+                    ),
+                    "empty" => (
+                        format!(
+                            "⚠️ AI proposed a round with no executable work ({}); asking the \
+                             planner to name a direction it can carry out",
+                            reason
+                        ),
+                        "⚠️ AI kept proposing rounds with no executable work — handing the next \
+                         move to the deterministic planner",
                     ),
                     _ => (
                         format!(
@@ -1508,12 +1582,23 @@ impl RecursiveAgent {
 
         // 6. Nothing at all was dispatchable. If the planner proposed
         //    directions that merely could not be bound, report that; if it
-        //    proposed nothing, the engine picks.
+        //    proposed nothing, the engine asks for a direction.
         if outcome.unbound.is_none() && outcome.repeated.is_none() && !proposal.intents.is_empty() {
             outcome.unbound = Some(
                 "the proposed directions are all blocked by unfinished chain prerequisites"
                     .to_string(),
             );
+        }
+        if outcome.unbound.is_none()
+            && outcome.repeated.is_none()
+            && outcome.premature_finish.is_none()
+            && proposal.intents.is_empty()
+        {
+            // The round named nothing. This is not a direction the engine
+            // cannot bind — it is the absence of a direction, and the
+            // model has to supply one. The engine does not pick a
+            // primitive on the model's behalf.
+            outcome.empty = Some("the round named no executable action".to_string());
         }
         outcome
     }
@@ -1711,7 +1796,15 @@ impl RecursiveAgent {
         // A red-team suite that was skipped for lack of a web surface is not
         // a completed action — recording it would permanently block the
         // suite from running once recon has found the surface.
-        if !(is_redteam_action && !redteam_ran) {
+        //
+        // `executed` is the single authority on "did this action actually
+        // run?". It gates **both** the action ledger and the plan, because
+        // the two must never disagree: a plan step marked complete for
+        // work that never happened is the plan telling the operator a
+        // lie, and it is exactly the "the agent only logged an intention"
+        // failure this engine must not have.
+        let executed = !(is_redteam_action && !redteam_ran);
+        if executed {
             self.state.action_history.push(AgentAction {
                 step: self.state.depth,
                 action_type: decision.action_type.clone(),
@@ -1748,9 +1841,16 @@ impl RecursiveAgent {
         // A failed action does **not** complete the step — it marks it
         // failed, which leaves the chain's downstream step blocked rather
         // than letting the planner run it without its prerequisite.
-        match &result {
-            Ok(()) => self.plan.complete_action(&decision.action_type),
-            Err(_) => self.plan.fail_action(&decision.action_type),
+        //
+        // A **deferred** action does neither: the work did not run, so the
+        // step stays open and may be dispatched again once the surface it
+        // needs exists. Completing it would make the plan claim work that
+        // never happened.
+        if executed {
+            match &result {
+                Ok(()) => self.plan.complete_action(&decision.action_type),
+                Err(_) => self.plan.fail_action(&decision.action_type),
+            }
         }
 
         result
@@ -2161,18 +2261,23 @@ impl RecursiveAgent {
         let results = crate::modules::redteam::run_suites(&ctx, &selected).await;
 
         // Promote every red-team test into the primary findings list and
-        // the live TUI feed.
+        // the live TUI feed. Hardening notes are observations, not
+        // vulnerabilities (doctrine §13.6): they are recorded in the
+        // red-team results and shown in their own report section, but
+        // they never enter the findings register.
         for t in results.all() {
             let v = t.to_vuln();
-            self.shared.finding(
-                t.severity,
-                &t.category.to_ascii_lowercase().replace(' ', "_"),
-                &format!("{} — {}", t.technique, t.target_url),
-            );
-            if !self.vulns.iter().any(|existing| {
-                existing.title == v.title && existing.affected == v.affected
-            }) {
-                self.vulns.push(v);
+            if !t.is_hardening_note() {
+                self.shared.finding(
+                    t.severity,
+                    &t.category.to_ascii_lowercase().replace(' ', "_"),
+                    &format!("{} — {}", t.technique, t.target_url),
+                );
+                if !self.vulns.iter().any(|existing| {
+                    existing.title == v.title && existing.affected == v.affected
+                }) {
+                    self.vulns.push(v);
+                }
             }
         }
 
@@ -2318,7 +2423,8 @@ impl RecursiveAgent {
             .filter(|p| p.product.is_some())
             .map(|p| (p.product.clone().unwrap(), p.version.clone()))
             .collect();
-        for v in &self.vulns { if let Some(cve) = &v.cve { products.push((cve.clone(), None)); } }
+        // A CVE *identifier* is not a product — see the matching note in
+        // `orchestrator.rs`. The local fingerprint already reports it.
         products.truncate(10);
 
         if !products.is_empty() {
@@ -2333,7 +2439,26 @@ impl RecursiveAgent {
             // Promote NVD product/version matches into the primary findings
             // set so the report's findings table, severity counts, risk score
             // and heatmaps all include the CVEs we actually matched.
+            //
+            // Only a **version-verified** match may become a finding: a CPE
+            // range that covered the product *and* version actually observed
+            // on the target. A keyword-search hit — the NVD fuzzy keyword
+            // endpoint answers with unrelated products, and a mirror search
+            // answers with whatever it felt like — is not a version match at
+            // all. Promoting those produced phantom findings such as
+            // "Cloudflare WARP CVE" on a target that never ran Cloudflare
+            // WARP, with an empty product field and a blank evidence string.
+            //
+            // The unverified hits stay in `self.cves` and are rendered as
+            // *candidate references*, not findings.
             for e in self.cves.iter().filter(|e| e.id != "NVD-UNAVAILABLE").take(20) {
+                if !e.is_version_verified() {
+                    self.shared.log(format!(
+                        "CVE {} — keyword/mirror match with no observed product+version; kept as a candidate reference, not a finding",
+                        e.id
+                    ));
+                    continue;
+                }
                 if self.vulns.iter().any(|v| v.cve.as_deref() == Some(e.id.as_str())) {
                     continue; // already reported by local fingerprint matching
                 }
@@ -2352,6 +2477,7 @@ impl RecursiveAgent {
                     Severity::Medium => 5,
                     _ => 3,
                 };
+                let version_label = e.version.clone().unwrap_or_else(|| "unknown".into());
                 self.vulns.push(VulnFinding {
                     title: format!(
                         "{} — {}",
@@ -2363,8 +2489,8 @@ impl RecursiveAgent {
                     cve: Some(e.id.clone()),
                     affected: format!("{} ({})", self.target.input, e.product),
                     evidence: format!(
-                        "NVD product/version match: {} — CVSS {:.1} ({})",
-                        e.product, e.score, e.severity
+                        "NVD product/version match: {} {} — CVSS {:.1} ({})",
+                        e.product, version_label, e.score, e.severity
                     ),
                     description: e.description.clone(),
                     reference: Some(e.url.clone()),
@@ -2372,7 +2498,10 @@ impl RecursiveAgent {
                     exploit_sources: e.exploit_sources.clone(),
                     remediation_priority: Some(prio),
                     next_steps: vec![
-                        format!("Review and patch/upgrade {} on the affected service", e.product),
+                        format!(
+                            "Review and patch/upgrade {} {} on the affected service",
+                            e.product, version_label
+                        ),
                         format!(
                             "Validate exploitability of {} against a staging replica before production changes",
                             e.id
@@ -3018,7 +3147,7 @@ impl RecursiveAgent {
         if !self.state.action_history.iter().any(|a| a.action_type == "exploitation_recs") && (!self.vulns.is_empty() || !self.cves.is_empty()) { actions.push("exploitation_recs".into()); }
         if let Some(domain) = self.get_working_domain() {
             let pivots = pivot_candidates(&crate::types::ReconResults {
-                meta: crate::types::Meta { tool: String::new(), version: String::new(), target_input: String::new(), started_at: String::new(), finished_at: String::new(), duration_secs: 0 },
+                meta: crate::types::Meta { schema_version: crate::types::RESULTS_SCHEMA_VERSION, tool: String::new(), version: String::new(), target_input: String::new(), started_at: String::new(), finished_at: String::new(), duration_secs: 0 },
                 target: self.target.clone(),
                 ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(),
  coverage: Vec::new(),
@@ -3043,15 +3172,61 @@ impl RecursiveAgent {
     /// not an identity — two probes can produce findings with the same
     /// title — and a wrong attribution would name a specialist that never
     /// established the finding.
+    ///
+    /// The evidence match has to survive the **root-cause collapse**. The
+    /// de-duplication pass merges findings that share a root cause into
+    /// one entry and concatenates their evidence, so the evidence the
+    /// specialist recorded is still *inside* the survivor — but it is no
+    /// longer byte-identical to it. Requiring byte equality lost the
+    /// attribution the moment two same-title probes were merged: the
+    /// specialist had established the finding and the report said that
+    /// nobody had.
+    ///
+    /// So the rule is:
+    ///
+    /// * the title must match **exactly** — a title is not an identity on
+    ///   its own, and a near-match would attribute a finding to a worker
+    ///   that never touched it;
+    /// * the evidence must either be the finding's evidence exactly, or be
+    ///   **contained** in it — which is precisely the shape the collapse
+    ///   produces, because the survivor's evidence is the concatenation of
+    ///   the instances it absorbed.
+    ///
+    /// The containment arm requires the survivor's evidence to be strictly
+    /// longer, so a claim can never match a *shorter* register entry that
+    /// happens to quote it, and a trivially short claim cannot match a
+    /// longer entry by accident.
     fn specialist_for(&self, finding: &crate::types::VulnFinding) -> Option<String> {
-        self.subagents
-            .iter()
-            .find(|r| {
-                r.claimed
-                    .iter()
-                    .any(|c| c.title == finding.title && c.evidence == finding.evidence)
-            })
-            .map(|r| r.name.clone())
+        const MIN_CLAIM_EVIDENCE: usize = 24;
+        let mut owners: Vec<String> = Vec::new();
+        for run in &self.subagents {
+            let established = run.claimed.iter().any(|c| {
+                if c.title != finding.title {
+                    return false;
+                }
+                let claim = c.evidence.trim();
+                if claim.is_empty() {
+                    return false;
+                }
+                if claim == finding.evidence.trim() {
+                    return true;
+                }
+                claim.len() >= MIN_CLAIM_EVIDENCE
+                    && finding.evidence.len() > claim.len()
+                    && finding.evidence.contains(claim)
+            });
+            if established && !owners.contains(&run.name) {
+                owners.push(run.name.clone());
+            }
+        }
+        if owners.is_empty() {
+            None
+        } else {
+            // Two specialists can each have established one instance of a
+            // root cause that was later collapsed into a single finding.
+            // Both established it, so both are named.
+            Some(owners.join(", "))
+        }
     }
 
     /// Run the three-role finding adjudication.
@@ -3233,7 +3408,7 @@ impl RecursiveAgent {
                         &defence,
                         attributed_to.clone(),
                     ) {
-                        Ok((confidence, _, rationale)) => {
+                        Ok((confidence, _, rationale, decider)) => {
                             judged_by_model = true;
                             upheld.push(adj::Judgement {
                                 finding: finding.title.clone(),
@@ -3243,6 +3418,14 @@ impl RecursiveAgent {
                                 rationale,
                                 evidence: j.evidence.clone(),
                                 attributed_to,
+                                // The decider is the *effective* authority:
+                                // the model's verdict only wins when its
+                                // citations hold. When the engine's
+                                // evidence gate took the verdict back, the
+                                // record says so — otherwise the report
+                                // would credit the model with a decision
+                                // it did not make.
+                                decided_by: decider.to_string(),
                             });
                         }
                         Err(mut rejected_finding) => {
@@ -3266,6 +3449,7 @@ impl RecursiveAgent {
                             rationale: reason,
                             evidence: vec![],
                             attributed_to,
+                            decided_by: adj::ENGINE_GATE.to_string(),
                         });
                     } else {
                         rejected.push(adj::RejectedFinding {
@@ -3320,6 +3504,7 @@ impl RecursiveAgent {
                                 rationale: reason,
                                 evidence: vec![],
                                 attributed_to: attributed,
+                                decided_by: adj::ENGINE_GATE.to_string(),
                             });
                             finding.confidence = confidence;
                             kept.push(finding);
@@ -3403,7 +3588,7 @@ impl RecursiveAgent {
     async fn build_results(&self) -> Result<ReconResults> {
         let duration = (chrono::Local::now().timestamp() - self.state.started_at_ts) as u64;
         let mut results = ReconResults {
-            meta: Meta { tool: "Night Crawler (Recursive Agent)".into(), version: env!("CARGO_PKG_VERSION").into(), target_input: self.target.input.clone(), started_at: crate::util::now_string(), finished_at: crate::util::now_string(), duration_secs: duration },
+            meta: Meta { schema_version: crate::types::RESULTS_SCHEMA_VERSION, tool: "Night Crawler (Recursive Agent)".into(), version: env!("CARGO_PKG_VERSION").into(), target_input: self.target.input.clone(), started_at: crate::util::now_string(), finished_at: crate::util::now_string(), duration_secs: duration },
             target: self.target.clone(),
             ports: self.port_results.clone(),
             vulns: self.vulns.clone(),
@@ -4024,5 +4209,421 @@ mod stop_condition_tests {
             crate::planner::verify_goal_proof("Reflected XSS", &[vuln]).is_some(),
             "a claim that names the recorded finding is honoured"
         );
+    }
+}
+
+/// Doctrine §7 and §18.3 — the execution layer.
+///
+/// The planner articulates a direction; the engine binds it to a primitive
+/// and **runs** it. Three properties make that real rather than
+/// decorative:
+///
+///   * a round that names no executable work is refused with a reason and
+///     re-prompted — the engine does not pick a primitive on the model's
+///     behalf;
+///   * the plan and the action ledger can never disagree about whether
+///     work ran;
+///   * a refused round is visible in the persisted plan.
+#[cfg(test)]
+mod execution_wiring_tests {
+    use super::*;
+    use crate::ai::NvClient;
+    use crate::config::Config;
+    use crate::orchestrator::Opts;
+    use crate::state::SharedState;
+    use crate::types::TargetInfo;
+
+    fn target() -> TargetInfo {
+        TargetInfo {
+            input_kind: "ip".into(),
+            input: "127.0.0.1:8766".into(),
+            ip: Some("127.0.0.1".parse().unwrap()),
+            hostname: None,
+            reverse_dns: None,
+            inferred_domain: None,
+            alive: true,
+            liveness_method: "tcp".into(),
+            rtt_ms: Some(1.0),
+            ptr_domains: Vec::new(),
+            cert_domains: Vec::new(),
+            ttl_guess_os: None,
+            ttl_value: None,
+            traceroute: Vec::new(),
+            geo: None,
+            open_ports: vec![8766],
+            mac_address: None,
+        }
+    }
+
+    fn agent() -> RecursiveAgent {
+        // The client is never called by these tests — they exercise the
+        // merge and the plan bookkeeping, which are pure engine-side
+        // logic. The endpoint is unroutable so an accidental call fails
+        // loudly instead of reaching a real provider.
+        RecursiveAgent::new(
+            Arc::new(NvClient::new(
+                "http://127.0.0.1:1/v1",
+                "unit-test-key",
+                "unit-test-model",
+            )),
+            SharedState::new("127.0.0.1:8766".into()),
+            Opts::default(),
+            Config::default(),
+            target(),
+        )
+    }
+
+    fn proposal(
+        intents: Vec<(&str, Option<&str>)>,
+        steps: Vec<&str>,
+    ) -> crate::planner::PlanProposal {
+        crate::planner::PlanProposal {
+            goal: Some("test".into()),
+            goal_met: false,
+            goal_evidence: String::new(),
+            summary: "a round".into(),
+            intents: intents
+                .into_iter()
+                .map(|(summary, action)| crate::planner::ProposedIntent {
+                    summary: summary.into(),
+                    action: action.map(str::to_string),
+                    target: None,
+                    why: String::new(),
+                    chain: None,
+                    step: 1,
+                })
+                .collect(),
+            steps: steps.into_iter().map(str::to_string).collect(),
+            completed: Vec::new(),
+            agents: Vec::new(),
+        }
+    }
+
+    /// A round that names nothing must be **refused**, not quietly turned
+    /// into a primitive the engine chose on the model's behalf.
+    ///
+    /// The old behaviour handed the next move straight to the deterministic
+    /// planner, which is a handover rather than a constraint: the model was
+    /// in the loop for one turn and gone for the rest, and its empty round
+    /// was invisible in the plan.
+    #[test]
+    fn an_empty_round_is_refused_with_a_reason() {
+        let mut a = agent();
+        let available = a.get_available_actions();
+        let merge = a.merge_proposal(&proposal(Vec::new(), Vec::new()), &available, 1);
+        assert!(
+            merge.choice.is_none(),
+            "an empty round must not dispatch anything"
+        );
+        assert!(
+            merge.empty.is_some(),
+            "an empty round must be refused with a reason: {merge:?}"
+        );
+    }
+
+    /// A round that names only work that already ran is refused under
+    /// doctrine §7 — and the refusal is recorded on the plan.
+    #[test]
+    fn a_repeated_action_is_refused_and_recorded() {
+        let mut a = agent();
+        a.record_completed("port_scan", "earlier round");
+        let available = a.get_available_actions();
+        let merge = a.merge_proposal(
+            &proposal(vec![("run the port scan again", Some("port_scan"))], Vec::new()),
+            &available,
+            1,
+        );
+        assert!(merge.choice.is_none(), "a repeated action must not dispatch");
+        assert!(
+            merge.repeated.is_some(),
+            "a repeated action must be refused with a reason: {merge:?}"
+        );
+
+        // The refusal is persisted, so the operator can see that the
+        // planner asked for something and was told why it did not happen.
+        a.plan.reject_round(1, merge.repeated.clone().unwrap());
+        assert_eq!(
+            a.plan.round_rejection(1).as_deref(),
+            Some(merge.repeated.as_deref().unwrap()),
+            "the refusal must be on the plan"
+        );
+    }
+
+    /// A round that names a primitive the engine cannot run is refused —
+    /// and the engine does **not** substitute a different one.
+    #[test]
+    fn an_unexecutable_direction_is_refused_not_substituted() {
+        let mut a = agent();
+        let available = a.get_available_actions();
+        let merge = a.merge_proposal(
+            &proposal(vec![("enumerate the web directories", Some("web_dir_enum"))], Vec::new()),
+            &available,
+            1,
+        );
+        // `web_dir_enum` may or may not be executable in this configuration;
+        // what must never happen is a *different* primitive running under
+        // the model's name.
+        if let Some((action, _, _, _)) = &merge.choice {
+            assert_eq!(
+                action, "web_dir_enum",
+                "the engine must not substitute another primitive"
+            );
+        } else {
+            assert!(
+                merge.unbound.is_some(),
+                "an unexecutable direction must be refused with a reason: {merge:?}"
+            );
+        }
+    }
+
+    /// The plan and the ledger must agree about what ran.
+    ///
+    /// A step whose primitive is already in the action ledger is finished
+    /// work. Without the reconciliation, the plan kept re-opening work
+    /// that was already done — doctrine §7 was enforced only on the
+    /// dispatch path, and the plan disagreed with the trace.
+    #[test]
+    fn the_plan_is_reconciled_with_the_action_ledger() {
+        let mut a = agent();
+        a.record_completed("port_scan", "earlier round");
+        let completed: Vec<String> = a
+            .state
+            .action_history
+            .iter()
+            .map(|x| x.action_type.clone())
+            .collect();
+        a.plan.reconcile_completed_actions(&completed);
+
+        // A step bound to the completed primitive is complete.
+        a.plan.merge_round(
+            crate::planner::PlanRound {
+                round: 1,
+                summary: String::new(),
+                goal_met: false,
+                goal_evidence: String::new(),
+                intents: vec![],
+                rejected: None,
+            },
+            vec![crate::planner::PlanStep {
+                id: "s1".into(),
+                content: "run the port scan".into(),
+                status: crate::planner::StepStatus::Pending,
+                chain: None,
+                step: 1,
+                action: Some("port_scan".into()),
+                why: String::new(),
+            }],
+            &[],
+        );
+        a.plan.reconcile_completed_actions(&completed);
+        assert_eq!(
+            a.plan.steps[0].status,
+            crate::planner::StepStatus::Completed,
+            "a step whose primitive already ran is finished work"
+        );
+    }
+
+    /// A **deferred** action must not complete its plan step.
+    ///
+    /// The red-team suites are deferred when no web surface exists yet.
+    /// Completing the step anyway made the plan claim work that never
+    /// happened, and the operator read a plan of "completed" steps that had
+    /// never touched the target.
+    #[tokio::test]
+    async fn a_deferred_action_does_not_complete_its_plan_step() {
+        let mut a = agent();
+        // No web surface: the suite is deferred.
+        assert!(a.http_infos.is_empty() && a.web_bases.is_empty());
+
+        a.plan.merge_round(
+            crate::planner::PlanRound {
+                round: 1,
+                summary: String::new(),
+                goal_met: false,
+                goal_evidence: String::new(),
+                intents: vec![],
+                rejected: None,
+            },
+            vec![crate::planner::PlanStep {
+                id: "s1".into(),
+                content: "run the SQL injection suite".into(),
+                status: crate::planner::StepStatus::Pending,
+                chain: None,
+                step: 1,
+                action: Some("sqli_testing".into()),
+                why: String::new(),
+            }],
+            &[],
+        );
+
+        let decision = AgentDecision {
+            action_type: "sqli_testing".into(),
+            rationale: "test".into(),
+            parameters: json!({}),
+            direction: None,
+            target: None,
+            round: None,
+        };
+        a.act(&decision).await.expect("the deferred suite is not an error");
+
+        assert!(
+            !a.action_executed("sqli_testing"),
+            "a deferred suite must not enter the action ledger"
+        );
+        assert_eq!(
+            a.plan.steps[0].status,
+            crate::planner::StepStatus::Pending,
+            "a deferred action must not complete its plan step"
+        );
+    }
+}
+
+/// Doctrine §19.1 — the attribution key.
+///
+/// A specialist's claim is matched against the register by title **and**
+/// evidence. Two rules make that safe:
+///
+///   * the title must match exactly, because two probes can produce the
+///     same title and a near-match would credit the wrong worker;
+///   * the evidence must be the register entry's evidence **or be inside
+///     it** — which is the shape the root-cause collapse produces, because
+///     the survivor's evidence is the concatenation of the instances it
+///     absorbed.
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+    use crate::ai::NvClient;
+    use crate::config::Config;
+    use crate::orchestrator::Opts;
+    use crate::state::SharedState;
+    use crate::subagent::{ClaimedFinding, SubAgentRun, SubAgentStatus};
+    use crate::types::{Severity, TargetInfo, VulnFinding};
+
+    fn target() -> TargetInfo {
+        TargetInfo {
+            input_kind: "ip".into(),
+            input: "127.0.0.1:8766".into(),
+            ip: Some("127.0.0.1".parse().unwrap()),
+            hostname: None,
+            reverse_dns: None,
+            inferred_domain: None,
+            alive: true,
+            liveness_method: "tcp".into(),
+            rtt_ms: Some(1.0),
+            ptr_domains: Vec::new(),
+            cert_domains: Vec::new(),
+            ttl_guess_os: None,
+            ttl_value: None,
+            traceroute: Vec::new(),
+            geo: None,
+            open_ports: vec![8766],
+            mac_address: None,
+        }
+    }
+
+    fn agent() -> RecursiveAgent {
+        RecursiveAgent::new(
+            Arc::new(NvClient::new(
+                "http://127.0.0.1:1/v1",
+                "unit-test-key",
+                "unit-test-model",
+            )),
+            SharedState::new("127.0.0.1:8766".into()),
+            Opts::default(),
+            Config::default(),
+            target(),
+        )
+    }
+
+    fn finding(title: &str, evidence: &str) -> VulnFinding {
+        VulnFinding {
+            title: title.into(),
+            severity: Severity::High,
+            confidence: "CONFIRMED".into(),
+            cve: None,
+            affected: "http://127.0.0.1:8766/item?id=42".into(),
+            evidence: evidence.into(),
+            description: String::new(),
+            reference: None,
+            exploit_available: None,
+            exploit_sources: Vec::new(),
+            remediation_priority: Some(3),
+            next_steps: Vec::new(),
+        }
+    }
+
+    fn run_with_claim(name: &str, title: &str, evidence: &str) -> SubAgentRun {
+        SubAgentRun {
+            name: name.into(),
+            role: "surface".into(),
+            objective: "confirm the surface".into(),
+            status: SubAgentStatus::Completed,
+            actions_allowed: vec!["access_control_testing".into()],
+            steps: Vec::new(),
+            findings: vec![title.into()],
+            claimed: vec![ClaimedFinding {
+                title: title.into(),
+                evidence: evidence.into(),
+            }],
+            evidence: Vec::new(),
+            note: String::new(),
+        }
+    }
+
+    const TITLE: &str = "Broken Access Control — missing authentication on object endpoint";
+    const ITEM_EV: &str = "GET http://127.0.0.1:8766/item?id=42 -> HTTP 200 with no cookies and no Authorization header: the response body (55 bytes) contains object data.";
+    const PROFILE_EV: &str = "GET http://127.0.0.1:8766/profile?id=42 -> HTTP 200 with no cookies and no Authorization header: the response body (77 bytes) contains object data.";
+
+    /// The attribution survives the root-cause collapse.
+    ///
+    /// Two probes produced the same title. The collapse merged them into
+    /// one finding whose evidence is the concatenation of both. The
+    /// specialist established the `/item` instance, and the report has to
+    /// say so — otherwise the deliverable claims that nobody established a
+    /// finding the specialist actually produced.
+    #[test]
+    fn attribution_survives_the_root_cause_collapse() {
+        let mut a = agent();
+        a.subagents
+            .push(run_with_claim("surface-confirmer", TITLE, ITEM_EV));
+
+        // The merged register entry.
+        let merged = finding(
+            TITLE,
+            &format!("{}; {}", ITEM_EV, PROFILE_EV),
+        );
+        assert_eq!(
+            a.specialist_for(&merged).as_deref(),
+            Some("surface-confirmer"),
+            "the specialist that established an absorbed instance still owns the finding"
+        );
+    }
+
+    /// The attribution is still exact on the title.
+    ///
+    /// A claim whose evidence is quoted by a *different* finding must not
+    /// transfer the attribution to it.
+    #[test]
+    fn a_different_title_is_never_attributed() {
+        let mut a = agent();
+        a.subagents
+            .push(run_with_claim("surface-confirmer", TITLE, ITEM_EV));
+        let other = finding(
+            "Broken Access Control — IDOR / BOLA — object identifier substitution",
+            ITEM_EV,
+        );
+        assert_eq!(
+            a.specialist_for(&other),
+            None,
+            "a finding with a different title is never attributed to a specialist"
+        );
+    }
+
+    /// A claim with no specialist behind it is nobody's.
+    #[test]
+    fn a_finding_nobody_claimed_is_unattributed() {
+        let a = agent();
+        let f = finding(TITLE, ITEM_EV);
+        assert_eq!(a.specialist_for(&f), None);
     }
 }

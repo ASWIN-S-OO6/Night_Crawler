@@ -909,8 +909,16 @@ pub async fn run_suite(ctx: &RedTeamContext, suite: Suite) -> RedTeamResults {
 
 /// Merge red-team results into the primary findings list so the report's
 /// findings table, severity counts, risk score and heatmaps include them.
+///
+/// Hardening notes (doctrine §13.6) are **not** promoted: they are real
+/// observations, but a permissive-CORS wildcard is not a vulnerability
+/// and must not inflate the findings count or the risk score. They stay
+/// in `results` and are rendered in their own section.
 pub fn merge_into_vulns(results: &RedTeamResults, vulns: &mut Vec<crate::types::VulnFinding>) {
     for t in results.all() {
+        if t.is_hardening_note() {
+            continue;
+        }
         let v = t.to_vuln();
         if !vulns
             .iter()

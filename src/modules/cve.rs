@@ -114,6 +114,8 @@ pub async fn map_cves(
                 exploit_sources: Vec::new(),
                 published_date: None,
                 modified_date: None,
+                version: None,
+                match_kind: "unavailable".into(),
             });
         }
     }
@@ -129,18 +131,23 @@ async fn query_product(
     version: Option<&str>,
 ) -> Result<Vec<CveEntry>> {
     // 1) CPE identification + client-side version verification (OpenVAS-style)
+    //
+    //    This is the **only** path that can produce a version-verified
+    //    match. The keyword and mirror fallbacks below are useful for
+    //    reconnaissance but they cannot be tied to the observed version,
+    //    so they are tagged `keyword` and can never become a finding.
     if let Some((vendor, prod)) = cpe_for(product) {
         if let Some(v) = version {
             let cpe = format!("cpe:2.3:a:{}:{}:{}:*:*:*:*:*:*:*", vendor, prod, v);
             if let Ok(v_json) = nvd_query(client, &format!("cpeName={}", urlencode(&cpe))).await {
-                let filtered = parse_nvd_filtered(&v_json, &vendor, &prod, Some(v));
+                let filtered = parse_nvd_filtered(&v_json, &vendor, &prod, Some(v), product);
                 if !filtered.is_empty() {
                     return Ok(filtered);
                 }
             }
         }
     }
-    // 2) keyword search fallback
+    // 2) keyword search fallback — UNVERIFIED
     let keyword = match (product, version) {
         (p, Some(v)) if !v.trim().is_empty() => format!("{} {}", p, v.trim()),
         (p, _) => p.to_string(),
@@ -151,7 +158,7 @@ async fn query_product(
             return Ok(entries);
         }
     }
-    // 3) CIRCL mirror
+    // 3) CIRCL mirror — UNVERIFIED
     circl_search(client, product, version).await
 }
 
@@ -177,11 +184,17 @@ async fn nvd_query(client: &reqwest::Client, param: &str) -> Result<serde_json::
 
 /// Parse an NVD 2.0 response, keeping only CVEs whose CPE range actually
 /// covers the detected product+version (OpenVAS-style version checking).
+///
+/// Every entry returned here is **version-verified**: the CPE match
+/// criteria covered the observed product *and* version. `display_product`
+/// is the friendly product name the operator saw in the scan output; the
+/// CPE product name (`http_server`) is only used for matching.
 pub fn parse_nvd_filtered(
     v: &serde_json::Value,
     vendor: &str,
     product: &str,
     version: Option<&str>,
+    display_product: &str,
 ) -> Vec<CveEntry> {
     let mut out = Vec::new();
     let vulns = match v.get("vulnerabilities").and_then(|x| x.as_array()) {
@@ -197,7 +210,9 @@ pub fn parse_nvd_filtered(
             continue;
         }
         if let Some(mut e) = cve_to_entry(cve) {
-            e.product = product.to_string();
+            e.product = display_product.to_string();
+            e.version = version.map(|s| s.to_string());
+            e.match_kind = "version".into();
             out.push(e);
         }
     }
@@ -250,6 +265,8 @@ fn cve_to_entry(cve: &serde_json::Value) -> Option<CveEntry> {
         exploit_sources: Vec::new(),
         published_date: None,
         modified_date: None,
+        version: None,
+        match_kind: "keyword".into(),
     })
 }
 
@@ -401,6 +418,8 @@ pub async fn circl_search(
             exploit_sources: Vec::new(),
             published_date: None,
             modified_date: None,
+            version: None,
+            match_kind: "keyword".into(),
         });
     }
     Ok(out)
@@ -453,5 +472,82 @@ mod tests {
         let entries = parse_nvd(&v).unwrap();
         assert_eq!(entries[0].severity, "MEDIUM");
         assert!((entries[0].score - 7.5).abs() < 0.01);
+    }
+
+    /// A keyword-search hit carries no observed product and no observed
+    /// version, so it must never be promotable to a finding.
+    ///
+    /// The live run promoted keyword hits into the findings register and
+    /// produced a phantom "Cloudflare WARP CVE" on a target that never ran
+    /// Cloudflare WARP. This test is the regression guard for that.
+    #[test]
+    fn keyword_search_hits_are_not_version_verified() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"vulnerabilities":[{"cve":{"id":"CVE-2024-0001",
+              "descriptions":[{"lang":"en","value":"An issue in an unrelated product."}],
+              "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":9.8,"baseSeverity":"CRITICAL"}}]}}}]}"#,
+        )
+        .unwrap();
+        let entries = parse_nvd(&v).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].match_kind, "keyword");
+        assert!(
+            entries[0].product.is_empty(),
+            "a keyword hit has no observed product: {:?}",
+            entries[0].product
+        );
+        assert!(
+            !entries[0].is_version_verified(),
+            "a keyword hit must never be promotable to a finding"
+        );
+    }
+
+    /// A CPE range that covered the observed product *and* version is a
+    /// version-verified match and may become a finding.
+    #[test]
+    fn cpe_range_match_is_version_verified() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"vulnerabilities":[{"cve":{"id":"CVE-2021-42013",
+              "descriptions":[{"lang":"en","value":"Path traversal in Apache httpd."}],
+              "configurations":[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*","versionStartIncluding":"2.4.49","versionEndIncluding":"2.4.50"}]}]}],
+              "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":9.8,"baseSeverity":"CRITICAL"}}]}}}]}"#,
+        )
+        .unwrap();
+        let entries = parse_nvd_filtered(
+            &v,
+            "apache",
+            "http_server",
+            Some("2.4.49"),
+            "Apache httpd",
+        );
+        assert_eq!(entries.len(), 1, "expected the range to cover 2.4.49");
+        assert_eq!(entries[0].match_kind, "version");
+        assert_eq!(entries[0].product, "Apache httpd");
+        assert_eq!(entries[0].version.as_deref(), Some("2.4.49"));
+        assert!(entries[0].is_version_verified());
+    }
+
+    /// A CPE range that does **not** cover the observed version produces
+    /// nothing at all — the observed version is the filter.
+    #[test]
+    fn cpe_range_outside_the_observed_version_is_dropped() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"vulnerabilities":[{"cve":{"id":"CVE-2021-42013",
+              "descriptions":[{"lang":"en","value":"Path traversal in Apache httpd."}],
+              "configurations":[{"nodes":[{"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*","versionStartIncluding":"2.4.49","versionEndIncluding":"2.4.50"}]}]}],
+              "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":9.8,"baseSeverity":"CRITICAL"}}]}}}]}"#,
+        )
+        .unwrap();
+        let entries = parse_nvd_filtered(
+            &v,
+            "apache",
+            "http_server",
+            Some("2.4.58"),
+            "Apache httpd",
+        );
+        assert!(
+            entries.is_empty(),
+            "a version outside the CPE range must not match: {entries:#?}"
+        );
     }
 }

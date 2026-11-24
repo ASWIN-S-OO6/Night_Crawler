@@ -5381,6 +5381,7 @@ mod tests {
     fn sample_results() -> ReconResults {
         ReconResults {
             meta: Meta {
+                schema_version: crate::types::RESULTS_SCHEMA_VERSION,
                 tool: "Night Crawler".into(),
                 version: "test".into(),
                 target_input: "example.test".into(),

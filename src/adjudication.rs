@@ -104,9 +104,56 @@ pub struct Judgement {
     /// The judge's reasoning.
     pub rationale: String,
     /// The evidence the judge cited.
+    ///
+    /// The citations are kept even when they did not hold: the operator is
+    /// entitled to see what the judge claimed. What decided the finding is
+    /// a separate field — see `decided_by`.
     pub evidence: Vec<String>,
     /// The specialist sub-agent (if any) that established the finding.
     pub attributed_to: Option<String>,
+    /// Who actually decided this finding.
+    ///
+    /// This is the field the report's *"Decided by"* column reads. It
+    /// exists because a verdict can be **overruled**: when the judge cites
+    /// evidence the engagement never recorded, the engine's deterministic
+    /// evidence gate takes the verdict back and decides instead. The
+    /// record still holds the model's citations, so reading "the model
+    /// cited something" out of the record would wrongly imply the model
+    /// decided — which is exactly the kind of claim §20.6 forbids.
+    ///
+    /// `#[serde(default)]` so a bundle written before this field existed
+    /// still deserialises; `judgement_decider()` derives the authority for
+    /// those records from the rationale the engine wrote.
+    #[serde(default)]
+    pub decided_by: String,
+}
+
+/// The model judge decided the finding.
+pub const MODEL_JUDGE: &str = "model judge";
+
+/// The engine's deterministic evidence gate decided the finding.
+pub const ENGINE_GATE: &str = "engine evidence gate";
+
+/// Who decided a recorded judgement.
+///
+/// The stored `decided_by` field is the authority. For a bundle written
+/// before the field existed, the authority is derived from what the engine
+/// actually wrote into the rationale — the engine's own wording when the
+/// citation gate takes a verdict back is *"so the engine's own evidence
+/// gate decided the verdict instead"*, and a judgement with no citations
+/// at all was decided by the gate too.
+pub fn judgement_decider(judgement: &Judgement) -> &str {
+    let stored = judgement.decided_by.trim();
+    if !stored.is_empty() {
+        return stored;
+    }
+    if judgement.evidence.is_empty()
+        || judgement.rationale.contains("engine's own evidence gate decided")
+    {
+        ENGINE_GATE
+    } else {
+        MODEL_JUDGE
+    }
 }
 
 /// A finding the judge threw out.
@@ -396,6 +443,7 @@ pub fn parse_judgement(finding: &VulnFinding, text: &str) -> Option<Judgement> {
         rationale,
         evidence,
         attributed_to: None,
+        decided_by: String::new(),
     })
 }
 
@@ -458,11 +506,11 @@ pub fn apply_judgement(
     prosecution: &Argument,
     defence: &Argument,
     attributed_to: Option<String>,
-) -> Result<(String, bool, String), RejectedFinding> {
+) -> Result<(String, bool, String, &'static str), RejectedFinding> {
     let (det_confidence, det_upheld, det_reason) = deterministic_verdict(finding);
 
     let citations_hold = judge_citations_hold(judgement, finding);
-    let (confidence, upheld, rationale) = if citations_hold {
+    let (confidence, upheld, rationale, decider) = if citations_hold {
         // Record any change in confidence explicitly. A judge that
         // strengthens or weakens a recorded confidence is making a
         // material decision, and the operator has to see that it
@@ -501,6 +549,7 @@ pub fn apply_judgement(
             judgement.confidence.clone(),
             judgement.upheld,
             rationale,
+            MODEL_JUDGE,
         )
     } else {
         // The judge cited something the engagement does not hold. The
@@ -520,6 +569,7 @@ pub fn apply_judgement(
             det_confidence.clone(),
             det_upheld,
             format!("{} — {}", det_reason, reason),
+            ENGINE_GATE,
         )
     };
 
@@ -534,7 +584,7 @@ pub fn apply_judgement(
     };
 
     if upheld {
-        Ok((confidence, true, rationale))
+        Ok((confidence, true, rationale, decider))
     } else {
         Err(RejectedFinding {
             title: finding.title.clone(),
@@ -620,14 +670,20 @@ mod tests {
             rationale: "the attacker dumped the users table".into(),
             evidence: vec!["the users table was dumped in full".into()],
             attributed_to: None,
+            decided_by: String::new(),
         };
         assert!(!judge_citations_hold(&judgement, &f));
-        let (confidence, upheld, reason) =
+        let (confidence, upheld, reason, decider) =
             apply_judgement(&f, &judgement, &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()), &Argument::new("defender", "d".into(), vec![], "IS NOT a vulnerability".into()), None)
                 .expect("must stand");
         assert_eq!(confidence, "LIKELY");
         assert!(upheld);
         assert!(reason.contains("did not record"));
+        assert_eq!(
+            decider, ENGINE_GATE,
+            "a verdict taken back by the citation gate is the engine's decision, \
+             not the model's"
+        );
     }
 
     /// A judge that cites the real evidence may upgrade the finding.
@@ -642,9 +698,10 @@ mod tests {
             rationale: "the differential was reproduced twice".into(),
             evidence: vec!["marker 'NCX9' returned".into()],
             attributed_to: None,
+            decided_by: String::new(),
         };
         assert!(judge_citations_hold(&judgement, &f));
-        let (confidence, upheld, _) = apply_judgement(
+        let (confidence, upheld, _, decider) = apply_judgement(
             &f,
             &judgement,
             &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()),
@@ -654,6 +711,7 @@ mod tests {
         .expect("must stand");
         assert_eq!(confidence, "CONFIRMED");
         assert!(upheld);
+        assert_eq!(decider, MODEL_JUDGE);
     }
 
     /// A judge that rejects a finding with real evidence gets to reject
@@ -669,6 +727,7 @@ mod tests {
             rationale: "the response difference was the normal empty-state page".into(),
             evidence: vec!["the id parameter changed the response size".into()],
             attributed_to: None,
+            decided_by: String::new(),
         };
         let err = apply_judgement(
             &f,
@@ -694,6 +753,7 @@ mod tests {
             rationale: "benign explanation".into(),
             evidence: vec!["the id parameter changed the response size".into()],
             attributed_to: None,
+            decided_by: String::new(),
         };
         let err = apply_judgement(
             &f,
@@ -722,5 +782,105 @@ mod tests {
         .expect("parsed");
         assert_eq!(a.role, "prosecutor");
         assert_eq!(a.evidence.len(), 1);
+    }
+
+    /// The report must not credit the model with a decision the engine
+    /// made.
+    ///
+    /// The renderer used to decide "who decided this?" by asking whether
+    /// the record carried a citation. That is wrong: a citation proves the
+    /// model *spoke*, not that it *decided*. A judge whose citations did
+    /// not hold has its verdict taken back by the deterministic gate, and
+    /// the record still carries the model's (unverifiable) citations — so
+    /// the report labelled the engine's decision "model judge".
+    #[test]
+    fn an_overruled_verdict_is_the_engines_decision() {
+        let f = finding();
+        let judgement = Judgement {
+            finding: f.title.clone(),
+            candidate: 0,
+            confidence: "CONFIRMED".into(),
+            upheld: true,
+            rationale: "the attacker dumped the users table".into(),
+            evidence: vec!["the users table was dumped in full".into()],
+            attributed_to: None,
+            decided_by: String::new(),
+        };
+        let (_, _, _, decider) = apply_judgement(
+            &f,
+            &judgement,
+            &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()),
+            &Argument::new("defender", "d".into(), vec![], "IS NOT a vulnerability".into()),
+            None,
+        )
+        .expect("must stand");
+        assert_eq!(decider, ENGINE_GATE);
+
+        // And the record the report renders carries that authority.
+        let recorded = Judgement {
+            decided_by: decider.to_string(),
+            ..judgement
+        };
+        assert_eq!(judgement_decider(&recorded), ENGINE_GATE);
+    }
+
+    /// A legacy bundle — written before the `decided_by` field existed —
+    /// still has to be read correctly.
+    ///
+    /// The authority is derived from what the engine actually wrote into
+    /// the rationale: the citation gate's own wording is "so the engine's
+    /// own evidence gate decided the verdict instead".
+    #[test]
+    fn a_legacy_record_derives_its_decider() {
+        let overruled = Judgement {
+            finding: "CVE-2020-15236 — Wiki.js".into(),
+            candidate: 3,
+            confidence: "LIKELY".into(),
+            upheld: true,
+            rationale: "the finding carries evidence, so it stands — but its confidence remains \
+                        LIKELY because nothing in the register confirms it — the judge cited \
+                        evidence the engagement did not record ('meesakar.in ()'), so the \
+                        engine's own evidence gate decided the verdict instead"
+                .into(),
+            evidence: vec!["'meesakar.in ()'".into()],
+            attributed_to: None,
+            decided_by: String::new(),
+        };
+        assert_eq!(
+            judgement_decider(&overruled),
+            ENGINE_GATE,
+            "a legacy record whose rationale says the gate took it back is the gate's decision"
+        );
+
+        let model = Judgement {
+            finding: "SQL injection in /search".into(),
+            candidate: 0,
+            confidence: "CONFIRMED".into(),
+            upheld: true,
+            rationale: "the judge upheld the candidate at CONFIRMED confidence: the differential \
+                        was reproduced twice"
+                .into(),
+            evidence: vec!["marker 'NCX9' returned".into()],
+            attributed_to: None,
+            decided_by: String::new(),
+        };
+        assert_eq!(
+            judgement_decider(&model),
+            MODEL_JUDGE,
+            "a legacy record with holding citations is the model's decision"
+        );
+
+        // A legacy record with no citation at all was decided by the gate.
+        let no_citation = Judgement {
+            finding: "SQL injection in /search".into(),
+            candidate: 0,
+            confidence: "LIKELY".into(),
+            upheld: true,
+            rationale: "the finding carries evidence, so it stands".into(),
+            evidence: vec![],
+            attributed_to: None,
+            decided_by: String::new(),
+        };
+        assert_eq!(judgement_decider(&no_citation), ENGINE_GATE);
     }
 }

@@ -391,14 +391,33 @@ pub fn render_state_md(results: &ReconResults) -> String {
                 }
             }
             if !plan.rounds.is_empty() {
+                // Rejected rounds are counted separately: a round the
+                // engine refused is a fact about the engagement, and the
+                // operator has to be able to see that some of the
+                // planner's turns produced no work and why.
+                let refused = plan
+                    .rounds
+                    .iter()
+                    .filter(|r| r.rejected.is_some())
+                    .count();
+                let most_recent = plan
+                    .rounds
+                    .last()
+                    .map(|r| match &r.rejected {
+                        Some(reason) => format!("rejected — {}", reason),
+                        None => r.summary.clone(),
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "(no summary)".to_string());
                 s.push_str(&format!(
-                    "- **Planner rounds**: {} (the most recent: {})\n",
+                    "- **Planner rounds**: {}{} (the most recent: {})\n",
                     plan.rounds.len(),
-                    plan.rounds
-                        .last()
-                        .map(|r| r.summary.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("(no summary)")
+                    if refused > 0 {
+                        format!(" — {} rejected", refused)
+                    } else {
+                        String::new()
+                    },
+                    most_recent
                 ));
             }
         }
@@ -814,6 +833,7 @@ mod tests {
     fn results() -> ReconResults {
         ReconResults {
             meta: Meta {
+                schema_version: crate::types::RESULTS_SCHEMA_VERSION,
                 tool: "Night Crawler".into(),
                 version: "0.1.0".into(),
                 target_input: "example.com".into(),

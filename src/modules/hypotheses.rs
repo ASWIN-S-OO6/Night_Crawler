@@ -674,6 +674,7 @@ mod tests {
     fn base_results() -> ReconResults {
         ReconResults {
             meta: crate::types::Meta {
+                schema_version: crate::types::RESULTS_SCHEMA_VERSION,
                 tool: "test".into(),
                 version: "0".into(),
                 target_input: "example.test".into(),
@@ -817,6 +818,8 @@ mod tests {
             exploit_sources: vec![],
             published_date: None,
             modified_date: None,
+            version: Some("1.2.3".into()),
+            match_kind: "version".into(),
         });
         let hs = generate(&r);
         let cve = hs

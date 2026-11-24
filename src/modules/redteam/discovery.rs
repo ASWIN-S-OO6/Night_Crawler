@@ -268,6 +268,26 @@ pub async fn discover(ctx: &RedTeamContext) -> Discovered {
         }
     }
 
+    // ------------------------------------------------- scope enforcement
+    //
+    // Harvesting is not the same as testing. A page can link to
+    // `https://fonts.googleapis.com/css?family=…` or to a third-party
+    // script; those URLs are *mentions* on the page, not part of the
+    // authorised attack surface. Before they reach the probe lists they
+    // are checked against the operator's perimeter.
+    //
+    // The scope gate would refuse the requests anyway, but refusing them
+    // is not enough: the harvested URL still ended up in the parameter
+    // inventory and in the report as a finding about a third party. The
+    // perimeter has to be applied at the point where the surface is
+    // *built*, not only at the point where it is dialled.
+    //
+    // This runs before the script-fetch loop so an off-site script does
+    // not even consume request budget, and again at the end of the
+    // function for the collections that are populated later.
+    param_map.retain(|url, _| ctx.scope.allows_url(url));
+    d.scripts.retain(|(u, _)| ctx.scope.allows_url(u));
+
     // ------------------------------------------------------ object endpoints
     for url in page_urls.iter() {
         if let Some(oe) = classify_object_endpoint(url) {
@@ -327,7 +347,35 @@ pub async fn discover(ctx: &RedTeamContext) -> Discovered {
     d.login_endpoints.sort();
     d.login_endpoints.dedup();
 
+    // Final perimeter check over everything the harvesters produced.
+    // The early pass kept the request budget honest; this pass makes the
+    // guarantee complete — no collection that feeds a finding can hold a
+    // URL outside the authorised perimeter.
+    retain_in_scope(ctx, &mut d);
+
     d
+}
+
+// ---------------------------------------------------------------------------
+// Scope enforcement
+// ---------------------------------------------------------------------------
+
+/// Drop every harvested URL that falls outside the authorised perimeter.
+///
+/// A URL that the page merely *mentions* — a CDN stylesheet, a font
+/// service, a third-party API — is not an attack surface of the target.
+/// Leaving it in the discovery output had two consequences: the parameter
+/// inventory counted a third party's parameters as the target's, and the
+/// probe lists tried to test it, producing scope refusals that were then
+/// mistaken for interesting observations.
+fn retain_in_scope(ctx: &RedTeamContext, d: &mut Discovered) {
+    d.targets.retain(|t| ctx.scope.allows_url(&t.url));
+    d.plain_urls.retain(|u| ctx.scope.allows_url(u));
+    d.scripts.retain(|(u, _)| ctx.scope.allows_url(u));
+    d.forms.retain(|f| ctx.scope.allows_url(&f.action));
+    d.object_endpoints.retain(|o| ctx.scope.allows_url(&o.sample));
+    d.login_endpoints.retain(|u| ctx.scope.allows_url(u));
+    d.graphql_endpoints.retain(|u| ctx.scope.allows_url(u));
 }
 
 // ---------------------------------------------------------------------------

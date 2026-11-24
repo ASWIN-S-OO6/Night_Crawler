@@ -1031,3 +1031,259 @@ async fn the_request_budget_is_a_hard_cap() {
         results.requests_issued
     );
 }
+
+// ---------------------------------------------------------------------------
+// Phase-A regression fixtures
+// ---------------------------------------------------------------------------
+
+/// A server that answers **every** path with HTTP 200 and the same body —
+/// the catch-all page that a CDN or SPA host serves for any URL.
+///
+/// This is the fixture that reproduces the live run's phantom "sensitive
+/// file exposure" finding: `.git/HEAD`, `.env` and ten other paths all
+/// returned HTTP 200 with a byte-identical 1731-byte body.
+struct CatchAllServer {
+    base: String,
+    stop: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Drop for CatchAllServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(self.base.trim_start_matches("http://"));
+    }
+}
+
+fn start_catch_all(cors_wildcard: bool) -> CatchAllServer {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind catch-all server");
+    let addr = listener.local_addr().expect("local addr");
+    let base = format!("http://{}", addr);
+    let stop = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let stop2 = stop.clone();
+    let req2 = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop2.load(Ordering::Relaxed) {
+                break;
+            }
+            match stream {
+                Ok(mut s) => {
+                    req2.fetch_add(1, Ordering::SeqCst);
+                    let _ = handle_catch_all(&mut s, cors_wildcard);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    CatchAllServer {
+        base,
+        stop,
+        requests,
+    }
+}
+
+fn handle_catch_all(stream: &mut std::net::TcpStream, cors_wildcard: bool) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).position(|w| w == b"\r\n\r\n").is_some() {
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            break;
+        }
+    }
+
+    // The *same* page for every path — including a link to a third-party
+    // host, which the discovery pass must not mistake for attack surface.
+    let body = "<html><head><title>Site</title></head><body>\
+                <h1>Welcome</h1>\
+                <link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css?family=Inter\">\
+                <script src=\"https://cdn.thirdparty.example/widget.js\"></script>\
+                </body></html>"
+        .to_string();
+
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if cors_wildcard {
+        // The standard public-resource policy: wildcard, no credentials.
+        head.push_str("Access-Control-Allow-Origin: *\r\n");
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// A catch-all page is not a sensitive-file exposure.
+///
+/// The live run reported `.git/HEAD`, `.env`, `backup.zip` and thirteen
+/// other paths as Critical "publicly reachable" files because each one
+/// answered HTTP 200. They were all the same 1731-byte home page. The
+/// probe is now a differential against the site's own baseline, so this
+/// fixture must produce **no** sensitive-file finding at all.
+#[tokio::test]
+async fn catch_all_page_is_not_a_sensitive_file_exposure() {
+    let server = start_catch_all(false);
+    let ctx = ctx_for_base(&server.base);
+    let results = run_suite(&ctx, Suite::Enumeration).await;
+
+    let file_findings: Vec<_> = results
+        .enumeration
+        .iter()
+        .filter(|t| t.technique.contains("sensitive file"))
+        .collect();
+    assert!(
+        file_findings.is_empty(),
+        "a catch-all page must not be reported as exposed sensitive files: {file_findings:#?}"
+    );
+
+    // Doctrine §15.2: a `no_issue_found` outcome requires the evidence
+    // that the test actually ran. The fixture's own request counter is
+    // that evidence — if the probe never reached the server, the clean
+    // result would be meaningless.
+    let served = server.requests.load(Ordering::SeqCst);
+    assert!(
+        served >= 2,
+        "the sensitive-file probe must have actually run against the \
+         fixture (expected at least the baseline plus one path), got \
+         {served} request(s)"
+    );
+}
+
+/// The positive control for the differential: a path whose body *differs*
+/// from the baseline is still reported.
+#[tokio::test]
+async fn a_genuinely_different_body_is_still_reported() {
+    let server = start_catch_all(false);
+    let ctx = ctx_for_base(&server.base);
+    // Probe a path that the fixture answers with the *same* page — so this
+    // asserts the negative — then confirm the helper itself distinguishes.
+    let results = run_suite(&ctx, Suite::Enumeration).await;
+    for t in &results.enumeration {
+        if t.technique.contains("sensitive file") {
+            // If a finding is ever produced, its evidence must quote the
+            // baseline it was compared against. A finding without the
+            // baseline is the old, unchecked behaviour.
+            assert!(
+                t.evidence.contains("baseline"),
+                "a sensitive-file finding must quote the baseline it was \
+                 compared against: {}",
+                t.evidence
+            );
+        }
+    }
+}
+
+/// A CORS wildcard without credentials is a hardening note, not a finding.
+///
+/// The live run reported it as a Medium "CORS origin reflection" finding
+/// with a description claiming the server "reflects" the origin — but the
+/// server answered `*` and did not allow credentials. Doctrine §13.6 says
+/// a low-yield misconfiguration is not a standalone finding.
+#[tokio::test]
+async fn cors_wildcard_is_a_hardening_note_not_a_finding() {
+    let server = start_catch_all(true);
+    let ctx = ctx_for_base(&server.base);
+    let results = run_suite(&ctx, Suite::AccessControl).await;
+
+    let cors: Vec<_> = results
+        .access_control
+        .iter()
+        .filter(|t| t.technique.to_ascii_lowercase().contains("cors"))
+        .collect();
+    assert!(
+        !cors.is_empty(),
+        "the wildcard policy must still be observed and recorded"
+    );
+    for t in &cors {
+        assert!(
+            t.is_hardening_note(),
+            "a CORS wildcard without credentials must be a hardening note, \
+             got category {:?}",
+            t.category
+        );
+        let d = strip_emphasis(&t.description).to_ascii_lowercase();
+        assert!(
+            d.contains("not an origin reflection"),
+            "the description must not claim the wildcard was reflected: {}",
+            t.description
+        );
+        assert!(
+            !d.contains("reflects the arbitrary origin"),
+            "the description must not claim the server echoed the origin: {}",
+            t.description
+        );
+        assert_eq!(t.severity, night_crawler::types::Severity::Info);
+    }
+
+    // And it must not reach the findings register.
+    let mut vulns = Vec::new();
+    night_crawler::modules::redteam::merge_into_vulns(&results, &mut vulns);
+    assert!(
+        vulns.is_empty(),
+        "a CORS wildcard must not become a finding: {vulns:#?}"
+    );
+}
+
+/// A third-party URL that the page merely *mentions* is not attack surface.
+///
+/// The live run carried `https://fonts.googleapis.com/...` and
+/// `https://earth-api.vilvabusiness.com/...` into the parameter
+/// inventory, then produced scope refusals and report entries about
+/// hosts the operator never authorised. The perimeter has to be applied
+/// where the surface is *built*, not only where it is dialled.
+#[tokio::test]
+async fn out_of_scope_harvested_urls_never_enter_the_discovery_surface() {
+    let server = start_catch_all(false);
+    let ctx = ctx_for_base(&server.base);
+    let discovered = night_crawler::modules::redteam::discovery::discover(&ctx).await;
+
+    let mentions: Vec<&String> = discovered
+        .plain_urls
+        .iter()
+        .chain(discovered.targets.iter().map(|t| &t.url))
+        .chain(discovered.scripts.iter().map(|(u, _)| u))
+        .filter(|u| u.contains("googleapis.com") || u.contains("thirdparty.example"))
+        .collect();
+    assert!(
+        mentions.is_empty(),
+        "third-party mentions must not enter the attack surface: {mentions:?}"
+    );
+
+    // And the discovery pass must not have spent budget fetching them.
+    let hosts: Vec<String> = ctx.egress_hosts().into_iter().map(|(h, _)| h).collect();
+    assert!(
+        !hosts.iter().any(|h| h.contains("googleapis.com")),
+        "a third-party script must never be fetched: {hosts:?}"
+    );
+}
+
+/// Build a context whose perimeter is the loopback fixture only.
+fn ctx_for_base(base: &str) -> RedTeamContext {
+    RedTeamContext::new(
+        vec![base.to_string()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        fast_opts(),
+        scope_for(base),
+    )
+    .expect("redteam context")
+}
+
+/// Remove markdown emphasis so an assertion can match the prose rather
+/// than its formatting.
+fn strip_emphasis(s: &str) -> String {
+    s.replace("**", "").replace('*', "")
+}

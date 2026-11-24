@@ -466,6 +466,24 @@ fn path_variants(url: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Check whether the server reflects arbitrary origins with credentials.
+///
+/// Three outcomes are possible and they are **not** the same thing:
+///
+/// * **Reflection** — the server echoed the attacker's origin back in
+///   `Access-Control-Allow-Origin`. The policy is attacker-controlled.
+///   With `Access-Control-Allow-Credentials: true` this is Critical; on
+///   its own it is Medium.
+/// * **Wildcard** — the server answered `Access-Control-Allow-Origin: *`.
+///   That is the standard, safe way to publish a *public* resource. It
+///   is not a reflection and the wording must not claim it is one.
+/// * **No cross-origin access** — the header is absent or an unrelated
+///   origin. Not a finding.
+///
+/// Doctrine §13.6 is explicit that permissive CORS is a low-yield
+/// misconfiguration and not a standalone finding unless it chains into
+/// account takeover, authentication bypass or mass data exposure. The
+/// wildcard-without-credentials case therefore never becomes a finding;
+/// it is recorded as a hardening note.
 async fn cors_checks(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTest> {
     let mut findings = Vec::new();
     let evil = "https://nc-evil-origin.example";
@@ -500,6 +518,7 @@ async fn cors_checks(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
+            .trim()
             .to_string();
         let allow_creds = resp
             .headers()
@@ -507,16 +526,45 @@ async fn cors_checks(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let reflects = allow_origin == evil || allow_origin == "*";
-        if !reflects {
+        let credentials = allow_creds == "true";
+
+        // A wildcard is *not* a reflection and must not be described as one.
+        let reflected = allow_origin == evil;
+        let wildcard = allow_origin == "*";
+        if !reflected && !wildcard {
             continue;
         }
-        let severity = if allow_creds == "true" {
+
+        // Wildcard without credentials: a public-resource policy. Doctrine
+        // §13.6 says this is not a standalone finding, so it is recorded
+        // as a hardening note and never promoted to the findings register.
+        if wildcard && !credentials {
+            findings.push(RedTeamTest {
+                category: redteam_cat::HARDENING_NOTE.to_string(),
+                technique: "CORS wildcard policy".into(),
+                target_url: url.clone(),
+                parameter: None,
+                payload: format!("Origin: {}", evil),
+                severity: Severity::Info,
+                confidence: "CONFIRMED".into(),
+                evidence: format!(
+                    "GET {} with `Origin: {}` -> HTTP {} | Access-Control-Allow-Origin: * | Access-Control-Allow-Credentials: (absent)",
+                    url, evil, status
+                ),
+                description: "The server answers with `Access-Control-Allow-Origin: *` and does not allow credentials. This is the standard policy for a resource that is meant to be publicly readable, and it is **not** an origin reflection: a browser will not attach cookies or authorisation headers to a wildcard response. It is recorded as a hardening note, not a vulnerability.".into(),
+                remediation: "No action required if the resource is intentionally public. If it is not, replace the wildcard with an explicit allow-list and keep `Access-Control-Allow-Credentials` absent.".into(),
+                mitre: None,
+                cwe: Some("CWE-942".into()),
+                cvss: None,
+            });
+            continue;
+        }
+
+        // True reflection — the server echoed the attacker's origin.
+        let severity = if credentials {
             Severity::Critical
-        } else if allow_origin == "*" {
-            Severity::Medium
         } else {
-            Severity::High
+            Severity::Medium
         };
         findings.push(RedTeamTest {
             category: redteam_cat::ACCESS_CONTROL.to_string(),
@@ -531,14 +579,15 @@ async fn cors_checks(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
                 url, evil, status, allow_origin, if allow_creds.is_empty() { "(absent)" } else { &allow_creds }
             ),
             description: format!(
-                "The server reflects an arbitrary origin in `Access-Control-Allow-Origin`{}. A malicious website can therefore issue cross-origin requests and read the victim's responses{}.",
-                if allow_creds == "true" { " together with `Access-Control-Allow-Credentials: true`" } else { "" },
-                if allow_creds == "true" { ", including session-protected data" } else { "" }
+                "The server **reflects** the arbitrary origin `{}` in `Access-Control-Allow-Origin`{} — the value is attacker-controlled, not a fixed allow-list entry. A malicious website can therefore issue cross-origin requests and read the victim's responses{}.",
+                evil,
+                if credentials { " together with `Access-Control-Allow-Credentials: true`" } else { "" },
+                if credentials { ", including session-protected data" } else { " (the response is still readable cross-origin; only credentialed requests are blocked)" }
             ),
-            remediation: "Replace `*`/reflection with an explicit allow-list of trusted origins. Never combine a reflected origin with `Access-Control-Allow-Credentials: true`.".into(),
+            remediation: "Replace the reflected origin with an explicit allow-list of trusted origins. Never combine reflection with `Access-Control-Allow-Credentials: true`.".into(),
             mitre: None,
             cwe: Some("CWE-942".into()),
-            cvss: Some(if allow_creds == "true" { 8.1 } else { 5.3 }),
+            cvss: Some(if credentials { 8.1 } else { 5.3 }),
         });
     }
     findings

@@ -73,17 +73,41 @@ pub struct GeoInfo {
     pub zip: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Meta {
     pub tool: String,
     pub version: String,
+    /// The version of the **results schema** this bundle was written with.
+    ///
+    /// The product version is not enough: the results bundle gained fields
+    /// over time, and a verifier that checks "does this bundle carry
+    /// attack paths?" has to be able to tell a bundle written by an engine
+    /// that produced them from one written before the feature existed.
+    ///
+    /// `#[serde(default)]` gives a bundle written before the field existed
+    /// a zero, which reads as "pre-v1" — the honest answer for such a
+    /// bundle, because the checker then knows it cannot demand fields the
+    /// producing engine never wrote.
+    #[serde(default)]
+    pub schema_version: u32,
     pub target_input: String,
     pub started_at: String,
     pub finished_at: String,
     pub duration_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The current results-schema version.
+pub const RESULTS_SCHEMA_VERSION: u32 = 2;
+
+/// The schema version that first carried the sub-agent and attack-path
+/// records.
+///
+/// A bundle below this version predates both features: it cannot be asked
+/// to carry a specialist the engine of the day could not spawn, nor an
+/// existence-proof chain it could not build.
+pub const RESULTS_SCHEMA_WITH_SPECIALISTS: u32 = 2;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TargetInfo {
     pub input_kind: String, // "ip" | "domain"
     pub input: String,
@@ -150,6 +174,126 @@ pub struct VulnFinding {
     pub exploit_sources: Vec<String>,
     pub remediation_priority: Option<u8>, // 1-10
     pub next_steps: Vec<String>,
+}
+
+impl VulnFinding {
+    /// The key that identifies this finding's **root cause**.
+    ///
+    /// Two probes that hit the same weakness on two different ports are
+    /// one finding with two affected assets, not two findings. The live
+    /// run produced five separate "CORS origin reflection" entries — one
+    /// per HTTP port — and the operator read that as five vulnerabilities.
+    ///
+    /// The key is the finding's title with the CVE identifier folded in,
+    /// so `CVE-2021-42013 — Apache path traversal` and `CVE-2021-41773 —
+    /// Apache path traversal` stay distinct (different CVE, different fix)
+    /// while `Broken Access Control — CORS origin reflection` on five
+    /// ports collapses into one.
+    pub fn root_cause_key(&self) -> String {
+        let mut t = self.title.trim().to_ascii_lowercase();
+        // A CVE in the title is part of the root cause — a different CVE is
+        // a different defect even when the prose matches.
+        if let Some(cve) = &self.cve {
+            t = format!("{}|{}", t, cve.to_ascii_lowercase());
+        }
+        t
+    }
+
+    /// Merge another instance of the same root cause into this one.
+    ///
+    /// The affected assets and the evidence strings are unioned; the
+    /// highest severity wins; the confidence takes the strongest value the
+    /// evidence supports. The description and remediation are left as they
+    /// are — they are the same for the same root cause, and keeping the
+    /// first one is what stops the report from repeating itself.
+    pub fn absorb(&mut self, other: &VulnFinding) {
+        for asset in split_assets(&other.affected) {
+            if !self.affected.contains(&asset) {
+                if !self.affected.is_empty() && !self.affected.ends_with(';') {
+                    self.affected.push_str("; ");
+                }
+                self.affected.push_str(&asset);
+            }
+        }
+        for ev in split_assets(&other.evidence) {
+            if !self.evidence.contains(&ev) {
+                if !self.evidence.is_empty() && !self.evidence.ends_with(';') {
+                    self.evidence.push_str("; ");
+                }
+                self.evidence.push_str(&ev);
+            }
+        }
+        if other.severity.rank() < self.severity.rank() {
+            self.severity = other.severity.clone();
+        }
+        if confidence_rank(&other.confidence) > confidence_rank(&self.confidence) {
+            self.confidence = other.confidence.clone();
+        }
+        for step in &other.next_steps {
+            if !self.next_steps.contains(step) {
+                self.next_steps.push(step.clone());
+            }
+        }
+        if self.reference.is_none() {
+            self.reference = other.reference.clone();
+        }
+        if self.exploit_available.is_none() {
+            self.exploit_available = other.exploit_available;
+        }
+        for src in &other.exploit_sources {
+            if !self.exploit_sources.contains(src) {
+                self.exploit_sources.push(src.clone());
+            }
+        }
+        let prio = match (self.remediation_priority, other.remediation_priority) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        self.remediation_priority = prio;
+    }
+}
+
+/// Split a semicolon-separated asset/evidence list into its parts.
+fn split_assets(s: &str) -> Vec<String> {
+    s.split(';')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// The strength of a confidence label.
+///
+/// CONFIRMED > LIKELY > POSSIBLE > UNCONFIRMED. Unknown labels sort
+/// below everything so they never displace a stated confidence.
+pub fn confidence_rank(c: &str) -> u8 {
+    match c.trim().to_ascii_uppercase().as_str() {
+        "CONFIRMED" => 4,
+        "LIKELY" => 3,
+        "POSSIBLE" => 2,
+        "UNCONFIRMED" => 1,
+        _ => 0,
+    }
+}
+
+/// Collapse findings that share a root cause into one entry with a list of
+/// affected assets.
+///
+/// The merge is order-preserving: the first occurrence of a root cause
+/// keeps its position, so the findings table stays stable across runs.
+/// The result is the register the report, the risk score, the ATT&CK map
+/// and the remediation tracker all read from — which is why de-duplication
+/// has to happen **before** those are computed, not in the renderer.
+pub fn dedupe_findings(vulns: &mut Vec<VulnFinding>) {
+    let mut merged: Vec<VulnFinding> = Vec::with_capacity(vulns.len());
+    for v in vulns.drain(..) {
+        let key = v.root_cause_key();
+        match merged.iter_mut().find(|m| m.root_cause_key() == key) {
+            Some(existing) => existing.absorb(&v),
+            None => merged.push(v),
+        }
+    }
+    *vulns = merged;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +428,10 @@ pub struct AiPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CveEntry {
     pub id: String,
+    /// The observed product the CVE was matched against, e.g. `Apache httpd`.
+    ///
+    /// Empty when the CVE came from a keyword or mirror search that could
+    /// not be tied to an observed fingerprint — see [`CveEntry::match_kind`].
     pub product: String,
     pub description: String,
     pub severity: String,
@@ -294,6 +442,32 @@ pub struct CveEntry {
     pub exploit_sources: Vec<String>,
     pub published_date: Option<String>,
     pub modified_date: Option<String>,
+    /// The observed version the match was verified against.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// How the CVE was tied to the target.
+    ///
+    /// * `version` — a CPE range covered the observed product **and**
+    ///   version. This is the only value that may become a finding.
+    /// * `keyword` — a keyword or mirror search returned the CVE with no
+    ///   product/version verification. Doctrine §13.3 forbids reporting
+    ///   these as findings; they are hypotheses at best.
+    #[serde(default)]
+    pub match_kind: String,
+}
+
+impl CveEntry {
+    /// True when the CVE was matched against an observed product *and*
+    /// version, which is the precondition for promoting it to a finding.
+    ///
+    /// Doctrine §13.3: *"It is strictly forbidden to report as confirmed
+    /// anything inferred solely from version/CVE matching"* — and §13.6
+    /// goes further: a CVE whose product and version were never observed
+    /// on the target is not even a version match, it is a keyword-search
+    /// coincidence.
+    pub fn is_version_verified(&self) -> bool {
+        self.match_kind == "version" && !self.product.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +856,18 @@ pub mod redteam_cat {
     pub const ACCESS_CONTROL: &str = "Broken Access Control";
     pub const ENUMERATION: &str = "Enumeration";
     pub const INJECTION: &str = "Server-Side Injection";
+    /// An observation that is worth recording but is **not** a vulnerability.
+    ///
+    /// Doctrine §13.6: *"low-impact oracles … and low-yield
+    /// misconfigurations (permissive CORS) are not standalone findings;
+    /// record them only when they directly chain into account takeover,
+    /// authentication bypass, or mass data exposure."*
+    ///
+    /// A test in this category is kept in the red-team results and shown
+    /// in the report's hardening-notes section, but it is never promoted
+    /// into the findings register — so it cannot inflate the findings
+    /// count, the risk score, the ATT&CK map or the remediation tracker.
+    pub const HARDENING_NOTE: &str = "Hardening Note";
 }
 
 /// One validated red-team operation test.
@@ -715,6 +901,17 @@ pub struct RedTeamTest {
 }
 
 impl RedTeamTest {
+    /// True when this test is a hardening note rather than a vulnerability.
+    ///
+    /// Hardening notes are real observations — the header was there, the
+    /// behaviour was measured — but doctrine §13.6 says a low-yield
+    /// misconfiguration is not a standalone finding. They are kept in the
+    /// red-team results so the operator sees them, and they are excluded
+    /// from the findings register so they cannot inflate the risk score.
+    pub fn is_hardening_note(&self) -> bool {
+        self.category == redteam_cat::HARDENING_NOTE
+    }
+
     /// Convert a red-team test into the report's primary findings type so it
     /// shows up in the findings table, severity counts, risk score and heatmaps.
     pub fn to_vuln(&self) -> VulnFinding {
@@ -795,5 +992,198 @@ impl RedTeamResults {
     /// True when at least one category produced a finding.
     pub fn has_findings(&self) -> bool {
         self.count() > 0
+    }
+}
+
+#[cfg(test)]
+mod findings_register_tests {
+    use super::*;
+
+    fn finding(title: &str, affected: &str, severity: Severity, confidence: &str) -> VulnFinding {
+        VulnFinding {
+            title: title.into(),
+            severity,
+            confidence: confidence.into(),
+            cve: None,
+            affected: affected.into(),
+            evidence: format!("probe against {}", affected),
+            description: "the same root cause, observed on another surface".into(),
+            reference: None,
+            exploit_available: None,
+            exploit_sources: Vec::new(),
+            remediation_priority: Some(5),
+            next_steps: vec!["patch the shared root cause".into()],
+        }
+    }
+
+    /// The live run produced five identical "CORS origin reflection"
+    /// entries — one per HTTP port — and the operator read them as five
+    /// vulnerabilities. They are one root cause with five affected assets.
+    #[test]
+    fn per_port_variants_collapse_into_one_root_cause() {
+        let mut vulns = vec![
+            finding(
+                "Broken Access Control — CORS origin reflection",
+                "http://target:80",
+                Severity::Medium,
+                "CONFIRMED",
+            ),
+            finding(
+                "Broken Access Control — CORS origin reflection",
+                "http://target:8080",
+                Severity::Medium,
+                "CONFIRMED",
+            ),
+            finding(
+                "Broken Access Control — CORS origin reflection",
+                "http://target:8443",
+                Severity::Medium,
+                "CONFIRMED",
+            ),
+        ];
+        dedupe_findings(&mut vulns);
+        assert_eq!(vulns.len(), 1, "expected one root cause, got {vulns:#?}");
+        let f = &vulns[0];
+        assert!(f.affected.contains("http://target:80"));
+        assert!(f.affected.contains("http://target:8080"));
+        assert!(f.affected.contains("http://target:8443"));
+        // The evidence for every surface is preserved so the operator can
+        // still see which hosts answered.
+        assert!(f.evidence.contains("http://target:8443"));
+    }
+
+    /// A different CVE is a different defect even when the prose matches.
+    #[test]
+    fn different_cves_stay_separate_findings() {
+        let mut a = finding(
+            "CVE-2021-42013 — Apache path traversal",
+            "http://target:80",
+            Severity::Critical,
+            "CONFIRMED",
+        );
+        a.cve = Some("CVE-2021-42013".into());
+        let mut b = finding(
+            "CVE-2021-41773 — Apache path traversal",
+            "http://target:80",
+            Severity::Critical,
+            "CONFIRMED",
+        );
+        b.cve = Some("CVE-2021-41773".into());
+        let mut vulns = vec![a, b];
+        dedupe_findings(&mut vulns);
+        assert_eq!(vulns.len(), 2, "different CVEs are different root causes");
+    }
+
+    /// The merge takes the strongest severity and the strongest confidence
+    /// the evidence supports — it never lowers what another surface proved.
+    #[test]
+    fn merge_keeps_the_strongest_severity_and_confidence() {
+        let mut vulns = vec![
+            finding("Shared root cause", "http://target:80", Severity::Low, "POSSIBLE"),
+            finding(
+                "Shared root cause",
+                "http://target:443",
+                Severity::Critical,
+                "CONFIRMED",
+            ),
+        ];
+        dedupe_findings(&mut vulns);
+        assert_eq!(vulns.len(), 1);
+        assert_eq!(vulns[0].severity, Severity::Critical);
+        assert_eq!(vulns[0].confidence, "CONFIRMED");
+    }
+
+    /// The merge is order-preserving: the first occurrence keeps its
+    /// position, so the findings table is stable across runs.
+    #[test]
+    fn dedupe_is_order_preserving() {
+        let mut vulns = vec![
+            finding("First root cause", "http://target:80", Severity::Low, "LIKELY"),
+            finding("Second root cause", "http://target:80", Severity::Low, "LIKELY"),
+            finding("First root cause", "http://target:443", Severity::Low, "LIKELY"),
+        ];
+        dedupe_findings(&mut vulns);
+        assert_eq!(vulns.len(), 2);
+        assert_eq!(vulns[0].title, "First root cause");
+        assert_eq!(vulns[1].title, "Second root cause");
+    }
+
+    #[test]
+    fn confidence_rank_orders_the_doctrine_scale() {
+        assert!(confidence_rank("CONFIRMED") > confidence_rank("LIKELY"));
+        assert!(confidence_rank("LIKELY") > confidence_rank("POSSIBLE"));
+        assert!(confidence_rank("POSSIBLE") > confidence_rank("UNCONFIRMED"));
+        assert!(confidence_rank("nonsense") < confidence_rank("UNCONFIRMED"));
+        // Case and surrounding whitespace must not change the ordering.
+        assert_eq!(confidence_rank(" confirmed "), confidence_rank("CONFIRMED"));
+    }
+
+    /// A keyword-search CVE hit is not a version match and must not be
+    /// promotable to a finding.
+    #[test]
+    fn keyword_cve_match_is_not_version_verified() {
+        let e = CveEntry {
+            id: "CVE-2024-0001".into(),
+            product: String::new(),
+            description: "Some unrelated product issue.".into(),
+            severity: "CRITICAL".into(),
+            score: 9.8,
+            url: "https://nvd.nist.gov/vuln/detail/CVE-2024-0001".into(),
+            cvss_vector: None,
+            exploit_available: false,
+            exploit_sources: Vec::new(),
+            published_date: None,
+            modified_date: None,
+            version: None,
+            match_kind: "keyword".into(),
+        };
+        assert!(
+            !e.is_version_verified(),
+            "a keyword hit must never be promotable to a finding"
+        );
+    }
+
+    /// Only a CPE range that covered the observed product *and* version is
+    /// a version-verified match.
+    #[test]
+    fn version_verified_cve_match_is_promotable() {
+        let e = CveEntry {
+            id: "CVE-2024-0002".into(),
+            product: "Apache httpd".into(),
+            description: "A path traversal in the CGI handler.".into(),
+            severity: "HIGH".into(),
+            score: 7.5,
+            url: "https://nvd.nist.gov/vuln/detail/CVE-2024-0002".into(),
+            cvss_vector: None,
+            exploit_available: true,
+            exploit_sources: vec!["https://example.test/poc".into()],
+            published_date: None,
+            modified_date: None,
+            version: Some("2.4.49".into()),
+            match_kind: "version".into(),
+        };
+        assert!(e.is_version_verified());
+    }
+
+    /// A CORS wildcard without credentials is a hardening note, not a
+    /// finding (doctrine §13.6).
+    #[test]
+    fn hardening_note_is_not_a_vulnerability() {
+        let note = RedTeamTest {
+            category: redteam_cat::HARDENING_NOTE.into(),
+            technique: "CORS wildcard policy".into(),
+            target_url: "http://target/".into(),
+            parameter: None,
+            payload: "Origin: https://nc-evil-origin.example".into(),
+            severity: Severity::Info,
+            confidence: "CONFIRMED".into(),
+            evidence: "Access-Control-Allow-Origin: *".into(),
+            description: "public-resource policy".into(),
+            remediation: "no action required".into(),
+            mitre: None,
+            cwe: Some("CWE-942".into()),
+            cvss: None,
+        };
+        assert!(note.is_hardening_note());
     }
 }
