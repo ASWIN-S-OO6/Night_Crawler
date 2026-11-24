@@ -16,6 +16,7 @@ pub mod orchestrator;
 pub mod planner;
 pub mod report;
 pub mod report_html;
+pub mod report_view;
 pub mod scope;
 pub mod state;
 pub mod subagent;

@@ -7,7 +7,7 @@
 use crate::types::{PortResult, ReconResults, Severity, VulnFinding};
 use crate::modules::api_discovery::ApiType;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// D3.js v7 — embedded verbatim so the report renders fully offline
 /// (no CDN calls, no network dependency at view time).
@@ -143,6 +143,10 @@ pub fn build_html(results: &ReconResults) -> String {
     // Findings table (sortable / filterable / exportable)
     h.push_str(&findings_block(results));
 
+    // Hardening notes — real observations that doctrine §13.6 does not
+    // treat as standalone findings. Own section; never in the register.
+    h.push_str(&hardening_notes_block(results));
+
     // Attack Paths (detailed, copyable commands)
     h.push_str(&attack_paths_block(results));
 
@@ -263,9 +267,13 @@ fn conclusion_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Conclusion", "🏁"));
 
-    let crit = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
-    let high = results.vulns.iter().filter(|v| matches!(v.severity, Severity::High)).count();
-    let med = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
+    // The register is the authority on what counts as a finding — the
+    // conclusion must not disagree with the findings table or the risk
+    // score.
+    let findings = crate::report_view::defensible_findings(results);
+    let crit = findings.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
+    let high = findings.iter().filter(|v| matches!(v.severity, Severity::High)).count();
+    let med = findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
     let open = results.ports.iter().filter(|p| p.open).count();
     let score = compute_risk_score(results);
 
@@ -285,7 +293,7 @@ fn conclusion_block(results: &ReconResults) -> String {
 <div style="margin-top:4px;font-size:1rem;">{action}</div>
 </div>
 <p><b>Risk score {score}/100</b> · {crit} critical · {high} high · {med} medium findings across {open} exposed service(s).</p>
-<p>The simulation mapped the externally reachable attack surface for <code>{target}</code>, matched {vuln_total} version-specific finding(s) against the NVD and local fingerprint databases, and generated {paths} evidence-grounded attack path(s).</p>
+<p>The simulation mapped the externally reachable attack surface for <code>{target}</code>, validated {vuln_total} finding(s) against collected evidence, and generated {paths} evidence-grounded attack path(s).</p>
 <p>Every finding in this report is tied to collected scan evidence and carries a confidence rating. No ports, versions, CVEs or hosts were inferred without a corresponding observation.</p>
 <ul style="padding-left:20px;">
 <li><b>Immediate:</b> address all critical and high findings — the Remediation Tracker below is the working checklist.</li>
@@ -301,7 +309,7 @@ fn conclusion_block(results: &ReconResults) -> String {
         med = med,
         open = open,
         target = html_escape(&results.target.input),
-        vuln_total = results.vulns.len(),
+        vuln_total = findings.len(),
         paths = results.attack_paths.len(),
     ));
     h.push_str(&section_close());
@@ -450,11 +458,50 @@ th.sortable.sorted-asc::after { content: " ▲"; color: var(--accent2); }
 th.sortable.sorted-desc::after { content: " ▼"; color: var(--accent2); }
 .findings-table tbody tr:hover { background: rgba(34, 211, 238, 0.06); }
 .findings-table td { font-size: 13px; }
+/* ---- interactive finding drill-down (modal) ---------------------------------
+   The drill-down is a modal rather than an inline <details> row on purpose:
+   an inline expander changes the row's height, which breaks the sortable
+   table's layout and makes the filter count disagree with what the reader
+   sees. A modal keeps the table a table. */
+.nc-finding-link { color: var(--accent2); cursor: pointer; font-weight: 600; border-bottom: 1px dotted rgba(34,211,238,0.45); }
+.nc-finding-link:hover { color: #67e8f9; border-bottom-style: solid; }
+.nc-modal { position: fixed; inset: 0; z-index: 2000; display: none; }
+.nc-modal.open { display: block; }
+.nc-modal-backdrop { position: absolute; inset: 0; background: rgba(3, 7, 18, 0.82); backdrop-filter: blur(2px); }
+.nc-modal-panel { position: relative; margin: 4vh auto; max-width: 1000px; width: calc(100% - 32px); max-height: 92vh; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 24px 70px rgba(0,0,0,0.65); }
+.nc-modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 16px 18px 12px 18px; border-bottom: 1px solid var(--border); }
+.nc-modal-head h3 { margin: 0 0 4px; font-size: 1.05rem; color: var(--text); }
+.nc-modal-close { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; cursor: pointer; font-size: 1rem; padding: 2px 10px; }
+.nc-modal-close:hover { color: var(--text); border-color: var(--accent2); }
+.nc-modal-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 18px 0 18px; border-bottom: 1px solid var(--border); }
+.nc-tab { background: transparent; border: none; border-bottom: 2px solid transparent; color: var(--muted); cursor: pointer; font-size: 0.82rem; padding: 7px 12px; }
+.nc-tab:hover { color: var(--text); }
+.nc-tab.active { color: var(--accent2); border-bottom-color: var(--accent2); }
+.nc-modal-body { overflow-y: auto; padding: 16px 18px 20px 18px; font-size: 0.9rem; }
+.nc-tabpanel { display: none; }
+.nc-tabpanel.active { display: block; }
+.nc-tabpanel h4 { margin: 14px 0 6px; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent2); }
+.nc-tabpanel h4:first-child { margin-top: 0; }
+.nc-tabpanel ul, .nc-tabpanel ol { padding-left: 20px; margin: 6px 0 10px; }
+.nc-tabpanel li { margin-bottom: 5px; }
+.nc-rail { border-left: 4px solid var(--orange); background: rgba(249, 115, 22, 0.08); border-radius: 0 8px 8px 0; padding: 10px 14px; margin: 10px 0; font-size: 0.85rem; }
+.nc-rail strong { color: var(--orange); }
+.nc-cmd { position: relative; background: #0a0e14; border: 1px solid #17202e; border-radius: 8px; padding: 10px 12px; margin: 6px 0; overflow-x: auto; font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+.nc-cmd-copy { position: absolute; top: 6px; right: 6px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); border-radius: 5px; cursor: pointer; font-size: 11px; padding: 1px 8px; }
+.nc-cmd-copy:hover { color: var(--text); border-color: var(--accent2); }
+.nc-proof { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; border-radius: 20px; padding: 2px 9px; border: 1px solid var(--border); }
+.nc-proof.executed-live { color: #86efac; border-color: #166534; background: rgba(34,197,94,0.10); }
+.nc-proof.static-analysis-unexecuted { color: #fde047; border-color: #854d0e; background: rgba(251,191,36,0.10); }
+.nc-proof.unverified { color: #fca5a5; border-color: #7f1d1d; background: rgba(239,68,68,0.10); }
+.nc-meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px 16px; margin: 6px 0 12px; font-size: 0.82rem; }
+.nc-meta-grid span { color: var(--muted); }
+.nc-meta-grid b { color: var(--text); }
 @media print {
   body { background: #fff; color: #111; }
   .app { max-width: none; padding: 0; }
   header, .section { background: #fff !important; border-color: #ccc !important; }
   .viz-toolbar { display: none; }
+  .nc-modal { display: none !important; }
 }
 .tooltip { position: fixed; background: #0a0e14; border: 1px solid #2c1f3d; border-radius: 8px; padding: 10px 12px; font-size: 12px; pointer-events: none; z-index: 1000; max-width: 300px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 12px 0; }
@@ -520,11 +567,12 @@ fn stats_block(results: &ReconResults) -> String {
     h.push_str(&section_open("Scan Statistics", "📊"));
     h.push_str("<div class='stats-grid'>");
     
-    let critical = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
-    let high = results.vulns.iter().filter(|v| matches!(v.severity, Severity::High)).count();
-    let medium = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
-    let low = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Low)).count();
-    let info = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Info)).count();
+    let findings = crate::report_view::defensible_findings(results);
+    let critical = findings.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
+    let high = findings.iter().filter(|v| matches!(v.severity, Severity::High)).count();
+    let medium = findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
+    let low = findings.iter().filter(|v| matches!(v.severity, Severity::Low)).count();
+    let info = findings.iter().filter(|v| matches!(v.severity, Severity::Info)).count();
     
     h.push_str(&format!(r###"<div class="stat-card critical"><div class="label">Critical</div><div class="value">{}</div></div>"###, critical));
     h.push_str(&format!(r###"<div class="stat-card high"><div class="label">High</div><div class="value">{}</div></div>"###, high));
@@ -629,11 +677,12 @@ fn port_dist_chart(results: &ReconResults) -> String {
 }
 
 fn severity_pie_chart(results: &ReconResults) -> String {
-    let critical = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
-    let high = results.vulns.iter().filter(|v| matches!(v.severity, Severity::High)).count();
-    let medium = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
-    let low = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Low)).count();
-    let info = results.vulns.iter().filter(|v| matches!(v.severity, Severity::Info)).count();
+    let findings = crate::report_view::defensible_findings(results);
+    let critical = findings.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
+    let high = findings.iter().filter(|v| matches!(v.severity, Severity::High)).count();
+    let medium = findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
+    let low = findings.iter().filter(|v| matches!(v.severity, Severity::Low)).count();
+    let info = findings.iter().filter(|v| matches!(v.severity, Severity::Info)).count();
     
     format!(r###"
 <div class="chart-card">
@@ -947,7 +996,7 @@ function initKillChainGraph() {
 
   const stageData = stages.map((s, i) => {
     const phase = killChainPhases.find(p => p.id === s.id);
-    return { ...s, status: phase ? phase.status : "pending", details: phase ? phase.details : "", x: (width / 6) * i + (width / 12), y: 150 };
+    return { ...s, status: phase ? phase.status : "not-reached", details: phase ? phase.details : "", x: (width / 6) * i + (width / 12), y: 150 };
   });
 
   // Draw connections
@@ -976,7 +1025,7 @@ function initKillChainGraph() {
     .attr("fill", d => d.status === "completed" ? d.color : (d.status === "active" ? d.color : "#1a2332"))
     .attr("stroke", d => d.status === "active" ? "#fff" : d.color)
     .attr("stroke-width", d => d.status === "active" ? 3 : 2)
-    .attr("opacity", d => d.status === "pending" ? 0.4 : 1)
+    .attr("opacity", d => (d.status === "not-reached" || d.status === "pending") ? 0.4 : 1)
     .transition()
     .duration(800)
     .delay((d, i) => i * 300)
@@ -1001,11 +1050,12 @@ function initKillChainGraph() {
     .attr("dy", "28")
     .attr("font-size", "10px")
     .attr("fill", d => d.status === "completed" ? "#22c55e" : (d.status === "active" ? "#d946ef" : "#7a8ba5"))
-    .text(d => d.status === "completed" ? "✔ Complete" : (d.status === "active" ? "▶ Active" : "◌ Pending"));
+    .text(d => d.status === "completed" ? "✔ Complete" : (d.status === "active" ? "▶ Active" : (d.status === "not-reached" ? "— Not reached" : "◌ Pending")));
 
   // Tooltip
   stageG.on("mouseover", function(event, d) {
-    showTooltip(event, "<strong>" + d.label + "</strong><br>Status: " + d.status + (d.details ? "<br>" + d.details : ""));
+    const label = d.status === "not-reached" ? "Not reached" : d.status;
+    showTooltip(event, "<strong>" + d.label + "</strong><br>Status: " + label + (d.details ? "<br>" + d.details : ""));
   }).on("mouseout", hideTooltip);
 
   window.killChainAnimation = stageData;
@@ -2326,6 +2376,10 @@ fn redteam_block(results: &ReconResults) -> String {
     h.push_str("</div>");
 
     // ---- category chart ---------------------------------------------------
+    //
+    // Hardening notes are real observations but doctrine §13.6 does not
+    // treat them as standalone findings, so they must not be counted in
+    // the "findings by operation class" chart. They get their own section.
     let cat_labels = [
         "SQL Injection",
         "Cross-Site Scripting",
@@ -2333,12 +2387,15 @@ fn redteam_block(results: &ReconResults) -> String {
         "Enumeration",
         "Server-Side Injection",
     ];
+    let substantive = |tests: &[RedTeamTest]| -> usize {
+        tests.iter().filter(|t| !t.is_hardening_note()).count()
+    };
     let cat_counts = [
-        rt.sqli.len(),
-        rt.xss.len(),
-        rt.access_control.len(),
-        rt.enumeration.len(),
-        rt.injection.len(),
+        substantive(&rt.sqli),
+        substantive(&rt.xss),
+        substantive(&rt.access_control),
+        substantive(&rt.enumeration),
+        substantive(&rt.injection),
     ];
     h.push_str(&format!(
         r###"<div class="charts-grid"><div class="chart-card">
@@ -2378,16 +2435,34 @@ fn redteam_block(results: &ReconResults) -> String {
     ];
 
     for (title, icon, tests) in cats {
-        h.push_str(&format!("<h3>{} {} ({})</h3>", icon, title, tests.len()));
-        if tests.is_empty() {
+        // Hardening notes live in their own section (doctrine §13.6). They
+        // are not findings and must not be rendered in a vulnerability
+        // table.
+        let substantive_tests: Vec<&RedTeamTest> =
+            tests.iter().filter(|t| !t.is_hardening_note()).collect();
+        let note_count = tests.len() - substantive_tests.len();
+        h.push_str(&format!(
+            "<h3>{} {} ({})</h3>",
+            icon,
+            title,
+            substantive_tests.len()
+        ));
+        if substantive_tests.is_empty() {
             h.push_str(&format!(
                 "<p class='muted'>No {} issues detected across the probed surface.</p>",
                 html_escape(title)
             ));
+            if note_count > 0 {
+                h.push_str(&format!(
+                    "<p class='muted'>{} hardening note(s) from this class are listed in the \
+                     <b>Hardening Notes</b> section.</p>",
+                    note_count
+                ));
+            }
             continue;
         }
         h.push_str(r###"<table class="findings-table redteam-table"><thead><tr><th>Severity</th><th>Technique</th><th>Target</th><th>Confidence</th><th>Evidence</th><th>Remediation</th></tr></thead><tbody>"###);
-        for t in tests {
+        for t in substantive_tests {
             let target = match &t.parameter {
                 Some(p) => format!("{} [{}]", t.target_url, p),
                 None => t.target_url.clone(),
@@ -2411,6 +2486,13 @@ fn redteam_block(results: &ReconResults) -> String {
             ));
         }
         h.push_str("</tbody></table>");
+        if note_count > 0 {
+            h.push_str(&format!(
+                "<p class='muted'>{} hardening note(s) from this class are listed in the \
+                 <b>Hardening Notes</b> section.</p>",
+                note_count
+            ));
+        }
     }
 
     // ---- export ------------------------------------------------------------
@@ -2477,25 +2559,155 @@ fn exploitation_recommendations_block(results: &ReconResults) -> String {
     h
 }
 
+/// The API surface, collapsed into the shape the report needs.
+///
+/// The same route is usually discovered from several sources (a spec, a
+/// JavaScript bundle, a common-path probe) and on several base URLs.
+/// Listing every combination produced a table of 189 rows describing 22
+/// distinct routes — the repetition buried the information. The collapse
+/// happens on `(method, path, type)`, and the base URLs each route was seen
+/// on are listed together.
+///
+/// This is the **single** collapse for the whole report: the "API
+/// Endpoints Discovered" section renders the table, and the Red Team
+/// Assessment's web/API subsection renders only a summary that points at
+/// it. Two independent implementations of the same collapse would drift.
+fn grouped_api_routes(
+    results: &ReconResults,
+) -> BTreeMap<(String, String, String), Vec<&crate::modules::api_discovery::ApiEndpoint>> {
+    let mut grouped: BTreeMap<
+        (String, String, String),
+        Vec<&crate::modules::api_discovery::ApiEndpoint>,
+    > = BTreeMap::new();
+    for ep in &results.api_endpoints {
+        let key = (
+            ep.method.to_ascii_uppercase(),
+            ep.path.clone(),
+            api_type_label(&ep.api_type).to_string(),
+        );
+        grouped.entry(key).or_default().push(ep);
+    }
+    grouped
+}
+
+/// The scheme+host part of a URL.
+fn api_base_of(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => match rest.split_once('/') {
+            Some((host, _)) => format!("{scheme}://{host}"),
+            None => format!("{scheme}://{rest}"),
+        },
+        None => url.to_string(),
+    }
+}
+
+/// A summary of the API surface: how many distinct routes, and how many of
+/// them appeared without a credential.
+struct ApiSurfaceSummary {
+    distinct_routes: usize,
+    raw_records: usize,
+    unauthenticated_routes: usize,
+    authenticated_routes: usize,
+    mixed_auth_routes: usize,
+    distinct_hosts: usize,
+}
+
+fn summarise_api_surface(results: &ReconResults) -> ApiSurfaceSummary {
+    let grouped = grouped_api_routes(results);
+    let mut unauthenticated_routes = 0usize;
+    let mut authenticated_routes = 0usize;
+    let mut mixed_auth_routes = 0usize;
+    let mut hosts: Vec<String> = Vec::new();
+    for eps in grouped.values() {
+        let all_auth = eps.iter().all(|e| e.auth_required);
+        let any_auth = eps.iter().any(|e| e.auth_required);
+        if all_auth {
+            authenticated_routes += 1;
+        } else if any_auth {
+            mixed_auth_routes += 1;
+        } else {
+            unauthenticated_routes += 1;
+        }
+        for ep in eps {
+            let base = api_base_of(&ep.url);
+            if !hosts.contains(&base) {
+                hosts.push(base);
+            }
+        }
+    }
+    ApiSurfaceSummary {
+        distinct_routes: grouped.len(),
+        raw_records: results.api_endpoints.len(),
+        unauthenticated_routes,
+        authenticated_routes,
+        mixed_auth_routes,
+        distinct_hosts: hosts.len(),
+    }
+}
+
 fn api_endpoints_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("API Endpoints Discovered", "🔌"));
-    
+
     if results.api_endpoints.is_empty() {
         h.push_str("<p class='muted'>No API endpoints discovered.</p>");
-    } else {
-        h.push_str("<table><thead><tr><th>Method</th><th>Path</th><th>Type</th><th>Auth Required</th><th>Parameters</th></tr></thead><tbody>");
-        for ep in &results.api_endpoints {
-            h.push_str(&format!("<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                html_escape(&ep.method),
-                html_escape(&ep.path),
-                api_type_label(&ep.api_type),
-                if ep.auth_required { "Yes" } else { "No" },
-                ep.parameters.iter().map(|p| html_escape(&p.name)).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        h.push_str("</tbody></table>");
+        h.push_str(&section_close());
+        return h;
     }
+
+    let grouped = grouped_api_routes(results);
+
+    h.push_str(&format!(
+        "<p>{} distinct route(s) discovered across {} raw discovery record(s). \
+         Repeated sightings of the same route are collapsed; the base URLs each route \
+         was seen on are listed together.</p>",
+        grouped.len(),
+        results.api_endpoints.len()
+    ));
+    h.push_str(r###"<table><thead><tr><th>Method</th><th>Path</th><th>Type</th><th>Auth Required</th><th>Parameters</th><th>Seen on</th></tr></thead><tbody>"###);
+    for ((method, path, api_type), eps) in &grouped {
+        // Union the parameters across the sightings — a route seen from a
+        // spec and from a JS bundle can carry different parameter names.
+        let mut params: Vec<String> = Vec::new();
+        for ep in eps {
+            for p in &ep.parameters {
+                if !params.contains(&p.name) {
+                    params.push(p.name.clone());
+                }
+            }
+        }
+        params.sort();
+
+        let mut bases: Vec<String> = Vec::new();
+        for ep in eps {
+            let b = api_base_of(&ep.url);
+            if !bases.contains(&b) {
+                bases.push(b);
+            }
+        }
+
+        // "Auth required" differs per sighting when the same route was
+        // observed with and without a credential. Say so rather than
+        // picking one.
+        let auth = if eps.iter().all(|e| e.auth_required) {
+            "Yes".to_string()
+        } else if eps.iter().any(|e| e.auth_required) {
+            "Mixed".to_string()
+        } else {
+            "No".to_string()
+        };
+
+        h.push_str(&format!(
+            "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            html_escape(method),
+            html_escape(path),
+            html_escape(api_type),
+            auth,
+            html_escape(&params.join(", ")),
+            html_escape(&bases.join(", ")),
+        ));
+    }
+    h.push_str("</tbody></table>");
     h.push_str(&section_close());
     h
 }
@@ -2646,14 +2858,92 @@ reconnaissance map of the target's DNS, not a sample.</p>\
 }
 
 fn findings_block(results: &ReconResults) -> String {
+    use crate::report_view;
+
     let mut h = String::new();
     h.push_str(&section_open("All Findings", "📋"));
 
-    if results.vulns.is_empty() {
-        h.push_str("<p class='muted'>No vulnerabilities found.</p>");
+    // The register is the single authority on what may be called a
+    // vulnerability. The renderer does not re-derive it: a hardening note
+    // that slipped into the register upstream must not appear here either.
+    let findings = report_view::defensible_findings(results);
+
+    if findings.is_empty() {
+        let notes = report_view::hardening_notes(results).len();
+        if notes > 0 {
+            h.push_str(&format!(
+                "<p class='muted'>No vulnerability met the reporting bar. {} hardening note(s) \
+                 were recorded and are listed in the <b>Hardening Notes</b> section below — they \
+                 are real observations, but doctrine §13.6 does not treat a low-yield \
+                 misconfiguration as a standalone finding.</p>",
+                notes
+            ));
+        } else {
+            h.push_str("<p class='muted'>No vulnerabilities found.</p>");
+        }
     } else {
-        // ---- toolbar: filter / search / export ------------------------------
-        h.push_str(r###"<div class="viz-toolbar">
+        h.push_str(&findings_toolbar());
+        h.push_str(&findings_table(results, &findings));
+        h.push_str(&findings_modal(results));
+        h.push_str(&findings_table_script());
+    }
+    h.push_str(&section_close());
+    h
+}
+
+/// The **Hardening Notes** section.
+///
+/// Doctrine §13.6: a low-yield misconfiguration (a permissive CORS
+/// wildcard without credentials, an account-existence oracle, a verbose
+/// banner) is a real observation but it is not a standalone finding. The
+/// observation is kept and shown — the operator deserves to know it was
+/// measured — but it lives here, where it cannot inflate the risk score,
+/// the findings table, the remediation tracker or the ATT&CK map.
+fn hardening_notes_block(results: &ReconResults) -> String {
+    use crate::report_view;
+
+    let notes = report_view::hardening_notes(results);
+    let mut h = String::new();
+    h.push_str(&section_open("Hardening Notes", "🔧"));
+    h.push_str(
+        "<p class='muted'>Real observations that were measured during this engagement but \
+         that doctrine §13.6 does not treat as standalone findings — a low-yield \
+         misconfiguration becomes a finding only when it chains into account takeover, \
+         authentication bypass or mass data exposure. These notes are <b>not</b> counted in \
+         the risk score, the findings table, the remediation tracker or the ATT&CK map.</p>",
+    );
+
+    if notes.is_empty() {
+        h.push_str("<p class='muted'>No hardening notes were recorded.</p>");
+    } else {
+        h.push_str(&format!(
+            "<p>{} hardening note(s) recorded.</p>",
+            notes.len()
+        ));
+        h.push_str(r###"<table class="findings-table redteam-table"><thead><tr><th>Observation</th><th>Target</th><th>Evidence</th><th>Suggested hardening</th></tr></thead><tbody>"###);
+        for t in notes {
+            let target = match &t.parameter {
+                Some(p) => format!("{} [{}]", t.target_url, p),
+                None => t.target_url.clone(),
+            };
+            h.push_str(&format!(
+                "<tr><td><b>{}</b><br><span class='muted'>{}</span></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&t.technique),
+                html_escape(&t.description),
+                html_escape(&target),
+                html_escape(&t.evidence),
+                html_escape(&t.remediation),
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+    h.push_str(&section_close());
+    h
+}
+
+/// The findings table toolbar: search, severity filter, exports.
+fn findings_toolbar() -> String {
+    r###"<div class="viz-toolbar">
   <input type="text" id="findings-search" placeholder="Search findings (title, asset, CVE...)" oninput="filterFindings()" onkeyup="filterFindings()">
   <select class="viz-btn" id="findings-sev" onchange="filterFindings()">
     <option value="all">All severities</option>
@@ -2667,34 +2957,103 @@ fn findings_block(results: &ReconResults) -> String {
   <label class="viz-btn" onclick="exportFindingsJSON()">⬇ Export JSON</label>
   <label class="viz-btn" onclick="window.print()">🖨 Print / PDF</label>
   <span class="muted" id="findings-count"></span>
-</div>"###);
-        h.push_str(r###"<table id="findings-table" class="findings-table"><thead><tr><th class="sortable" onclick="sortFindings(0)">Severity</th><th class="sortable" onclick="sortFindings(1)">Title</th><th class="sortable" onclick="sortFindings(2)">Affected</th><th class="sortable" onclick="sortFindings(3)">CVE</th><th class="sortable" onclick="sortFindings(4)">Confidence</th><th class="sortable" onclick="sortFindings(5)">Description</th></tr></thead><tbody>"###);
-        for v in &results.vulns {
-            let search_blob = format!(
-                "{} {} {} {} {}",
-                v.title,
-                v.affected,
-                v.cve.as_deref().unwrap_or(""),
-                v.confidence,
-                v.description
-            )
-            .to_lowercase();
-            h.push_str(&format!("<tr class='finding-row' data-sev='{}' data-text='{}'><td><span class='chip' style='background:{}'>{}</span></td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                sev_label(&v.severity),
-                html_escape(&search_blob),
-                sev_color(&v.severity),
-                sev_label(&v.severity),
-                html_escape(&v.title),
-                html_escape(&v.affected),
-                v.cve.as_deref().unwrap_or("-"),
-                v.confidence,
-                html_escape(&v.description)
-            ));
-        }
-        h.push_str("</tbody></table>");
+  <span class="muted">— click a title for evidence, reproduction and exploitation guidance</span>
+</div>"###
+    .to_string()
+}
 
-        // ---- table behaviour (sort / filter / export) ------------------------
-        h.push_str(r###"<script>
+/// The sortable, filterable findings table.
+///
+/// The Title cell is the drill-down entry point: it opens the modal, which
+/// carries the evidence, the reproduction, the operator-facing exploitation
+/// guidance, the remediation and the adjudication. The table itself stays
+/// a table so sorting and filtering keep working.
+fn findings_table(results: &ReconResults, findings: &[&VulnFinding]) -> String {
+    let mut h = String::new();
+    h.push_str(r###"<table id="findings-table" class="findings-table"><thead><tr><th class="sortable" onclick="sortFindings(0)">Severity</th><th class="sortable" onclick="sortFindings(1)">Title</th><th class="sortable" onclick="sortFindings(2)">Affected</th><th class="sortable" onclick="sortFindings(3)">CVE</th><th class="sortable" onclick="sortFindings(4)">Confidence</th><th class="sortable" onclick="sortFindings(5)">Proof</th><th class="sortable" onclick="sortFindings(6)">Description</th></tr></thead><tbody>"###);
+    for (idx, v) in findings.iter().enumerate() {
+        let id = format!("f{}", idx);
+        let search_blob = format!(
+            "{} {} {} {} {} {}",
+            v.title,
+            v.affected,
+            v.cve.as_deref().unwrap_or(""),
+            v.confidence,
+            v.description,
+            crate::report_view::proof_basis(results, v).label(),
+        )
+        .to_lowercase();
+        let basis = crate::report_view::proof_basis(results, v);
+        h.push_str(&format!(
+            "<tr class='finding-row' data-id='{}' data-sev='{}' data-text='{}'><td><span class='chip' style='background:{}'>{}</span></td><td><a href='#' class='nc-finding-link' onclick=\"openFindingDetail('{}');return false;\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td><span class='nc-proof {}'>{}</span></td><td>{}</td></tr>",
+            id,
+            sev_label(&v.severity),
+            html_escape(&search_blob),
+            sev_color(&v.severity),
+            sev_label(&v.severity),
+            id,
+            html_escape(&v.title),
+            html_escape(&v.affected),
+            v.cve.as_deref().unwrap_or("-"),
+            html_escape(&v.confidence),
+            basis.label(),
+            basis.label(),
+            html_escape(&v.description)
+        ));
+    }
+    h.push_str("</tbody></table>");
+    h
+}
+
+/// The drill-down modal.
+///
+/// The modal (rather than an inline `<details>` expander) is deliberate:
+/// an inline expander changes the row's height, which breaks the sortable
+/// table and makes the filter count disagree with what the reader sees.
+fn findings_modal(results: &ReconResults) -> String {
+    let details = crate::report_view::build_finding_details(results);
+    let payload = js_json(&details);
+
+    let mut h = String::new();
+    h.push_str(r###"<div id="nc-finding-modal" class="nc-modal" role="dialog" aria-modal="true" aria-hidden="true">
+  <div class="nc-modal-backdrop" onclick="closeFindingDetail()"></div>
+  <div class="nc-modal-panel">
+    <div class="nc-modal-head">
+      <div>
+        <h3 id="nc-modal-title">Finding</h3>
+        <div id="nc-modal-sub" class="muted"></div>
+      </div>
+      <button class="nc-modal-close" onclick="closeFindingDetail()" aria-label="Close">&times;</button>
+    </div>
+    <div class="nc-modal-tabs" role="tablist">
+      <button class="nc-tab active" data-tab="evidence" onclick="showFindingTab('evidence')">Evidence</button>
+      <button class="nc-tab" data-tab="repro" onclick="showFindingTab('repro')">Reproduction</button>
+      <button class="nc-tab" data-tab="exploit" onclick="showFindingTab('exploit')">How to exploit</button>
+      <button class="nc-tab" data-tab="remediation" onclick="showFindingTab('remediation')">Remediation</button>
+      <button class="nc-tab" data-tab="attack" onclick="showFindingTab('attack')">ATT&CK</button>
+      <button class="nc-tab" data-tab="adjudication" onclick="showFindingTab('adjudication')">Adjudication</button>
+    </div>
+    <div class="nc-modal-body">
+      <div class="nc-tabpanel active" id="nc-tab-evidence"></div>
+      <div class="nc-tabpanel" id="nc-tab-repro"></div>
+      <div class="nc-tabpanel" id="nc-tab-exploit"></div>
+      <div class="nc-tabpanel" id="nc-tab-remediation"></div>
+      <div class="nc-tabpanel" id="nc-tab-attack"></div>
+      <div class="nc-tabpanel" id="nc-tab-adjudication"></div>
+    </div>
+  </div>
+</div>"###);
+
+    h.push_str(&format!(
+        "<script>const NC_FINDING_DETAILS = {};</script>",
+        payload
+    ));
+    h
+}
+
+/// The findings table behaviour plus the drill-down's JavaScript.
+fn findings_table_script() -> String {
+    r###"<script>
 function ncSevRank(s){ const m={CRITICAL:0,HIGH:1,MEDIUM:2,LOW:3,INFO:4}; return (m[String(s).trim().toUpperCase()]!==undefined)?m[String(s).trim().toUpperCase()]:9; }
 let ncSortCol = 1, ncSortAsc = true;
 function sortFindings(col){
@@ -2744,7 +3103,7 @@ function ncDownload(content, filename, type){
 }
 function exportFindingsCSV(){
   const rows = ncVisibleFindingRows();
-  const lines = [['Severity','Title','Affected','CVE','Confidence','Description'].map(ncCsvCell).join(',')];
+  const lines = [['Severity','Title','Affected','CVE','Confidence','Proof basis','Description'].map(ncCsvCell).join(',')];
   rows.forEach(r=>{ lines.push(Array.from(r.cells).map(c=>ncCsvCell(c.innerText.trim())).join(',')); });
   ncDownload(lines.join('\n'), 'nightcrawler-findings.csv', 'text/csv');
 }
@@ -2752,43 +3111,268 @@ function exportFindingsJSON(){
   const rows = ncVisibleFindingRows();
   const out = rows.map(r=>{
     const c = Array.from(r.cells).map(x=>x.innerText.trim());
-    return {severity:c[0], title:c[1], affected:c[2], cve:c[3], confidence:c[4], description:c[5]};
+    return {severity:c[0], title:c[1], affected:c[2], cve:c[3], confidence:c[4], proof_basis:c[5], description:c[6], detail_id:r.dataset.id};
   });
   ncDownload(JSON.stringify(out, null, 2), 'nightcrawler-findings.json', 'application/json');
 }
+
+/* ---- interactive finding drill-down ------------------------------------ */
+function ncEsc(s){
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g,'\u0026').replace(/</g,'\u003c').replace(/>/g,'\u003e')
+    .replace(/"/g,'\u0022').replace(/'/g,'\u0027');
+}
+function ncFindingById(id){
+  return (window.NC_FINDING_DETAILS || []).find(d => d.id === id) || null;
+}
+function ncList(items, emptyText){
+  if(!items || !items.length) return '<p class="muted">' + ncEsc(emptyText) + '</p>';
+  return '<ul>' + items.map(i => '<li>' + ncEsc(i) + '</li>').join('') + '</ul>';
+}
+function ncCmdBlock(cmd, idx){
+  return '<div class="nc-cmd"><button class="nc-cmd-copy" onclick="ncCopyCmd(' + idx + ', this)">Copy</button>' + ncEsc(cmd) + '</div>';
+}
+function ncCopyCmd(idx, btn){
+  const d = ncCurrentFinding();
+  const cmd = d && d.exploitation && d.exploitation.commands ? d.exploitation.commands[idx] : '';
+  try{
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(cmd);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = cmd; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+    }
+    const old = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(()=>{ btn.textContent = old; }, 1200);
+  }catch(e){ btn.textContent = 'Ctrl+C'; }
+}
+let ncCurrentId = null;
+function ncCurrentFinding(){ return ncCurrentId ? ncFindingById(ncCurrentId) : null; }
+function openFindingDetail(id){
+  const d = ncFindingById(id);
+  if(!d) return;
+  ncCurrentId = id;
+  document.getElementById('nc-modal-title').textContent = d.title;
+  document.getElementById('nc-modal-sub').innerHTML =
+    '<span class="chip" style="background:' + ncEsc(d.severity_color) + '">' + ncEsc(d.severity) + '</span>' +
+    '<b>' + ncEsc(d.confidence) + '</b> &middot; ' +
+    '<span class="nc-proof ' + ncEsc(d.proof_basis) + '">' + ncEsc(d.proof_basis) + '</span>';
+  document.getElementById('nc-tab-evidence').innerHTML = ncEvidencePanel(d);
+  document.getElementById('nc-tab-repro').innerHTML = ncReproPanel(d);
+  document.getElementById('nc-tab-exploit').innerHTML = ncExploitPanel(d);
+  document.getElementById('nc-tab-remediation').innerHTML = ncRemediationPanel(d);
+  document.getElementById('nc-tab-attack').innerHTML = ncAttackPanel(d);
+  document.getElementById('nc-tab-adjudication').innerHTML = ncAdjudicationPanel(d);
+  const m = document.getElementById('nc-finding-modal');
+  m.classList.add('open');
+  m.setAttribute('aria-hidden','false');
+  showFindingTab('evidence');
+  document.body.style.overflow = 'hidden';
+}
+function closeFindingDetail(){
+  const m = document.getElementById('nc-finding-modal');
+  if(m){ m.classList.remove('open'); m.setAttribute('aria-hidden','true'); }
+  document.body.style.overflow = '';
+  ncCurrentId = null;
+}
+function showFindingTab(name){
+  document.querySelectorAll('#nc-finding-modal .nc-tab').forEach(t=>{
+    t.classList.toggle('active', t.dataset.tab === name);
+  });
+  document.querySelectorAll('#nc-finding-modal .nc-tabpanel').forEach(p=>{
+    p.classList.toggle('active', p.id === 'nc-tab-' + name);
+  });
+}
+function ncEvidencePanel(d){
+  let out = '<h4>Proof basis</h4>' +
+    '<p><span class="nc-proof ' + ncEsc(d.proof_basis) + '">' + ncEsc(d.proof_basis) + '</span></p>' +
+    '<p class="muted">' + ncEsc(d.proof_basis_note) + '</p>';
+  out += '<h4>Affected assets</h4>' + ncList(d.affected, 'No asset recorded.');
+  out += '<h4>Description</h4><p>' + ncEsc(d.description) + '</p>';
+  out += '<h4>Observed evidence</h4><pre>' + ncEsc(d.evidence || '(no evidence recorded)') + '</pre>';
+  return out;
+}
+function ncReproPanel(d){
+  let out = '<div class="nc-rail"><strong>Reproduction:</strong> the request below is the one the engagement actually sent. The response is recorded verbatim in the Evidence tab.</div>';
+  out += '<h4>Technique</h4><p>' + ncEsc(d.technique || 'not recorded') + '</p>';
+  out += '<h4>Parameter</h4><p><code>' + ncEsc(d.parameter || 'none') + '</code></p>';
+  if(d.payload){
+    out += '<h4>Payload sent during this engagement</h4><pre>' + ncEsc(d.payload) + '</pre>';
+  } else {
+    out += '<h4>Payload</h4><p class="muted">No single request payload was recorded for this finding.</p>';
+  }
+  if(d.reference){
+    out += '<h4>Reference</h4><p><a href="' + ncEsc(d.reference) + '" target="_blank" rel="noopener">' + ncEsc(d.reference) + '</a></p>';
+  }
+  return out;
+}
+function ncExploitPanel(d){
+  const g = d.exploitation || {};
+  let out = '<div class="nc-rail"><strong>NOT executed against the target.</strong> Everything below is operator guidance for a controlled environment. The engagement never ran these commands against the assessed system.</div>';
+  out += '<h4>What an attacker would do</h4><p>' + ncEsc(g.summary || '') + '</p>';
+  out += '<h4>Preconditions</h4>' + ncList(g.preconditions, 'None recorded.');
+  out += '<h4>Steps</h4>' + ncList(g.steps, 'No steps recorded.');
+  if(g.commands && g.commands.length){
+    out += '<h4>Commands</h4>';
+    g.commands.forEach((c, i) => { out += ncCmdBlock(c, i); });
+  }
+  out += '<h4>Safety rail</h4><div class="nc-rail">' + ncEsc(g.safety || '') + '</div>';
+  return out;
+}
+function ncRemediationPanel(d){
+  let out = '<h4>Remediation</h4>' + ncList(d.remediation, 'No remediation recorded.');
+  if(d.reference){
+    out += '<h4>Reference</h4><p><a href="' + ncEsc(d.reference) + '" target="_blank" rel="noopener">' + ncEsc(d.reference) + '</a></p>';
+  }
+  return out;
+}
+function ncAttackPanel(d){
+  let out = '<h4>MITRE ATT&CK</h4><p>' + ncEsc(d.mitre || 'No ATT&CK technique mapped to this finding.') + '</p>';
+  out += '<h4>CWE</h4><p>' + ncEsc(d.cwe || 'No CWE mapped.') + '</p>';
+  out += '<h4>Known exploit references</h4>' + ncList(d.exploit_sources, 'No public exploit reference was recorded.');
+  out += '<h4>Proof basis</h4><p class="muted">' + ncEsc(d.proof_basis_note) + '</p>';
+  return out;
+}
+function ncAdjudicationPanel(d){
+  const a = d.adjudication;
+  if(!a){
+    return '<p class="muted">This finding was not adjudicated. Adjudication runs prosecutor &rarr; defender &rarr; judge over the candidate register; a finding that was never put to that exchange has no verdict to show.</p>';
+  }
+  let out = '<h4>Verdict</h4><p><b>' + ncEsc(a.verdict) + '</b> &middot; confidence <b>' + ncEsc(a.confidence) + '</b> &middot; decided by <b>' + ncEsc(a.decided_by) + '</b></p>';
+  if(a.attributed_to){
+    out += '<h4>Established by</h4><p>' + ncEsc(a.attributed_to) + '</p>';
+  }
+  out += '<h4>Judge&rsquo;s rationale</h4><p>' + ncEsc(a.rationale) + '</p>';
+  out += '<h4>Cited evidence</h4>' + ncList(a.cited_evidence, 'No evidence was cited; the engine evidence gate decided this finding.');
+  return out;
+}
+document.addEventListener('keydown', (e) => {
+  if(e.key === 'Escape') closeFindingDetail();
+});
 window.sortFindings = sortFindings;
 window.filterFindings = filterFindings;
 window.exportFindingsCSV = exportFindingsCSV;
 window.exportFindingsJSON = exportFindingsJSON;
+window.openFindingDetail = openFindingDetail;
+window.closeFindingDetail = closeFindingDetail;
+window.showFindingTab = showFindingTab;
+window.ncCopyCmd = ncCopyCmd;
 document.addEventListener('DOMContentLoaded', () => { filterFindings(); sortFindings(0); });
-</script>"###);
-    }
-    h.push_str(&section_close());
-    h
+</script>"###
+    .to_string()
 }
 
 fn cve_references_block(results: &ReconResults) -> String {
+    use crate::report_view;
+
+    let verified = report_view::verified_cves(results);
+    let unverified = report_view::unverified_cves(results);
+
     let mut h = String::new();
     h.push_str(&section_open("CVE / Exploit References", "📚"));
-    
-    if results.cves.is_empty() && results.cve_refs.is_empty() {
+
+    if verified.is_empty() && unverified.is_empty() && results.cve_refs.is_empty() {
         h.push_str("<p class='muted'>No CVE references.</p>");
+        h.push_str(&section_close());
+        return h;
+    }
+
+    // ---- verified ---------------------------------------------------------
+    //
+    // A verified CVE matched an observed product *and* an observed version
+    // against a published advisory range. Those are the only CVE entries
+    // allowed to back a finding.
+    h.push_str("<h3>Version-verified advisories</h3>");
+    if verified.is_empty() {
+        h.push_str(
+            "<p class='muted'>No advisory matched an observed product and version. Nothing in \
+             this engagement rests on a version comparison.</p>",
+        );
     } else {
-        if !results.cves.is_empty() {
-            h.push_str("<h3>CVEs Identified</h3><ul>");
-            for cve in &results.cves {
-                h.push_str(&format!("<li><code>{}</code> — {}</li>", html_escape(&cve.id), html_escape(&cve.description)));
-            }
-            h.push_str("</ul>");
+        h.push_str(&format!(
+            "<p>{} advisory/advisories matched the product and version the engagement actually \
+             observed. A version match is a <b>lead</b>, not a demonstrated weakness — the \
+             proof basis on any such finding is <code>static-analysis-unexecuted</code>.</p>",
+            verified.len()
+        ));
+        h.push_str(r###"<table class="findings-table"><thead><tr><th>Advisory</th><th>Observed product</th><th>Severity</th><th>Summary</th><th>Exploit</th></tr></thead><tbody>"###);
+        for cve in &verified {
+            let product = match (&cve.product, &cve.version) {
+                (p, Some(v)) if !p.is_empty() => format!("{} {}", p, v),
+                (p, _) if !p.is_empty() => p.clone(),
+                _ => "—".to_string(),
+            };
+            h.push_str(&format!(
+                "<tr><td><a href=\"{}\" target=\"_blank\" rel=\"noopener\"><code>{}</code></a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&cve.url),
+                html_escape(&cve.id),
+                html_escape(&product),
+                html_escape(&cve.severity),
+                html_escape(&truncate_chars(&cve.description, 220)),
+                if cve.exploit_available {
+                    "<span style='color:#f87171;'>public exploit</span>".to_string()
+                } else {
+                    "<span class='muted'>none recorded</span>".to_string()
+                },
+            ));
         }
-        if !results.cve_refs.is_empty() {
-            h.push_str("<h3>Exploit References</h3><ul>");
-            for r in &results.cve_refs {
-                h.push_str(&format!("<li><b>Query:</b> {} — <b>Engine:</b> {}</li>", html_escape(&r.query), html_escape(&r.engine)));
-            }
-            h.push_str("</ul>");
+        h.push_str("</tbody></table>");
+    }
+
+    // ---- unverified --------------------------------------------------------
+    //
+    // The NVD fuzzy-keyword endpoint and the mirror search both answer with
+    // whatever they felt like. A hit from either has no observed product
+    // and no observed version, so it is a *candidate reference* and nothing
+    // more. It is shown with that label so nobody reads it as a finding.
+    if !unverified.is_empty() {
+        h.push_str("<h3>Candidate references — unverified</h3>");
+        h.push_str(&format!(
+            "<p class='muted'>{} reference(s) came back from a keyword or mirror search. \
+             <b>None of them is tied to an observed product and version</b>, and none of them \
+             appears in the findings table, the risk score or the remediation tracker. \
+             Treat this list as a reading list, not as evidence.</p>",
+            unverified.len()
+        ));
+        h.push_str(r###"<table class="findings-table"><thead><tr><th>Reference</th><th>Match kind</th><th>Severity</th><th>Summary</th></tr></thead><tbody>"###);
+        for cve in unverified.iter().take(50) {
+            h.push_str(&format!(
+                "<tr><td><a href=\"{}\" target=\"_blank\" rel=\"noopener\"><code>{}</code></a></td><td><span class='muted'>{}</span></td><td>{}</td><td>{}</td></tr>",
+                html_escape(&cve.url),
+                html_escape(&cve.id),
+                html_escape(if cve.match_kind.is_empty() {
+                    "keyword"
+                } else {
+                    &cve.match_kind
+                }),
+                html_escape(&cve.severity),
+                html_escape(&truncate_chars(&cve.description, 180)),
+            ));
+        }
+        h.push_str("</tbody></table>");
+        if unverified.len() > 50 {
+            h.push_str(&format!(
+                "<p class='muted'>…and {} more candidate reference(s) in \
+                 <code>findings.json</code>.</p>",
+                unverified.len() - 50
+            ));
         }
     }
+
+    if !results.cve_refs.is_empty() {
+        h.push_str("<h3>Search queries issued</h3><ul>");
+        for r in &results.cve_refs {
+            h.push_str(&format!(
+                "<li><b>Query:</b> {} — <b>Engine:</b> {}</li>",
+                html_escape(&r.query),
+                html_escape(&r.engine)
+            ));
+        }
+        h.push_str("</ul>");
+    }
+
     h.push_str(&section_close());
     h
 }
@@ -2971,6 +3555,23 @@ fn plan_block(results: &ReconResults) -> String {
         h.push_str("<h3 style='margin-top:18px;font-size:14px;color:#93c5fd;'>Planner rounds</h3>");
         h.push_str("<ol style='padding-left: 20px;'>");
         for r in &plan.rounds {
+            // A rejected round is rendered as a refusal, with the engine's
+            // reason — not as a round that produced work. The model's own
+            // words for a rejected proposal live in the operator trace and
+            // nowhere else, so the plan cannot be read as a list of
+            // directions that were quietly left undone.
+            match &r.rejected {
+                Some(reason) => {
+                    h.push_str(&format!(
+                        "<li style='margin-bottom:8px;'><b>Round {}</b> — <span style='color:#f87171;'>rejected</span>: \
+                         {}</li>",
+                        r.round,
+                        html_escape(reason)
+                    ));
+                    continue;
+                }
+                None => {}
+            }
             h.push_str(&format!(
                 "<li style='margin-bottom:8px;'><b>Round {}</b> — {}</li>",
                 r.round,
@@ -3174,14 +3775,34 @@ fn adjudication_block(results: &ReconResults) -> String {
             };
             // The cited evidence is shown so the operator can check the
             // citation themselves rather than take the verdict on trust.
-            // A judgement with no citation was decided by the engine's
-            // deterministic evidence gate, not by the model.
-            let (decider, cited) = if j.evidence.is_empty() {
-                (
-                    "<span class='muted'>engine evidence gate</span>".to_string(),
+            //
+            // The decider comes from the adjudication module, which knows
+            // whether the model's citations held. A verdict the engine's
+            // evidence gate took back is **not** presented as the model's
+            // decision: the citations are shown as *overruled*, because a
+            // citation array in the record proves only that the model
+            // spoke, not that the model decided.
+            let decider = crate::adjudication::judgement_decider(j);
+            let engine_decided = decider == crate::adjudication::ENGINE_GATE;
+            let (decider_html, cited) = if engine_decided {
+                let detail = if j.evidence.is_empty() {
                     "<span class='muted'>— (no model citation: the engine's gate decided \
                      this one)</span>"
-                        .to_string(),
+                        .to_string()
+                } else {
+                    format!(
+                        "<span class='muted'>— (overruled: the engine's gate decided this one. \
+                         The model cited:</span>{}",
+                        j.evidence
+                            .iter()
+                            .map(|e| format!("<div><code>{}</code></div>", html_escape(e)))
+                            .collect::<Vec<String>>()
+                            .join("")
+                    )
+                };
+                (
+                    "<span class='muted'>engine evidence gate</span>".to_string(),
+                    detail,
                 )
             } else {
                 (
@@ -3203,7 +3824,7 @@ fn adjudication_block(results: &ReconResults) -> String {
                 html_escape(&j.finding),
                 colour,
                 html_escape(&j.confidence),
-                decider,
+                decider_html,
                 cited,
                 html_escape(&j.rationale),
                 html_escape(j.attributed_to.as_deref().unwrap_or("main agent"))
@@ -3278,17 +3899,22 @@ fn pivot_log_block(results: &ReconResults) -> String {
 /// Executive summary — the AI adversary's narrative briefing, or a
 /// rule-based equivalent when the NVIDIA endpoint was unavailable.
 fn exec_summary_block(results: &ReconResults) -> String {
+    use crate::report_view;
+
     let mut h = String::new();
     h.push_str(&section_open("Executive Summary / Analysis", "🧠"));
 
+    // The register is the single authority on "how many findings are
+    // there". The summary, the risk score and the findings table all ask
+    // the same question, so they ask the *same* function.
+    let findings = report_view::defensible_findings(results);
+
     // Risk headline strip so the summary is actionable at a glance.
-    let crit = results
-        .vulns
+    let crit = findings
         .iter()
         .filter(|v| matches!(v.severity, Severity::Critical))
         .count();
-    let high = results
-        .vulns
+    let high = findings
         .iter()
         .filter(|v| matches!(v.severity, Severity::High))
         .count();
@@ -3297,8 +3923,10 @@ fn exec_summary_block(results: &ReconResults) -> String {
         ("CRITICAL", "#ef4444")
     } else if high > 0 {
         ("HIGH", "#f97316")
-    } else {
+    } else if !findings.is_empty() {
         ("MODERATE", "#fbbf24")
+    } else {
+        ("LOW", "#22d3ee")
     };
     h.push_str(&format!(
         r###"<div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:14px;">
@@ -3326,22 +3954,292 @@ fn exec_summary_block(results: &ReconResults) -> String {
         paths = results.attack_paths.len(),
     ));
 
+    // ---- who drove the engagement -----------------------------------------
+    //
+    // The summary must not claim the agent was offline when the decision
+    // log says the model drove the engagement. `ai_report` is the model's
+    // *narrative*; it is not the record of whether the model acted. The
+    // decision log is the record, so provenance is derived from it.
+    let prov = results.agent_provenance();
+    let (driver_label, driver_style, driver_text) = if prov.is_ai_driven() {
+        (
+            "AI-DRIVEN",
+            "background:#14532d;color:#86efac;border:1px solid #166534",
+            format!(
+                "The model selected all {} action(s) in the OODA loop. The sequence of \
+                 decisions is reproduced verbatim in the <b>AI Agent Decisions</b> section.",
+                prov.ai_decisions
+            ),
+        )
+    } else if prov.is_planner_only() {
+        (
+            "PLANNER-ONLY",
+            "background:#450a0a;color:#fca5a5;border:1px solid #7f1d1d",
+            format!(
+                "The NVIDIA endpoint was unreachable. The deterministic evidence-driven \
+                 planner selected all {} action(s) — the model did not drive this \
+                 engagement.",
+                prov.planner_decisions
+            ),
+        )
+    } else if prov.is_mixed() {
+        (
+            "MIXED",
+            "background:#422006;color:#fde047;border:1px solid #854d0e",
+            format!(
+                "The model selected {} action(s); the deterministic planner selected {} more \
+                 (model failure, or a repeated action that doctrine §7 vetoed).",
+                prov.ai_decisions, prov.planner_decisions
+            ),
+        )
+    } else {
+        (
+            "FIXED PHASES",
+            "background:#1e293b;color:#cbd5e1;border:1px solid #334155",
+            "This run used the fixed-phase module pipeline: no OODA action selection \
+             occurred."
+                .to_string(),
+        )
+    };
+    h.push_str(&format!(
+        "<div style='margin-bottom:14px;padding:10px 14px;border-radius:8px;{}'>\
+         <b style='font-size:13px;letter-spacing:.5px;'>{}</b>\
+         <div style='margin-top:6px;font-size:13px;opacity:.9;'>{}</div></div>",
+        driver_style,
+        driver_label,
+        html_escape(&driver_text)
+    ));
+
+    // ---- the assessment itself --------------------------------------------
     if let Some(ai) = &results.ai_report {
+        // The model's own closing assessment, clearly labelled as such.
+        h.push_str("<h3>Agent assessment</h3>");
         h.push_str(&md_to_html(ai));
     } else {
-        h.push_str("<p class='muted'>NightCrawler agent was offline — rule-based summary:</p><ul>");
-        for v in results.vulns.iter().take(8) {
+        // No closing narrative from the model. That is not the same thing as
+        // "the agent was offline" — the model may have driven every round
+        // and simply not produce a prose summary. Fall back to a
+        // content-driven summary built from what the engagement actually
+        // established, exercised and left open.
+        h.push_str(&exec_summary_body(results, &findings));
+    }
+    h.push_str(&section_close());
+    h
+}
+
+/// The content-driven executive summary.
+///
+/// Built from the register, the coverage ledger and the probe counters — so
+/// it states what happened rather than what the run *would* have liked to
+/// report.
+fn exec_summary_body(results: &ReconResults, findings: &[&VulnFinding]) -> String {
+    use crate::report_view;
+
+    let mut h = String::new();
+
+    let crit = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical))
+        .count();
+    let high = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::High))
+        .count();
+    let med = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Medium))
+        .count();
+    let low = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Low | Severity::Info))
+        .count();
+    let notes = report_view::hardening_notes(results).len();
+
+    // ---- what was established ---------------------------------------------
+    h.push_str("<h3>What the engagement established</h3>");
+    if findings.is_empty() {
+        h.push_str(&format!(
+            "<p>No vulnerability met the reporting bar (doctrine §13.5/§13.6). \
+             {} probe(s) were executed and {} hardening note(s) were recorded — \
+             the observations are listed in their own sections, and the absence \
+             of a finding is not a claim that the surface is clean.</p>",
+            results.redteam.count(),
+            notes
+        ));
+    } else {
+        h.push_str(&format!(
+            "<p><b>{}</b> finding(s) survived adjudication: {crit} critical, {high} high, \
+             {med} medium, {low} low/informational. The remediation tracker below is \
+             the working checklist; each row links to the evidence that established it.</p>",
+            findings.len()
+        ));
+        h.push_str("<ul>");
+        for v in findings.iter().take(8) {
             h.push_str(&format!(
-                "<li><span class='chip' style='background:{}'>{}</span> <b>{}</b> — {}</li>",
+                "<li style='margin-bottom:4px;'><span class='chip' style='background:{}'>{}</span> \
+                 <b>{}</b> — <span class='muted'>{}</span> \
+                 <span class='muted'>({} · {})</span></li>",
                 sev_color(&v.severity),
                 sev_label(&v.severity),
                 html_escape(&v.title),
-                html_escape(&v.affected)
+                html_escape(&v.affected),
+                html_escape(&v.confidence),
+                report_view::proof_basis(results, v).label()
             ));
         }
         h.push_str("</ul>");
+        if findings.len() > 8 {
+            h.push_str(&format!(
+                "<p class='muted'>…and {} more, listed in the <b>All Findings</b> table.</p>",
+                findings.len() - 8
+            ));
+        }
     }
-    h.push_str(&section_close());
+
+    // ---- what was exercised ------------------------------------------------
+    let open_ports = results.ports.iter().filter(|p| p.open).count();
+    h.push_str("<h3>What was exercised</h3>");
+    h.push_str(&format!(
+        "<p>{} open port(s) · {} subdomain(s) · {} endpoint(s) and {} parameter(s) probed \
+         against {} HTTP request(s) · {} coverage-ledger entr(ies) recorded.</p>",
+        open_ports,
+        results.subdomains.len(),
+        results.redteam.endpoints_tested,
+        results.redteam.parameters_tested,
+        results.redteam.requests_issued,
+        results.coverage.len()
+    ));
+
+    // ---- what remains open -------------------------------------------------
+    //
+    // An absent finding is never a clean surface (doctrine §15). The gaps
+    // say which (surface, risk class) pairs were applicable but not
+    // answered.
+    let gaps: Vec<&crate::coverage::CoverageEntry> = results
+        .coverage
+        .iter()
+        .filter(|e| e.gap_reason().is_some())
+        .collect();
+    h.push_str("<h3>What remains open</h3>");
+    if gaps.is_empty() {
+        h.push_str(
+            "<p class='muted'>No open coverage gap was recorded: every (surface, risk class) \
+             pair the ledger holds was either reported, tested clean, or ruled out with a \
+             recorded reason.</p>",
+        );
+    } else {
+        h.push_str(&format!(
+            "<p>{} coverage gap(s) remain. These are <b>not</b> clean surfaces — they are \
+             questions this engagement did not answer.</p>",
+            gaps.len()
+        ));
+        h.push_str("<ul>");
+        for g in gaps.iter().take(8) {
+            h.push_str(&format!(
+                "<li><code>{}</code> · <b>{}</b> — <span class='muted'>{}</span></li>",
+                html_escape(&g.surface),
+                html_escape(&g.risk_area),
+                html_escape(&g.gap_reason().unwrap_or_default())
+            ));
+        }
+        h.push_str("</ul>");
+        if gaps.len() > 8 {
+            h.push_str(&format!(
+                "<p class='muted'>…and {} more — the full ledger is in the \
+                 <b>Red Team Assessment</b> section.</p>",
+                gaps.len() - 8
+            ));
+        }
+    }
+
+    // ---- attack paths ------------------------------------------------------
+    h.push_str("<h3>Attack paths</h3>");
+    if results.attack_paths.is_empty() {
+        h.push_str(
+            "<p class='muted'>No attack path was established. The engine did not manufacture \
+             a chain from unrelated observations: a path is only recorded when its steps \
+             chain proven conditions.</p>",
+        );
+    } else {
+        h.push_str(&format!(
+            "<p>{} attack path(s) were established as <b>existence-proof chains</b> — each \
+             step proves that a condition holds, not that a payload was delivered. \
+             Exploitation guidance is provided separately and was <b>not</b> executed \
+             against the target.</p>",
+            results.attack_paths.len()
+        ));
+    }
+
+    h
+}
+
+/// Summarise the scope-enforcement refusals.
+///
+/// The refusals are real engagement evidence — the operator needs to know
+/// the perimeter held — but the raw list is long and repetitive (one entry
+/// per refused probe, often the same host). Grouping by host and capping
+/// the detail keeps the fact without turning the section into a wall.
+fn scope_denial_summary(denials: &[String]) -> String {
+    use std::collections::BTreeMap;
+
+    const MAX_DETAIL: usize = 10;
+
+    /// Pull the host out of a denial string, which may be a bare URL or a
+    /// URL with a reason appended.
+    fn host_of(entry: &str) -> String {
+        let token = entry
+            .split_whitespace()
+            .find(|t| t.starts_with("http://") || t.starts_with("https://"))
+            .unwrap_or(entry);
+        let no_scheme = token
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let host = no_scheme.split('/').next().unwrap_or(no_scheme);
+        host.split('@').next_back().unwrap_or(host).to_string()
+    }
+
+    let mut by_host: BTreeMap<String, usize> = BTreeMap::new();
+    for d in denials {
+        *by_host.entry(host_of(d)).or_insert(0) += 1;
+    }
+
+    let mut h = String::new();
+    h.push_str(&format!(
+        "<p>{} request(s) were refused by the scope gate before a socket was opened. \
+         The refusal is the perimeter working: the request was never dialled.</p>",
+        denials.len()
+    ));
+
+    // The host breakdown is the part an operator acts on — it names the
+    // third-party hosts the target tried to pull the engagement into.
+    if by_host.len() > 1 || by_host.values().any(|c| *c > 1) {
+        h.push_str("<table><thead><tr><th>Refused host</th><th>Refused requests</th></tr></thead><tbody>");
+        for (host, count) in &by_host {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td></tr>",
+                html_escape(host),
+                count
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    if denials.len() > MAX_DETAIL {
+        h.push_str(&format!(
+            "<details><summary class='muted'>Show the first {MAX_DETAIL} refusals \
+             (of {})</summary><ul>",
+            denials.len()
+        ));
+    } else {
+        h.push_str("<ul>");
+    }
+    for d in denials.iter().take(MAX_DETAIL) {
+        h.push_str(&format!("<li class='muted'>{}</li>", html_escape(d)));
+    }
+    h.push_str("</ul>");
+    if denials.len() > MAX_DETAIL {
+        h.push_str("</details>");
+    }
     h
 }
 
@@ -3388,6 +4286,15 @@ fn scope_block(results: &ReconResults) -> String {
         html_escape(&results.meta.tool),
         html_escape(&results.meta.version),
     ));
+
+    // The refusals belong in the scope section: they are the perimeter's
+    // own record, and the operator reads them here rather than hunting for
+    // them further down the report.
+    if !results.scope_denials.is_empty() {
+        h.push_str("<h3>Scope enforcement</h3>");
+        h.push_str(&scope_denial_summary(&results.scope_denials));
+    }
+
     h.push_str(&section_close());
     h
 }
@@ -3458,8 +4365,12 @@ fn limitations_block(results: &ReconResults) -> String {
 // =============================================================================
 
 fn compute_risk_score(results: &ReconResults) -> u32 {
+    // Only defensible findings carry risk. A hardening note (a permissive
+    // CORS wildcard, for example) is a real observation but doctrine §13.6
+    // says it is not a standalone finding — counting it here inflated the
+    // score and made a report read worse than the evidence warranted.
     let mut score = 0u32;
-    for v in &results.vulns {
+    for v in crate::report_view::defensible_findings(results) {
         score += match v.severity {
             Severity::Critical => 25,
             Severity::High => 15,
@@ -3602,7 +4513,7 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
     }
     
     // Vulnerabilities
-    for (i, v) in results.vulns.iter().enumerate() {
+    for (i, v) in crate::report_view::defensible_findings(results).iter().enumerate() {
         nodes.push(AttackSurfaceNode {
             id: format!("vuln-{}", i),
             label: truncate_chars(&v.title, 22),
@@ -3665,7 +4576,7 @@ fn build_attack_surface_links(results: &ReconResults) -> Vec<AttackSurfaceLink> 
     }
     
     // Vulnerabilities -> Affected services
-    for (i, v) in results.vulns.iter().enumerate() {
+    for (i, v) in crate::report_view::defensible_findings(results).iter().enumerate() {
         for p in &results.ports {
             if p.open && v.affected.contains(&p.port.to_string()) {
                 links.push(AttackSurfaceLink {
@@ -3688,22 +4599,116 @@ struct KillChainPhase {
 }
 
 fn build_kill_chain_phases(results: &ReconResults) -> Vec<KillChainPhase> {
+    use crate::report_view;
+
     let mut phases = Vec::new();
-    
-    let has_recon = !results.subdomains.is_empty() || !results.ports.is_empty();
-    let has_initial = results.vulns.iter().any(|v| matches!(v.severity, Severity::Critical | Severity::High));
-    let has_priv = results.attack_paths.iter().any(|p| p.steps.iter().any(|s| s.tool.as_deref().unwrap_or("").to_lowercase().contains("priv") || s.title.to_lowercase().contains("privilege")));
-    let has_lateral = results.attack_paths.iter().any(|p| p.steps.iter().any(|s| s.tool.as_deref().unwrap_or("").to_lowercase().contains("lateral") || s.title.to_lowercase().contains("lateral")));
-    let has_persist = results.attack_paths.iter().any(|p| p.steps.iter().any(|s| s.tool.as_deref().unwrap_or("").to_lowercase().contains("persist") || s.title.to_lowercase().contains("persist")));
-    let has_impact = results.exploitation_recommendations.iter().any(|r| r.title.to_lowercase().contains("impact") || r.title.to_lowercase().contains("data") || r.title.to_lowercase().contains("ransom"));
-    
-    phases.push(KillChainPhase { id: "recon".to_string(), status: if has_recon { "completed" } else { "pending" }.to_string(), details: format!("{} subdomains, {} open ports", results.subdomains.len(), results.ports.iter().filter(|p| p.open).count()) });
-    phases.push(KillChainPhase { id: "initial".to_string(), status: if has_initial { "completed" } else { "pending" }.to_string(), details: format!("{} critical/high vulns", results.vulns.iter().filter(|v| matches!(v.severity, Severity::Critical | Severity::High)).count()) });
-    phases.push(KillChainPhase { id: "privilege".to_string(), status: if has_priv { "completed" } else { "pending" }.to_string(), details: "Privilege escalation paths identified".to_string() });
-    phases.push(KillChainPhase { id: "lateral".to_string(), status: if has_lateral { "completed" } else { "pending" }.to_string(), details: "Lateral movement paths identified".to_string() });
-    phases.push(KillChainPhase { id: "persist".to_string(), status: if has_persist { "completed" } else { "pending" }.to_string(), details: "Persistence mechanisms identified".to_string() });
-    phases.push(KillChainPhase { id: "impact".to_string(), status: if has_impact { "completed" } else { "pending" }.to_string(), details: "Impact scenarios simulated".to_string() });
-    
+
+    // The register is the authority on "was this stage reached with a
+    // result?". A stage the engagement never entered is **not reached** —
+    // it is not "pending", because pending implies the work is queued and
+    // will happen. The distinction matters to the operator: a graph that
+    // shows six live stages after a recon-only run misrepresents the
+    // engagement as six stages deep.
+    let findings = report_view::defensible_findings(results);
+
+    let has_recon = !results.subdomains.is_empty()
+        || !results.ports.is_empty()
+        || !results.http.is_empty()
+        || !results.subdirs.is_empty();
+    let crit_high = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical | Severity::High))
+        .count();
+    let has_initial = crit_high > 0;
+    let has_any_finding = !findings.is_empty();
+
+    // A stage is "reached" when the engagement produced evidence for it.
+    let path_has = |needle: &str| -> bool {
+        results.attack_paths.iter().any(|p| {
+            p.steps.iter().any(|s| {
+                let tool = s.tool.as_deref().unwrap_or("").to_ascii_lowercase();
+                let title = s.title.to_ascii_lowercase();
+                tool.contains(needle) || title.contains(needle)
+            })
+        })
+    };
+    let rec_has = |needle: &str| -> bool {
+        results.exploitation_recommendations.iter().any(|r| {
+            let hay = format!("{} {}", r.title, r.description).to_ascii_lowercase();
+            hay.contains(needle)
+        })
+    };
+
+    let has_priv = path_has("priv") || rec_has("privileg");
+    let has_lateral = path_has("lateral") || rec_has("lateral");
+    let has_persist = path_has("persist") || rec_has("persist");
+    let has_impact = path_has("impact") || rec_has("impact") || rec_has("exfil");
+
+    let status_for = |reached: bool, partial: bool| -> &'static str {
+        if reached {
+            "completed"
+        } else if partial {
+            "active"
+        } else {
+            "not-reached"
+        }
+    };
+
+    phases.push(KillChainPhase {
+        id: "recon".to_string(),
+        status: status_for(has_recon, false).to_string(),
+        details: format!(
+            "{} subdomain(s), {} open port(s), {} web service(s)",
+            results.subdomains.len(),
+            results.ports.iter().filter(|p| p.open).count(),
+            results.http.len()
+        ),
+    });
+    phases.push(KillChainPhase {
+        id: "initial".to_string(),
+        status: status_for(has_initial, has_any_finding).to_string(),
+        details: format!(
+            "{crit_high} critical/high finding(s), {} finding(s) in total",
+            findings.len()
+        ),
+    });
+    phases.push(KillChainPhase {
+        id: "privilege".to_string(),
+        status: status_for(has_priv, false).to_string(),
+        details: if has_priv {
+            "Privilege-escalation condition proven".to_string()
+        } else {
+            "No privilege-escalation condition was established".to_string()
+        },
+    });
+    phases.push(KillChainPhase {
+        id: "lateral".to_string(),
+        status: status_for(has_lateral, false).to_string(),
+        details: if has_lateral {
+            "Lateral-movement condition proven".to_string()
+        } else {
+            "No lateral-movement condition was established".to_string()
+        },
+    });
+    phases.push(KillChainPhase {
+        id: "persist".to_string(),
+        status: status_for(has_persist, false).to_string(),
+        details: if has_persist {
+            "Persistence condition proven".to_string()
+        } else {
+            "No persistence condition was established".to_string()
+        },
+    });
+    phases.push(KillChainPhase {
+        id: "impact".to_string(),
+        status: status_for(has_impact, false).to_string(),
+        details: if has_impact {
+            "Impact condition proven".to_string()
+        } else {
+            "No impact condition was established".to_string()
+        },
+    });
+
     phases
 }
 
@@ -3724,7 +4729,7 @@ struct VulnHeatmapItem {
 fn build_vuln_heatmap_data(results: &ReconResults) -> Vec<VulnHeatmapItem> {
     let mut items = Vec::new();
     
-    for v in &results.vulns {
+    for v in crate::report_view::defensible_findings(results) {
         let vuln_type = categorize_vuln(v);
         items.push(VulnHeatmapItem {
             asset: v.affected.clone(),
@@ -3847,7 +4852,8 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
     // Parse started_at as base time
     let base_time = chrono::DateTime::parse_from_rfc3339(&results.meta.started_at).unwrap_or_else(|_| chrono::Utc::now().into());
     
-    for (i, v) in results.vulns.iter().enumerate() {
+    let findings = crate::report_view::defensible_findings(results);
+    for (i, v) in findings.iter().enumerate() {
         let phase = match categorize_vuln(v).as_str() {
             "web" | "api" => "recon",
             "credential" => "credential-access",
@@ -3868,7 +4874,7 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
     for (pi, path) in results.attack_paths.iter().enumerate() {
         for (si, step) in path.steps.iter().enumerate() {
             items.push(VulnTimelineItem {
-                timestamp: (base_time + chrono::Duration::seconds((results.vulns.len() * 30 + pi * 10 + si) as i64)).to_rfc3339(),
+                timestamp: (base_time + chrono::Duration::seconds((findings.len() * 30 + pi * 10 + si) as i64)).to_rfc3339(),
                 title: format!("Path {}: {}", pi + 1, step.title),
                 phase: step.tool.as_deref().unwrap_or("exploit").to_string(),
                 severity: "medium".to_string(),
@@ -3892,13 +4898,14 @@ struct MitreHeatmapItem {
 
 fn build_mitre_heatmap_data(results: &ReconResults) -> Vec<MitreHeatmapItem> {
     let mut items = Vec::new();
+    let findings = crate::report_view::defensible_findings(results);
     
     let techniques = vec![
         ("reconnaissance", "T1590", "Active Scanning", results.ports.iter().any(|p| p.open)),
         ("reconnaissance", "T1598", "Phishing for Information", false),
-        ("initial-access", "T1190", "Exploit Public-Facing Application", results.vulns.iter().any(|v| matches!(v.severity, Severity::Critical | Severity::High))),
+        ("initial-access", "T1190", "Exploit Public-Facing Application", findings.iter().any(|v| matches!(v.severity, Severity::Critical | Severity::High))),
         ("initial-access", "T1078", "Valid Accounts", false), // No credentials field
-        ("execution", "T1059", "Command and Scripting Interpreter", results.vulns.iter().any(|v| v.title.to_lowercase().contains("rce") || v.title.to_lowercase().contains("command"))),
+        ("execution", "T1059", "Command and Scripting Interpreter", findings.iter().any(|v| v.title.to_lowercase().contains("rce") || v.title.to_lowercase().contains("command"))),
         ("persistence", "T1505", "Server Software Component", false),
         ("privilege-escalation", "T1068", "Exploitation for Privilege Escalation", results.attack_paths.iter().any(|p| p.steps.iter().any(|s| s.tool.as_deref().unwrap_or("").to_lowercase().contains("priv") || s.title.to_lowercase().contains("privilege")))),
         ("defense-evasion", "T1070", "Indicator Removal", false),
@@ -3937,57 +4944,55 @@ struct RemediationItem {
 
 fn build_remediation_data(results: &ReconResults) -> Vec<RemediationItem> {
     let mut items = Vec::new();
-    
-    // Critical vulns first
-    for v in results.vulns.iter().filter(|v| matches!(v.severity, Severity::Critical)) {
+    let findings = crate::report_view::defensible_findings(results);
+
+    // A finding that shares a title and an affected asset with another
+    // one is the same piece of work. The register already de-duplicates by
+    // root cause, but two distinct root causes can still land on the same
+    // asset with the same remedy (two headers on the same host, for
+    // example) — the tracker shows one row per unit of work, not one row
+    // per header.
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut push = |items: &mut Vec<RemediationItem>,
+                    seen: &mut Vec<(String, String)>,
+                    v: &VulnFinding,
+                    priority: &str,
+                    effort: &str,
+                    action: &str| {
+        let key = (v.title.clone(), v.affected.clone());
+        if seen.contains(&key) {
+            return;
+        }
+        seen.push(key);
         items.push(RemediationItem {
-            priority: "critical".to_string(),
+            priority: priority.to_string(),
             title: v.title.clone(),
             asset: v.affected.clone(),
-            severity: "critical".to_string(),
-            effort: "High".to_string(),
-            action: "Patch immediately / apply workaround".to_string(),
+            severity: priority.to_string(),
+            effort: effort.to_string(),
+            action: action.to_string(),
             description: v.description.clone(),
         });
+    };
+    
+    // Critical vulns first
+    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Critical)) {
+        push(&mut items, &mut seen, v, "critical", "High", "Patch immediately / apply workaround");
     }
     
     // High vulns
-    for v in results.vulns.iter().filter(|v| matches!(v.severity, Severity::High)) {
-        items.push(RemediationItem {
-            priority: "high".to_string(),
-            title: v.title.clone(),
-            asset: v.affected.clone(),
-            severity: "high".to_string(),
-            effort: "Medium".to_string(),
-            action: "Patch within 7 days".to_string(),
-            description: v.description.clone(),
-        });
+    for v in findings.iter().filter(|v| matches!(v.severity, Severity::High)) {
+        push(&mut items, &mut seen, v, "high", "Medium", "Patch within 7 days");
     }
     
     // Medium vulns
-    for v in results.vulns.iter().filter(|v| matches!(v.severity, Severity::Medium)).take(10) {
-        items.push(RemediationItem {
-            priority: "medium".to_string(),
-            title: v.title.clone(),
-            asset: v.affected.clone(),
-            severity: "medium".to_string(),
-            effort: "Medium".to_string(),
-            action: "Patch within 30 days".to_string(),
-            description: v.description.clone(),
-        });
+    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).take(10) {
+        push(&mut items, &mut seen, v, "medium", "Medium", "Patch within 30 days");
     }
     
     // Misconfigurations
-    for v in results.vulns.iter().filter(|v| matches!(v.severity, Severity::Low | Severity::Info) && categorize_vuln(v) == "config").take(5) {
-        items.push(RemediationItem {
-            priority: "low".to_string(),
-            title: v.title.clone(),
-            asset: v.affected.clone(),
-            severity: "low".to_string(),
-            effort: "Low".to_string(),
-            action: "Harden configuration".to_string(),
-            description: v.description.clone(),
-        });
+    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Low | Severity::Info) && categorize_vuln(v) == "config").take(5) {
+        push(&mut items, &mut seen, v, "low", "Low", "Harden configuration");
     }
     
     items
@@ -4025,11 +5030,22 @@ fn build_evidence_data(results: &ReconResults) -> Vec<EvidenceItem> {
     }
     
     // Vulnerability evidence
-    for v in &results.vulns {
+    for v in crate::report_view::defensible_findings(results) {
         items.push(EvidenceItem {
             category: "Vulnerability".to_string(),
             content: format!("{}: {}", v.title, v.evidence),
             source: Some("vuln_scan".to_string()),
+        });
+    }
+
+    // Hardening notes are real observations, but they are not
+    // vulnerabilities. They belong in the evidence explorer under their own
+    // category so nobody reads them as validated weaknesses.
+    for t in crate::report_view::hardening_notes(results) {
+        items.push(EvidenceItem {
+            category: "Hardening Note".to_string(),
+            content: format!("{}: {}", t.technique, t.evidence),
+            source: Some("redteam".to_string()),
         });
     }
     
@@ -4221,10 +5237,26 @@ fn rt_empty(msg: &str) -> String {
 }
 
 /// The §27.16 red-team assessment block.
+/// The attacker outcome a severity implies, in business language.
+///
+/// This is deliberately *generic*. The report's job here is to say what a
+/// class of severity means for the target, not to re-state each finding's
+/// title and description — the findings table already carries those, and
+/// repeating them is what made the Business Impact subsection read as a
+/// second findings list.
+fn business_outcome_for(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "Remote compromise of the affected surface without authentication, or direct exposure of protected data.",
+        Severity::High => "A reachable attacker can act on the affected surface; the business impact depends on what sits behind it.",
+        Severity::Medium => "The affected surface is weaker than intended; exploitation needs a precondition or a user interaction.",
+        Severity::Low => "Limited direct impact; relevant mainly as a hardening and defence-in-depth item.",
+        Severity::Info => "No direct attacker outcome was established; recorded for completeness.",
+    }
+}
+
 fn red_team_assessment_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Red Team Assessment", "🎯"));
-
     // ---------------------------------------------------------------------
     // Initial Access Opportunities
     // ---------------------------------------------------------------------
@@ -4257,7 +5289,8 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
     }
     // Web surfaces with a confirmed finding are the strongest initial-access
     // candidates in a web engagement.
-    for v in &results.vulns {
+    let findings = crate::report_view::defensible_findings(results);
+    for v in &findings {
         if v.confidence.eq_ignore_ascii_case("CONFIRMED") {
             entry_points.push((
                 v.affected.clone(),
@@ -4267,14 +5300,28 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         }
     }
     // Red-team findings that grant access or reveal a weakness.
-    for t in results.redteam.all() {
-        if t.confidence.eq_ignore_ascii_case("CONFIRMED") {
-            entry_points.push((
-                t.target_url.clone(),
-                format!("{} — {}", t.category, t.technique),
-                t.evidence.chars().take(240).collect(),
-            ));
+    //
+    // A red-team observation that was promoted into the findings register
+    // is the *same* weakness as its finding. Listing both put the same
+    // entry point in this table twice — once as "Confirmed weakness — X"
+    // and once as "Category — technique" — so the table claimed more
+    // entry points than the engagement established.
+    let promoted: Vec<&crate::types::RedTeamTest> = findings
+        .iter()
+        .filter_map(|v| crate::report_view::origin_probe(results, v))
+        .collect();
+    for t in crate::report_view::substantive_observations(results) {
+        if !t.confidence.eq_ignore_ascii_case("CONFIRMED") {
+            continue;
         }
+        if promoted.iter().any(|p| std::ptr::eq(*p, t)) {
+            continue;
+        }
+        entry_points.push((
+            t.target_url.clone(),
+            format!("{} — {}", t.category, t.technique),
+            t.evidence.chars().take(240).collect(),
+        ));
     }
 
     if entry_points.is_empty() {
@@ -4473,34 +5520,34 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         h.push_str("</tbody></table>");
 
         // The API surface.
+        //
+        // The route inventory itself lives in exactly one place — the
+        // "API Endpoints Discovered" section, where it is collapsed on
+        // (method, path, type). Reprinting the raw rows here produced two
+        // tables of the same data under two different collapse rules, so
+        // the operator saw a different route count in each. This
+        // subsection carries the *summary* and points at the inventory.
         h.push_str("<h4>API surface</h4>");
-        if results.api_endpoints.is_empty() {
+        let api_summary = summarise_api_surface(results);
+        if api_summary.distinct_routes == 0 {
             h.push_str(&rt_empty("No API endpoint was discovered in this engagement."));
         } else {
             h.push_str(&format!(
-                "<p>{} API endpoint(s) discovered.</p>",
-                results.api_endpoints.len()
+                "<p>{} distinct API route(s) across {} host(s), from {} raw discovery \
+                 record(s). {} route(s) were observed without a credential, {} required \
+                 one and {} were seen both ways.</p>",
+                api_summary.distinct_routes,
+                api_summary.distinct_hosts,
+                api_summary.raw_records,
+                api_summary.unauthenticated_routes,
+                api_summary.authenticated_routes,
+                api_summary.mixed_auth_routes,
             ));
             h.push_str(
-                r###"<table><thead><tr><th>Method</th><th>Path</th><th>Type</th><th>Auth required</th><th>Parameters</th></tr></thead><tbody>"###,
+                "<p class='muted'>The full route inventory — method, path, type, \
+                 authentication requirement, parameters and the base URLs each route was \
+                 seen on — is in the <b>API Endpoints Discovered</b> section.</p>",
             );
-            for e in results.api_endpoints.iter().take(50) {
-                h.push_str(&format!(
-                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{}</td><td class='muted'>{}</td></tr>",
-                    html_escape(&e.method),
-                    html_escape(&e.path),
-                    api_type_label(&e.api_type),
-                    if e.auth_required { "yes" } else { "no" },
-                    html_escape(
-                        &e.parameters
-                            .iter()
-                            .map(|p| p.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                ));
-            }
-            h.push_str("</tbody></table>");
         }
     }
 
@@ -4563,20 +5610,59 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             html_escape(&nb.group.join(", "))
         ));
     }
-    // Enumeration findings are an identity finding.
+    // Enumeration differentials are an identity signal.
+    //
+    // These rows are already rendered — with their technique, target and
+    // evidence — in the Red Team Operations section and, when they met the
+    // reporting bar, in the findings table. Re-listing them here printed
+    // the same titles a third time. This subsection instead states what
+    // the identity surface *was* — how many enumeration differentials
+    // were observed, on how many distinct hosts, and which parameters
+    // carried the oracle — so the reader learns something new instead of
+    // re-reading the same list.
     let enum_findings = &rt.enumeration;
     if !enum_findings.is_empty() {
         identity_rows += 1;
-        identity_html.push_str("<h4>Account-enumeration oracles</h4><ul>");
+        let mut enum_hosts: Vec<String> = Vec::new();
+        let mut enum_params: Vec<String> = Vec::new();
+        let mut enum_techniques: Vec<String> = Vec::new();
         for t in enum_findings {
-            identity_html.push_str(&format!(
-                "<li><b>{}</b> at <code>{}</code> — {}</li>",
-                html_escape(&t.technique),
-                html_escape(&t.target_url),
-                html_escape(&t.description)
-            ));
+            let host = api_base_of(&t.target_url);
+            if !enum_hosts.contains(&host) {
+                enum_hosts.push(host);
+            }
+            if let Some(p) = &t.parameter {
+                if !enum_params.contains(p) {
+                    enum_params.push(p.clone());
+                }
+            }
+            if !enum_techniques.contains(&t.technique) {
+                enum_techniques.push(t.technique.clone());
+            }
         }
-        identity_html.push_str("</ul>");
+        enum_params.sort();
+        identity_html.push_str("<h4>Account-enumeration surface</h4>");
+        identity_html.push_str(&format!(
+            "<p>{} enumeration differential(s) were observed across {} host(s), using {} \
+             distinct technique(s){}.</p>",
+            enum_findings.len(),
+            enum_hosts.len(),
+            enum_techniques.len(),
+            if enum_params.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", against the parameter(s) <code>{}</code>",
+                    html_escape(&enum_params.join(", "))
+                )
+            }
+        ));
+        identity_html.push_str(&format!(
+            "<p class='muted'>Hosts: <code>{}</code>. Each differential's technique, target \
+             URL and evidence are listed once, in the <b>Red Team Operations</b> section; any \
+             that met the reporting bar also appears in the findings table.</p>",
+            html_escape(&enum_hosts.join("</code>, <code>"))
+        ));
     }
 
     if identity_rows == 0 {
@@ -4871,8 +5957,15 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
 
     // Cloud metadata exposure would surface as an SSRF finding, in either
     // the confirmed-finding register or the red-team operation results.
-    let mut cloud_findings: Vec<(String, String)> = Vec::new();
-    for v in &results.vulns {
+    //
+    // The subsection reports the *shape* of the cloud/container exposure,
+    // not a second copy of the finding titles: re-listing them here gave
+    // the operator the same titles again with no cloud-specific
+    // information added.
+    let mut cloud_assets: Vec<String> = Vec::new();
+    let mut cloud_weakness_count = 0usize;
+    let mut cloud_probe_count = 0usize;
+    for v in crate::report_view::defensible_findings(results) {
         let hay = format!("{} {}", v.title, v.description).to_ascii_lowercase();
         if hay.contains("metadata")
             || hay.contains("169.254.169.254")
@@ -4881,10 +5974,13 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             || hay.contains("container")
             || hay.contains("docker")
         {
-            cloud_findings.push((v.title.clone(), v.description.clone()));
+            cloud_weakness_count += 1;
+            if !cloud_assets.contains(&v.affected) {
+                cloud_assets.push(v.affected.clone());
+            }
         }
     }
-    for t in results.redteam.all() {
+    for t in crate::report_view::substantive_observations(results) {
         let hay = format!("{} {} {}", t.technique, t.description, t.evidence).to_ascii_lowercase();
         if hay.contains("metadata")
             || hay.contains("169.254.169.254")
@@ -4892,7 +5988,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             || hay.contains("kubernetes")
             || hay.contains("container")
         {
-            cloud_findings.push((t.technique.clone(), t.description.clone()));
+            cloud_probe_count += 1;
         }
     }
 
@@ -4901,23 +5997,36 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         .iter()
         .any(|p| matches!(p.port, 2375 | 2376 | 6443 | 10250 | 10255));
 
-    if cloud_findings.is_empty() && !has_container_ports {
+    if cloud_weakness_count == 0 && cloud_probe_count == 0 && !has_container_ports {
         h.push_str(&rt_empty(
             "No cloud or container exposure was identified. No cloud metadata endpoint was \
              reachable through a server-side request, and no Docker or Kubernetes management \
              port was open.",
         ));
     } else {
-        if !cloud_findings.is_empty() {
-            h.push_str("<ul>");
-            for (title, description) in &cloud_findings {
-                h.push_str(&format!(
-                    "<li><b>{}</b> — {}</li>",
-                    html_escape(title),
-                    html_escape(description)
-                ));
-            }
-            h.push_str("</ul>");
+        if cloud_weakness_count > 0 || cloud_probe_count > 0 {
+            h.push_str(&format!(
+                "<p>{} cloud/container-related weakness(es) and {} related probe(s) were \
+                 recorded{}</p>",
+                cloud_weakness_count,
+                cloud_probe_count,
+                if cloud_assets.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", affecting {} distinct asset(s)",
+                        cloud_assets.len()
+                    )
+                }
+            ));
+            h.push_str(
+                "<p class='muted'>The specific weaknesses, their evidence and their \
+                 remediation are in the <b>All Findings</b> table and the \
+                 <b>Hardening Notes</b> section. Cloud IAM enumeration, container-escape \
+                 validation and cloud-metadata credential validation were <b>not</b> \
+                 performed — they need credentials or write access to the cluster, and \
+                 neither was in scope.</p>",
+            );
         }
         if has_container_ports {
             h.push_str(&format!(
@@ -5007,22 +6116,22 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
          hypotheses that name a technique. A mapping is a classification, not an exploit.",
     ));
 
-    let mut mitre: Vec<(String, String, String)> = Vec::new(); // (technique, source, detail)
-    for v in &results.vulns {
+    let mut mitre: Vec<(String, String, String)> = Vec::new(); // (technique, source, where)
+    for v in crate::report_view::defensible_findings(results) {
         if let Some(m) = vuln_technique(v) {
-            mitre.push((
-                m.to_string(),
-                "finding (category-derived)".into(),
-                format!("{} — {}", v.title, v.affected),
-            ));
+            // The mapping table answers *where* a technique was exercised,
+            // not *what* was found. Re-printing the finding title in this
+            // column gave the operator the same titles for the fourth
+            // time; the asset is the part this axis adds.
+            mitre.push((m.to_string(), "finding (category-derived)".into(), v.affected.clone()));
         }
     }
-    for t in results.redteam.all() {
+    for t in crate::report_view::substantive_observations(results) {
         if let Some(m) = &t.mitre {
             mitre.push((
                 m.clone(),
                 "validated".into(),
-                format!("{} — {}", t.category, t.target_url),
+                format!("{} — {}", t.category, api_base_of(&t.target_url)),
             ));
         }
     }
@@ -5031,7 +6140,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             mitre.push((
                 hy.technique.clone(),
                 "hypothesis".into(),
-                format!("{} — {}", hy.id, hy.potential_weakness),
+                format!("{} — {}", hy.id, hy.target),
             ));
         }
     }
@@ -5043,7 +6152,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         ));
     } else {
         h.push_str(
-            r###"<table><thead><tr><th>Technique</th><th>Source</th><th>Detail</th></tr></thead><tbody>"###,
+            r###"<table><thead><tr><th>Technique</th><th>Source</th><th>Where it was exercised</th></tr></thead><tbody>"###,
         );
         for (technique, source, detail) in &mitre {
             h.push_str(&format!(
@@ -5143,9 +6252,8 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
          attacker outcome rather than as a vulnerability name.",
     ));
 
-    let confirmed: Vec<&VulnFinding> = results
-        .vulns
-        .iter()
+    let confirmed: Vec<&VulnFinding> = crate::report_view::defensible_findings(results)
+        .into_iter()
         .filter(|v| v.confidence.eq_ignore_ascii_case("CONFIRMED"))
         .collect();
 
@@ -5157,18 +6265,56 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         ));
     } else {
         if !confirmed.is_empty() {
-            h.push_str("<ul>");
-            for v in &confirmed {
+            // The impact is stated as an aggregate, not as a second copy of
+            // the findings table. Re-listing every finding title here gave
+            // the operator the same list a fourth time and buried the
+            // sentence that actually mattered: how much of the surface is
+            // affected and how bad it is.
+            h.push_str(&format!(
+                "<p>{} finding(s) were confirmed by a live differential probe. Their \
+                 effect on the business, grouped by severity:</p>",
+                confirmed.len()
+            ));
+            h.push_str(
+                r###"<table><thead><tr><th>Severity</th><th>Findings</th><th>Distinct assets affected</th><th>Attacker outcome</th></tr></thead><tbody>"###,
+            );
+            for sev in [
+                Severity::Critical,
+                Severity::High,
+                Severity::Medium,
+                Severity::Low,
+                Severity::Info,
+            ] {
+                let group: Vec<&&VulnFinding> =
+                    confirmed.iter().filter(|v| v.severity == sev).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let mut assets: Vec<String> = Vec::new();
+                for v in &group {
+                    for a in v.affected.split(',') {
+                        let a = a.trim();
+                        if !a.is_empty() && !assets.contains(&a.to_string()) {
+                            assets.push(a.to_string());
+                        }
+                    }
+                }
                 h.push_str(&format!(
-                    "<li><span class='chip' style='background:{}'>{}</span> <b>{}</b> — \
-                     {}</li>",
-                    sev_color(&v.severity),
-                    sev_label(&v.severity),
-                    html_escape(&v.title),
-                    html_escape(&vuln_remediation(v))
+                    "<tr><td><span class='chip' style='background:{}'>{}</span></td><td>{}</td>\
+                     <td>{}</td><td class='muted'>{}</td></tr>",
+                    sev_color(&sev),
+                    sev_label(&sev),
+                    group.len(),
+                    assets.len(),
+                    html_escape(&business_outcome_for(sev))
                 ));
             }
-            h.push_str("</ul>");
+            h.push_str("</tbody></table>");
+            h.push_str(
+                "<p class='muted'>Per-finding evidence, reproduction steps and the \
+                 exploitation guidance for each of these are in the <b>All Findings</b> \
+                 table — click a title for the drill-down.</p>",
+            );
         }
         // The chain impact from the attack paths.
         if !results.attack_paths.is_empty() {
@@ -5275,13 +6421,11 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         ));
     }
 
-    // Scope refusals are evidence too.
+    // Scope refusals are evidence too — but a wall of them buries the
+    // report. Group them by the host that was refused and cap the detail.
     if !results.scope_denials.is_empty() {
-        h.push_str("<h4>Scope enforcement — refused requests</h4><ul>");
-        for d in &results.scope_denials {
-            h.push_str(&format!("<li class='muted'>{}</li>", html_escape(d)));
-        }
-        h.push_str("</ul>");
+        h.push_str("<h4>Scope enforcement — refused requests</h4>");
+        h.push_str(&scope_denial_summary(&results.scope_denials));
     }
 
     // ---------------------------------------------------------------------
@@ -5300,45 +6444,57 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
              remediate. The recommendations below are about process, not about defects.",
         ));
     } else {
+        // The per-item remediation checklist already exists, twice, in the
+        // deliverable: the **Remediation Tracker** (a working checklist with
+        // checkboxes and CSV/JSON export) and the **Remediation Priority
+        // Matrix**. Re-rendering the actions here produced a third copy of
+        // the same table. This subsection states the *shape* of the
+        // remediation load and points at the two canonical sections.
+        let mut by_sev: Vec<(Severity, usize)> = Vec::new();
+        for sev in [
+            Severity::Critical,
+            Severity::High,
+            Severity::Medium,
+            Severity::Low,
+            Severity::Info,
+        ] {
+            let n = confirmed.iter().filter(|v| v.severity == sev).count();
+            if n > 0 {
+                by_sev.push((sev, n));
+            }
+        }
+        h.push_str(&format!(
+            "<p>{} finding(s) carry a remediation action. The work is ordered by \
+             severity:</p>",
+            confirmed.len()
+        ));
         h.push_str(
-            r###"<table><thead><tr><th>Priority</th><th>Action</th><th>Addresses</th></tr></thead><tbody>"###,
+            r###"<table><thead><tr><th>Severity</th><th>Findings requiring action</th><th>Priority band</th></tr></thead><tbody>"###,
         );
-        // Confirmed findings first, by severity.
-        let mut sorted: Vec<&VulnFinding> = confirmed.clone();
-        sorted.sort_by_key(|v| match v.severity {
-            Severity::Critical => 0,
-            Severity::High => 1,
-            Severity::Medium => 2,
-            Severity::Low => 3,
-            Severity::Info => 4,
-        });
-        for (i, v) in sorted.iter().enumerate() {
+        for (sev, n) in &by_sev {
+            let band = match sev {
+                Severity::Critical => "P1 — fix immediately",
+                Severity::High => "P2 — fix in the current cycle",
+                Severity::Medium => "P3 — schedule",
+                Severity::Low => "P4 — plan",
+                Severity::Info => "P5 — review",
+            };
             h.push_str(&format!(
                 "<tr><td><span class='chip' style='background:{}'>{}</span></td><td>{}</td>\
                  <td class='muted'>{}</td></tr>",
-                sev_color(&v.severity),
-                sev_label(&v.severity),
-                html_escape(&vuln_remediation(v)),
-                html_escape(&v.affected)
-            ));
-            let _ = i;
-        }
-        // Red-team remediations, de-duplicated.
-        for t in results.redteam.all() {
-            if t.remediation.trim().is_empty() {
-                continue;
-            }
-            h.push_str(&format!(
-                "<tr><td><span class='chip' style='background:{}'>{}</span></td><td>{}</td>\
-                 <td class='muted'>{} — {}</td></tr>",
-                sev_color(&t.severity),
-                sev_label(&t.severity),
-                html_escape(&t.remediation),
-                html_escape(&t.technique),
-                html_escape(&t.target_url)
+                sev_color(sev),
+                sev_label(sev),
+                n,
+                html_escape(band)
             ));
         }
         h.push_str("</tbody></table>");
+        h.push_str(
+            "<p class='muted'>The action list itself — one row per finding, with the \
+             asset, the fix and the effort estimate — is in the <b>Remediation Tracker</b> \
+             and the <b>Remediation Priority Matrix</b> sections, both of which can be \
+             exported as CSV or JSON.</p>",
+        );
     }
 
     // Process recommendations that follow from the engagement itself.
@@ -5932,6 +7088,322 @@ mod tests {
         assert!(
             !html.contains("AI-DRIVEN"),
             "a fixed-phase run must not claim AI-driven control"
+        );
+    }
+
+    // =====================================================================
+    // §20 — the report must not lie about what happened
+    // =====================================================================
+
+    /// An AI-driven engagement must never claim the agent was offline.
+    ///
+    /// The defect this guards against was real: the executive summary
+    /// keyed off `results.ai_report` being `None`, and the OODA path
+    /// *always* leaves it `None` (only the fixed-phase path writes a prose
+    /// report). So every model-driven engagement rendered "the AI agent was
+    /// offline" while the decision log recorded a dozen model turns.
+    ///
+    /// The driver must come from the decision log, not from the presence
+    /// of a prose summary.
+    #[test]
+    fn an_ai_driven_run_never_claims_the_agent_was_offline() {
+        let mut results = sample_results();
+        results.ai_report = None; // the OODA path's normal state
+        results.ai_decisions = vec![crate::types::AiDecision {
+            stage: "recursive-observe".into(),
+            decision: "web_dir_enum".into(),
+            rationale: "the web surface is still unmapped".into(),
+        }];
+
+        let html = build_html(&results);
+        let lowered = html.to_lowercase();
+        assert!(
+            !lowered.contains("agent was offline"),
+            "an AI-driven run must not claim the agent was offline"
+        );
+        assert!(
+            !lowered.contains("the model did not drive this engagement"),
+            "an AI-driven run must not claim the model did not drive it"
+        );
+        assert!(
+            html.contains("AI-DRIVEN"),
+            "an AI-driven run must carry the AI-DRIVEN badge"
+        );
+    }
+
+    /// A hardening note is a real observation but doctrine §13.6 says it is
+    /// not a standalone finding. It must have its own section and must not
+    /// reach the findings table, the risk score or the remediation tracker.
+    #[test]
+    fn a_hardening_note_is_quarantined_from_the_findings_table() {
+        let mut results = sample_results();
+        // A CORS wildcard: Access-Control-Allow-Origin: * with no
+        // credentials. Real, worth recording, not a finding.
+        results.redteam.access_control.push(crate::types::RedTeamTest {
+            category: crate::types::redteam_cat::HARDENING_NOTE.into(),
+            technique: "CORS wildcard policy".into(),
+            target_url: "http://example.test/".into(),
+            parameter: None,
+            payload: String::new(),
+            severity: Severity::Low,
+            confidence: "CONFIRMED".into(),
+            evidence: "Access-Control-Allow-Origin: * | Access-Control-Allow-Credentials: absent"
+                .into(),
+            description: "The server returns Access-Control-Allow-Origin: * with no credentials."
+                .into(),
+            remediation: "Restrict the allowed origins.".into(),
+            mitre: None,
+            cwe: None,
+            cvss: None,
+        });
+
+        let html = build_html(&results);
+
+        // It has its own section.
+        assert!(
+            html.contains("Hardening Notes"),
+            "the Hardening Notes section must exist"
+        );
+
+        // It is not in the findings table. The table is the `<table>` that
+        // follows the "All Findings" heading.
+        let table = html
+            .split("All Findings")
+            .nth(1)
+            .and_then(|rest| {
+                let start = rest.find("<table")?;
+                let end = rest[start..].find("</table>")? + start;
+                Some(&rest[start..end])
+            })
+            .expect("the findings table must exist");
+        assert!(
+            !table.contains("CORS wildcard policy"),
+            "a hardening note must not appear in the findings table"
+        );
+
+        // And it did not inflate the risk score.
+        let score = compute_risk_score(&results);
+        assert_eq!(
+            score, 15,
+            "only the defensible finding may contribute to the risk score"
+        );
+    }
+
+    /// A kill-chain stage the engagement never entered is *not reached*,
+    /// not *pending*. "Pending" implies queued work the engagement never
+    /// promised.
+    #[test]
+    fn an_unreached_kill_chain_stage_is_not_reached_not_pending() {
+        let results = sample_results();
+        let phases = build_kill_chain_phases(&results);
+        assert!(
+            !phases.is_empty(),
+            "the kill chain must have stages"
+        );
+        for p in &phases {
+            assert!(
+                matches!(
+                    p.status.as_str(),
+                    "completed" | "active" | "not-reached" | "pending"
+                ),
+                "kill-chain stage '{}' has an unknown status '{}'",
+                p.id,
+                p.status
+            );
+            assert!(
+                p.status != "pending",
+                "kill-chain stage '{}' must not be labelled pending — it was \
+                 never entered",
+                p.id
+            );
+        }
+        assert!(
+            phases.iter().any(|p| p.status == "not-reached"),
+            "a recon-only engagement must have at least one not-reached stage"
+        );
+    }
+
+    /// The API route inventory is collapsed on (method, path, type). The
+    /// same route seen on two base URLs is one row with a "Seen on" list,
+    /// not two rows.
+    #[test]
+    fn the_api_table_collapses_duplicate_routes() {
+        use crate::modules::api_discovery::{ApiEndpoint, ApiType};
+
+        let mut results = sample_results();
+        results.api_endpoints = vec![
+            ApiEndpoint {
+                url: "http://a.example.test/api/users".into(),
+                method: "GET".into(),
+                path: "/api/users".into(),
+                api_type: ApiType::Rest,
+                spec_url: None,
+                title: None,
+                description: None,
+                parameters: vec![],
+                auth_required: false,
+                source: "test".into(),
+            },
+            ApiEndpoint {
+                url: "http://b.example.test/api/users".into(),
+                method: "GET".into(),
+                path: "/api/users".into(),
+                api_type: ApiType::Rest,
+                spec_url: None,
+                title: None,
+                description: None,
+                parameters: vec![],
+                auth_required: false,
+                source: "test".into(),
+            },
+        ];
+
+        let summary = summarise_api_surface(&results);
+        assert_eq!(
+            summary.distinct_routes, 1,
+            "the same (method, path, type) seen twice is one route"
+        );
+        assert_eq!(
+            summary.raw_records, 2,
+            "the raw discovery count is still two"
+        );
+        assert_eq!(
+            summary.distinct_hosts, 2,
+            "both base URLs must still be reported"
+        );
+    }
+
+    /// Every finding's exploitation guidance is guidance, never a record of
+    /// exploitation. The rail and the proof basis are not optional.
+    #[test]
+    fn every_finding_carries_a_not_executed_rail_and_a_proof_basis() {
+        let mut results = sample_results();
+        // A CVE-derived finding: a version-verified advisory match, never a
+        // live trigger. The CVE entry in the register is the authority —
+        // the proof basis must be derived from it, not from the wording of
+        // the finding's evidence string.
+        results.cves.push(crate::types::CveEntry {
+            id: "CVE-2024-0001".into(),
+            product: "OpenSSL".into(),
+            description: "advisory".into(),
+            severity: "HIGH".into(),
+            score: 7.5,
+            url: "https://nvd.nist.gov/vuln/detail/CVE-2024-0001".into(),
+            cvss_vector: None,
+            exploit_available: false,
+            exploit_sources: vec![],
+            published_date: None,
+            modified_date: None,
+            version: Some("1.1.1".into()),
+            match_kind: "version".into(),
+        });
+        results.vulns.push(VulnFinding {
+            title: "OpenSSL — CVE-2024-0001".into(),
+            severity: Severity::High,
+            confidence: "LIKELY".into(),
+            cve: Some("CVE-2024-0001".into()),
+            affected: "http://example.test:443/".into(),
+            evidence: "version 1.1.1 matched the advisory's affected range".into(),
+            description: "version match".into(),
+            reference: Some("https://nvd.nist.gov/vuln/detail/CVE-2024-0001".into()),
+            exploit_available: None,
+            exploit_sources: vec![],
+            remediation_priority: Some(2),
+            next_steps: vec![],
+        });
+
+        let details = crate::report_view::build_finding_details(&results);
+        assert_eq!(
+            details.len(),
+            results.vulns.len(),
+            "every register entry must have a drill-down"
+        );
+        for d in &details {
+            assert!(
+                d.exploitation.safety.contains("NOT executed"),
+                "finding '{}' has guidance without the not-executed rail: {}",
+                d.title,
+                d.exploitation.safety
+            );
+            assert!(
+                !d.exploitation.steps.is_empty(),
+                "finding '{}' has no exploitation guidance steps",
+                d.title
+            );
+            assert!(
+                matches!(
+                    d.proof_basis.as_str(),
+                    "executed-live" | "static-analysis-unexecuted" | "unverified"
+                ),
+                "finding '{}' has an unknown proof basis '{}'",
+                d.title,
+                d.proof_basis
+            );
+        }
+
+        // The CVE finding is a static conclusion, never a live trigger.
+        let cve = details
+            .iter()
+            .find(|d| d.cve.is_some())
+            .expect("the CVE finding must have a drill-down");
+        assert_eq!(
+            cve.proof_basis, "static-analysis-unexecuted",
+            "a CVE match must never be presented as an executed proof"
+        );
+        assert!(
+            cve.proof_basis_note.to_lowercase().contains("not"),
+            "the CVE proof basis must explain that it was not triggered: {}",
+            cve.proof_basis_note
+        );
+    }
+
+    /// A CVE whose product/version was never verified must never reach the
+    /// findings register as a version match, and a finding that merely
+    /// *mentions* a CVE without a verified advisory behind it is
+    /// `unverified`, never a static-analysis conclusion.
+    #[test]
+    fn an_unverified_cve_never_becomes_a_static_analysis_conclusion() {
+        let mut results = sample_results();
+        // A keyword hit: no observed product, no observed version.
+        results.cves.push(crate::types::CveEntry {
+            id: "CVE-2024-9999".into(),
+            product: String::new(),
+            description: "keyword hit".into(),
+            severity: "HIGH".into(),
+            score: 8.8,
+            url: "https://example.test/CVE-2024-9999".into(),
+            cvss_vector: None,
+            exploit_available: false,
+            exploit_sources: vec![],
+            published_date: None,
+            modified_date: None,
+            version: None,
+            match_kind: "keyword".into(),
+        });
+        results.vulns.push(VulnFinding {
+            title: "Something — CVE-2024-9999".into(),
+            severity: Severity::High,
+            confidence: "UNCONFIRMED".into(),
+            cve: Some("CVE-2024-9999".into()),
+            affected: "http://example.test/".into(),
+            evidence: "keyword hit with no observed product or version".into(),
+            description: "keyword hit".into(),
+            reference: None,
+            exploit_available: None,
+            exploit_sources: vec![],
+            remediation_priority: None,
+            next_steps: vec![],
+        });
+
+        let details = crate::report_view::build_finding_details(&results);
+        let cve = details
+            .iter()
+            .find(|d| d.cve.is_some())
+            .expect("the finding must have a drill-down");
+        assert_eq!(
+            cve.proof_basis, "unverified",
+            "a keyword CVE hit must not be dressed up as a version-verified \
+             static-analysis conclusion"
         );
     }
 }
