@@ -1,8 +1,8 @@
 use night_crawler::{ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, state, tui, types};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, ValueHint};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn log_verbose(verbose: bool, msg: &str) {
     if verbose {
@@ -213,6 +213,18 @@ struct Cli {
     /// Equivalent to running the binary with no target argument.
     #[arg(long)]
     tui: bool,
+
+    /// Re-render the report set from an archived `findings.json`.
+    ///
+    /// Loads a completed engagement's machine-readable results and writes a
+    /// fresh report folder (HTML + Markdown + CSV + JSON + graph exports)
+    /// without contacting the target again. Useful after a renderer
+    /// upgrade: the evidence archive is the record, the report is a
+    /// projection of it, and the projection can be rebuilt.
+    ///
+    /// The target argument is not required in this mode.
+    #[arg(long = "render-from", value_name = "FINDINGS_JSON")]
+    render_from: Option<PathBuf>,
 }
 
 async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<ai::NvClient> {
@@ -284,6 +296,34 @@ async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<
     }
 }
 
+/// Rebuild the report set from an archived engagement.
+///
+/// The archived `findings.json` is the record; the report is a projection
+/// of it. A renderer upgrade can therefore be applied to a finished
+/// engagement without touching the target again — which is the only way to
+/// check that the new report tells the truth about a real run.
+///
+/// This mode contacts nothing. It reads one file and writes one folder.
+fn render_from_mode(src: &Path, out_root: &Path) -> Result<()> {
+    let raw = std::fs::read_to_string(src)
+        .with_context(|| format!("reading archived results {}", src.display()))?;
+    let results: crate::types::ReconResults = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing archived results {}", src.display()))?;
+
+    eprintln!(
+        "\x1b[1;36m[render]\x1b[0m {} — {} finding(s), {} decision(s)",
+        results.target.input,
+        results.vulns.len(),
+        results.ai_decisions.len()
+    );
+
+    let html_path = night_crawler::report::write_reports(&results, out_root, None)
+        .context("writing the report set")?;
+
+    eprintln!("\x1b[1;32m[render]\x1b[0m report written to {}", html_path.display());
+    Ok(())
+}
+
 async fn list_models_mode(cli: &Cli, cfg: &config::Config) -> Result<()> {
     let (key, base) = if let Some(path) = &cli.provider_config {
         let setup = config::resolve_provider_input(&path.to_string_lossy())?;
@@ -330,6 +370,13 @@ async fn main() -> Result<()> {
     // --list-models mode
     if cli.list_models {
         return list_models_mode(&cli, &cfg).await;
+    }
+
+    // --render-from mode: rebuild the deliverable from an archived
+    // engagement. No target is contacted; the archive is the record and the
+    // report is a projection of it.
+    if let Some(src) = cli.render_from.clone() {
+        return render_from_mode(&src, &cli.output);
     }
 
     // --tui mode or no target provided → launch interactive TUI

@@ -34,6 +34,16 @@ Environment knobs (read once, at server start):
 ``MOCK_SUBAGENT``
     ``off`` disables the specialist sub-agent; ``on`` (the default)
     proposes one on the first planner round.
+``MOCK_EMPTY_ROUND``
+    Make the planner propose a round that names **no executable action** —
+    the "the model only logged an intention" failure. The engine must
+    record the round as rejected, with a reason, and carry on; it must not
+    accept the round as work done and must not pick a primitive on the
+    model's behalf.
+``MOCK_REPEAT_ACTION``
+    Make the planner re-propose one named action on every round, so
+    doctrine §7 ("never repeat completed actions") is exercised against a
+    model that never learns the lesson.
 
 **One process, one specialist.** The mock's "first planner round" is a
 *process* cursor, not an *engagement* cursor: once a specialist has been
@@ -453,6 +463,15 @@ def next_action(prompt=""):
     # the engine rejects its previous choice. A re-prompt carries the
     # rejection reason, so a model that recovers proves the agent kept it
     # in the loop instead of handing the next move to the fixed planner.
+    #
+    # `MOCK_EMPTY_ROUND` makes the model propose a round with no executable
+    # action at all — the "model only logged an intention" failure. The
+    # engine must record the round as REJECTED with a reason and continue,
+    # not silently accept it as work done.
+    #
+    # `MOCK_REPEAT_ACTION` makes the model propose an already-completed
+    # action on every round, so doctrine §7 ("never repeat completed
+    # actions") is exercised against a model that never learns.
     rejected = "REJECTED:" in prompt
     recovery = os.environ.get("MOCK_RECOVER_ACTION", "").strip()
     if rejected and recovery:
@@ -462,6 +481,28 @@ def next_action(prompt=""):
         return fixed, "Pinned action for guard verification."
 
     available, completed = parse_state(prompt)
+
+    # A model that keeps proposing completed work must be told so, not
+    # obeyed. This is the doctrine §7 repro.
+    #
+    # The action may already be **completed** — that is the whole point of
+    # the repro: the model is ignoring the ledger the engine put in front
+    # of it, and the engine has to veto the proposal rather than obey it.
+    # The engine's own availability list excludes completed actions, so a
+    # mock that only repeated *available* actions would never exercise the
+    # veto at all.
+    repeat = os.environ.get("MOCK_REPEAT_ACTION", "").strip()
+    if repeat and (repeat in available or repeat in completed):
+        return repeat, "Re-proposing the action that was already executed."
+
+    # A round with nothing executable in it: the model articulated a
+    # direction but named no primitive the engine can run.
+    if os.environ.get("MOCK_EMPTY_ROUND", "").strip().lower() in ("1", "on", "yes", "true"):
+        return "__none__", (
+            "I will look at the exposed surface once more before deciding what "
+            "to do next."
+        )
+
     if not available:
         # No vocabulary in the prompt (legacy decision contract): fall back
         # to the plain rotation.
@@ -540,16 +581,23 @@ def next_plan(prompt=""):
     action, rationale = next_action(prompt)
     available, completed = parse_state(prompt)
 
+    # An empty round (`MOCK_EMPTY_ROUND`) names no executable primitive at
+    # all. The plan must therefore carry no step and no executable intent —
+    # the engine has to reject the round, not dispatch something it chose
+    # on the model's behalf.
+    empty_round = action == "__none__"
+
     # The full plan: every rotation entry the engine can still run. This
     # mirrors what a real planner does — it keeps the todo list, not just
     # the one step it is dispatching now.
     steps = []
-    for candidate, candidate_rationale in ROTATION:
-        if available and candidate not in available:
-            continue
-        if candidate in completed:
-            continue
-        steps.append("%s: %s" % (candidate, candidate_rationale))
+    if not empty_round:
+        for candidate, candidate_rationale in ROTATION:
+            if available and candidate not in available:
+                continue
+            if candidate in completed:
+                continue
+            steps.append("%s: %s" % (candidate, candidate_rationale))
 
     # The `why` must not repeat the summary: the engine renders the
     # operator-facing rationale as "<direction> — <why>", so a `why` that
@@ -585,16 +633,20 @@ def next_plan(prompt=""):
         "goal_met": False,
         "goal_evidence": "",
         "summary": rationale,
-        "intents": [
-            {
-                "summary": rationale,
-                "action": action,
-                "target": "",
-                "why": why,
-                "chain": "",
-                "step": 1,
-            }
-        ],
+        "intents": (
+            []
+            if empty_round
+            else [
+                {
+                    "summary": rationale,
+                    "action": action,
+                    "target": "",
+                    "why": why,
+                    "chain": "",
+                    "step": 1,
+                }
+            ]
+        ),
         "steps": steps,
         "completed": [],
         "agents": agents,

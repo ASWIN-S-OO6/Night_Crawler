@@ -13,6 +13,24 @@ path = "src/main.rs"
 lto = true
 strip = true
 
+# `cargo test --release` inherits [profile.release], which means the test
+# harness is linked with fat LTO. A test binary contains the whole crate
+# plus every integration test, and on a small host (4 GB) that single link
+# gets OOM-killed — the compile "fails" with SIGKILL and no diagnostic.
+#
+# This profile keeps release optimisation but drops fat LTO, so the suite
+# can be linked and run:
+#
+#     cargo test --profile test-release
+#
+# It is a test-only profile; the shipped binary is still built with
+# `cargo build --release` and its fat LTO.
+[profile.test-release]
+inherits = "release"
+lto = false
+strip = false
+codegen-units = 16
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
