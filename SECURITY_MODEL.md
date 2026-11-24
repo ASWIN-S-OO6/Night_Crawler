@@ -133,6 +133,35 @@ The ledger is included in the persistent assessment evidence and the graphical r
 
 `src/report.rs` calls `SharedState::set_report_path()` after writing `report.html`. Terminal output can therefore identify the actual generated report rather than constructing an unrelated path.
 
+### Report Honesty and the Exploitation-Guidance Rail
+
+The HTML deliverable makes claims about what the engagement did, so the
+renderer is constrained the same way the engine is.
+
+- `src/report_view.rs` is the single authority on what is a finding. The
+  renderer calls `defensible_findings()` and never re-derives the set, so
+  the findings table, the risk score, the remediation tracker and the
+  executive summary cannot disagree with each other.
+- Doctrine §13.6 observations that are not standalone findings — a
+  permissive CORS policy, for example — are rendered as **hardening
+  notes** in their own section and are excluded from the findings register,
+  the risk score, the remediation tracker and the ATT&CK map.
+- Every finding states its **proof basis**: `executed-live`,
+  `static-analysis-unexecuted`, or `unverified`. A CVE-derived finding is
+  never `executed-live` and never carries `CONFIRMED` confidence.
+- The **How to exploit** drill-down is operator guidance, not a result.
+  Every guidance block states that it was **NOT executed against the
+  target**, names the preconditions, and travels with the finding's
+  confidence caveat. The commands are the operator's to run, under their
+  own authorisation.
+- Attack-path steps are **existence proofs** (`expose` / `validate` /
+  `corroborate`). A step that proposes payload delivery is clamped to
+  `validate` and the mismatch is left visible in the text.
+- The adjudication table's **Decided by** column reports the authority that
+  actually ruled. A verdict the citation gate took back is labelled
+  *engine evidence gate*, never *model judge* — the model's citations are
+  kept and shown, but as overruled.
+
 ### Filename Sanitization
 
 - `src/util.rs::safe_dir_name()` is used for report and assessment directory names.

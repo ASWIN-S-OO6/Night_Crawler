@@ -937,6 +937,38 @@ instead of concluding the export produced "only CSV and JSON".
 > write failure is logged as a warning and does **not** destroy the
 > graphical report.
 
+### 18.8 An Archived Engagement Can Be Re-Rendered
+
+> **The deliverable must be rebuildable from the evidence, without
+> re-touching the target.**
+
+A report is not only produced at the end of a run. It is also the thing an
+operator needs to **re-issue** — after a renderer fix, after a doctrine
+change, or when an archived engagement has to be re-delivered in the
+current format. Re-running the engagement to get a new report is the wrong
+answer: it produces a *different* engagement, with different evidence, and
+it touches a target that may no longer be in scope.
+
+So the renderer is callable on its own:
+
+```bash
+night-crawler --render-from <FINDINGS_JSON> --output <DIR>
+```
+
+The input is the archived `findings.json` — the complete `ReconResults`
+bundle, which is exactly what the export folder contains. The output is a
+full artefact set produced by the *same* canonical writer the live run
+uses, so a re-rendered report and a live report are byte-comparable in
+structure.
+
+> **Engine implementation.** `main::render_from_mode()` reads the bundle,
+> reconstructs the results and calls `report::write_reports(&results,
+> out_root, None)` — the identical entry point the live path uses. The
+> mode never dials the target: it is a pure function of the archived
+> evidence. It writes both the timestamped report folder and the
+> `assessments/<id>/` persistent state, so a re-rendered engagement is
+> complete rather than half-complete.
+
 ---
 
 # 19. SPECIALIST SUB-AGENTS AND FINDING ADJUDICATION
@@ -1039,6 +1071,37 @@ and the report says which authority decided each one — a judgement with no
 model citation is labelled *"engine evidence gate"*, not dressed up as a
 model decision.
 
+### The decider is recorded, not inferred
+
+> **A citation proves the model *spoke*. It does not prove the model
+> *decided*.**
+
+The report's **Decided by** column used to be derived by asking whether the
+record carried a citation. That inference was wrong, and it produced a
+specific lie: when the citation gate took a verdict back, the record still
+carried the model's unverifiable citations, so the report labelled the
+**engine's** decision *"model judge"*. An operator reading the adjudication
+table was told a model had ruled on findings the model had never actually
+ruled on.
+
+The authority is now **recorded** on every verdict:
+
+| Authority | When |
+|-----------|------|
+| `model judge` | The judge's citations all held against the register, so its verdict stands. |
+| `engine evidence gate` | The citations did not hold, there was no usable judgement, or the model was unavailable. The engine's deterministic gate decided. |
+
+The model's citations are still **kept** in an overruled verdict — the
+operator is entitled to see what was claimed — but the report presents them
+as *overruled*, never as the basis of the verdict.
+
+> **Engine implementation.** `adjudication::apply_judgement()` returns the
+> effective decider alongside the verdict;
+> `adjudication::judgement_decider()` is the single authority that reads it,
+> deriving it from the engine's own rationale for a bundle written before
+> the field existed; `report_html::adjudication_block()` renders the column
+> from that authority.
+
 > **Engine implementation.** `src/adjudication.rs` owns the roles, the
 > prompts, the deterministic gate and the citation check;
 > `src/modules/recursive_agent.rs::run_adjudication()` runs the exchange
@@ -1069,6 +1132,221 @@ target.
 > performs the clamp; `AttackPath::is_existence_proof()` states the
 > invariant; the report titles the sections *"Attack Paths — Vulnerability
 > Existence Proofs"* and *"Attack Path Graphs (Existence-Proof Chains)"*.
+
+---
+
+# 20. THE REPORT IS THE PRODUCT — AND IT MUST NOT LIE
+
+> **A report that overstates its findings is worse than no report.**
+
+The HTML export is the operator's deliverable. Everything in it is a claim
+about what the engagement did, what it found and what it proved. A claim
+that the engagement did not make — a finding that was never validated, a
+"pending" stage that was never entered, an agent that was actually driving
+the run, a table that lists the same route twice — is a defect, and a
+defect in a security report is a defect in the product.
+
+Four rules govern the deliverable. They are enforced in code, not by
+review.
+
+## 20.1 One Authority On What Is A Finding
+
+> **The renderer does not decide what a finding is. It renders the
+> register's decision.**
+
+An earlier design let the renderer re-derive "is this a finding?" from the
+raw result set. That produced three different answers in three different
+sections of the same document, because each section applied a slightly
+different filter. The CORS wildcard that doctrine §13.6 says is a
+*hardening note* appeared in the findings table, the risk score and the
+remediation tracker — and was correctly excluded from the red-team
+operations table. The operator got two contradictory counts for the same
+engagement.
+
+The split is now explicit and has one owner:
+
+| Set | What it holds | Where it is rendered |
+|-----|---------------|----------------------|
+| **Defensible findings** | Everything that met the reporting bar and survived adjudication | The findings table, the risk score, the remediation tracker, the ATT&CK map, the executive summary |
+| **Hardening notes** | Real observations that doctrine §13.6 says are not standalone findings | Their own section, and nowhere else |
+| **Substantive observations** | Red-team operations that are neither — validated but low-yield, or not promotable | The red-team operations section |
+
+> **Engine implementation.** `src/report_view.rs` owns
+> `defensible_findings()`, `hardening_notes()` and
+> `substantive_observations()`. The renderer calls them and never
+> re-derives. `report_view::origin_probe()` maps a finding back to the
+> red-team operation that produced it, so a promoted observation is not
+> counted twice in the initial-access table.
+
+## 20.2 Every Finding States Its Proof Basis
+
+> **"Confirmed" is a claim about evidence. The evidence is named.**
+
+Doctrine §13.6 requires every finding to state its proof basis. The report
+carries it as a column and as a tab:
+
+| Proof basis | What it means |
+|-------------|---------------|
+| `executed-live` | A differential probe ran against the target and its behaviour differed from the baseline |
+| `static-analysis-unexecuted` | The product/version matched a published advisory — a conclusion, not a trigger |
+| `unverified` | The engine holds no matching evidence |
+
+A CVE-derived finding is therefore never `executed-live`, and it carries
+`LIKELY` confidence rather than `CONFIRMED`. The report says what the
+basis is instead of implying a trigger that never happened.
+
+## 20.3 Exploitation Guidance Is Guidance, Not A Result
+
+> **The operator asked how to exploit it. That answer must never look like
+> a claim that it was exploited.**
+
+Every finding's drill-down carries an **How to exploit** tab: the
+preconditions, the ordered steps, copy-pastable commands and the blast
+radius. Three rails are non-negotiable on every one of them:
+
+- The block states **"NOT executed against the target"** in its safety
+  line. It is never omitted.
+- The commands are the operator's to run, in their own terminal, against
+  their own authorisation.
+- The confidence caveat travels with the guidance, so a `LIKELY`
+  static-analysis finding does not read like a proven one.
+
+The same rule governs the attack paths: a path is a chain of **proven
+conditions**, and the report labels it an *existence-proof chain*.
+
+> **Engine implementation.** `report_view::exploit_guidance()` builds one
+> guidance block per weakness family (SQLi, XSS, IDOR, CORS, SSTI, CRLF,
+> disclosure, CVE, service, generic); `report_view::proof_basis()` derives
+> the basis from the evidence the engagement actually recorded.
+
+## 20.4 The Drill-Down Is Interactive, And It Is A Modal
+
+> **Clicking a finding must open the finding, not expand a row.**
+
+An inline `<details>` row broke the sortable findings table — the row was
+no longer a row once opened, and the sort/filter state was lost. The
+drill-down is a modal: the table stays a table, the sort stays applied, and
+the modal carries the tabs — **Evidence · Reproduction · How to exploit ·
+Remediation · ATT&CK · Adjudication** — with copy buttons and ESC /
+backdrop dismissal.
+
+> **Engine implementation.** `report_html::findings_table()` renders the
+> sortable table; `findings_modal()` renders the dialog;
+> `findings_table_script()` wires the two; the payload is
+> `NC_FINDING_DETAILS`, emitted through `js_json()` so it is safe to embed
+> inside a `<script>` block.
+
+## 20.5 The Document Must Not Repeat Itself
+
+> **Four copies of the same list is not emphasis. It is noise.**
+
+The report used to render the findings list in the executive summary, the
+findings table, the red-team assessment's remediation subsection and the
+remediation tracker. The operator had to reconcile four copies, and any
+disagreement between them looked like an engine bug.
+
+The rule now: **each table is rendered once, and every other section points
+at it.**
+
+| Section | What it owns | What it points at |
+|---------|---------------|------------------|
+| Executive summary | The headline counts, the top findings, the driver badge | The findings table |
+| All Findings | The full register, sortable, with the drill-down | — |
+| Red Team Operations | Every probe, technique, evidence and hardening note | — |
+| Remediation Tracker / Priority Matrix | One row per actionable finding | — |
+| §27.16 subsections | The *shape* of each attack surface — counts, assets, techniques | The canonical sections above |
+
+The same collapse applies to the API inventory: the route list is
+collapsed on `(method, path, type)` in exactly one place, and the §27.16
+web/API subsection carries only the summary.
+
+## 20.6 The Document Must Not Claim What Did Not Happen
+
+> **Three specific lies the engine used to tell, and how each is now
+> prevented.**
+
+| The lie | The defence |
+|----------|------------|
+| *"The AI agent was offline"* in an AI-driven run | The summary derives the driver from `results.agent_provenance()` — the decision log — never from the model's prose summary being absent. A missing prose summary falls back to a content-driven summary. |
+| *"Pending"* on a kill-chain stage the engagement never entered | The stage statuses are `completed \| active \| not-reached`. A stage with no evidence is **not reached**, rendered muted as *"— Not reached"*. "Pending" implies queued work the engagement never promised. |
+| A 404/soft-404 page reported as an exposed sensitive file | Sensitive-file probes are **differential** against the site's own baseline page. A catch-all that answers 200 with the baseline body is not a disclosure. |
+
+## 20.7 The Verifier Checks The Claims
+
+> **A report-quality rule that is not tested is a rule that will rot.**
+
+`tools/verify_run.py` asserts the properties of the generated HTML
+directly — not just that the file exists, but that it says what it must
+say:
+
+- an AI-driven run never claims the agent was offline, and carries the
+  right driver badge;
+- no hardening note appears in the findings register or the findings table,
+  and the headline critical count matches the register;
+- every kill-chain stage carries a known status and no unreached stage is
+  labelled "pending";
+- the API table lists no repeated `(method, path, type)`;
+- scope refusals are grouped by host with the detail list capped;
+- every finding's guidance block carries its *"not executed"* rail and an
+  explicit proof basis, and no CVE finding claims an executed-live proof.
+
+> **Engine implementation.** `tools/verify_run.py` groups [14]–[19] are the
+> report-quality checks; `tools/mock_nvidia.py` reproduces the conditions
+> that used to trigger each defect offline.
+
+## 20.8 A Check Is Only As Strong As Its Precondition
+
+> **A verifier that demands findings from an engagement that honestly found
+> none is a broken verifier, not a strict one.**
+
+Three rules keep the checker honest about what it is allowed to demand:
+
+| Situation | Rule |
+|-----------|------|
+| **The register is empty** | Doctrine §13.5 — *"zero confirmed findings is a valid outcome."* The findings-presupposing checks are **skipped**, not failed. |
+| **The bundle predates a feature** | The bundle records a **results-schema version** (`meta.schema_version`). A bundle below schema v2 could not have produced sub-agent or attack-path records, so those checks are skipped *with the reason*. The renderer cannot invent what the run never produced. |
+| **The verdict was overruled** | The invariant is about the **decision**, not the model's raw output. A model-decided judgement must cite evidence the register holds; an engine-decided judgement must be **labelled** as such. |
+
+The schema version exists because the alternative was guessing. Without it, a
+verifier pointed at an archived engagement has to decide whether "no attack
+paths" is a defect or a fact about the engine that wrote the bundle — and
+guessing in one direction fails a correct archive, while guessing in the
+other silently excuses a broken run.
+
+## 20.9 The End-To-End Harness Runs A Real Target
+
+> **A green verifier over an empty target is not evidence.**
+
+`tools/e2e_harness.py` runs the **real binary** against a **real vulnerable
+loopback target** (`tools/fixture_target.py`), with the NVIDIA endpoint
+replaced by the offline mock, then verifies the deliverable. The fixture
+serves a genuine SQL-injection oracle, a true IDOR endpoint, an XSS sink, a
+CRLF sink, an SSTI evaluator, an account-enumeration difference, and a
+**negative control** that must never be reported.
+
+Five scenarios, each proving one doctrine guarantee that is easy to break
+and hard to notice:
+
+| Scenario | Guarantee |
+|----------|-----------|
+| `clean` | The planner drives, the agent finds the weaknesses, the adjudication argues them down, and the report says exactly what was found. |
+| `malformed` | A truncated first model reply is repaired once and the engagement carries on. |
+| `guard` | A premature `finish` is vetoed, re-prompted, and handed over only after repeated identical attempts (§9). |
+| `empty` | A round that names no executable primitive is refused **with a reason**, recorded on the plan, and re-prompted. |
+| `repeat` | A re-proposed completed action is vetoed under §7, re-prompted, and handed over only after repeated identical attempts. |
+
+The harness owns the guarantees the verifier cannot: that a **live** run
+printed its banner, and that the planner **actually delegated** in the
+scenarios that require it. The verifier owns the properties of the
+*deliverable*, whichever bundle it is pointed at.
+
+> **Engine implementation.** `tools/fixture_target.py` mirrors the fixture in
+> `tests/redteam_integration.rs`; `tools/e2e_harness.py` starts both the
+> fixture and the mock, runs the binary, calls the verifier, and asserts the
+> scenario-specific guarantee. The mock reads its environment at start-up, so
+> the harness restarts it between scenarios — and waits for the port to be
+> actually free, because a mock that failed to bind leaves the previous one
+> serving and silently turns a guard scenario into a clean run.
 
 ---
 

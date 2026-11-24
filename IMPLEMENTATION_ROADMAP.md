@@ -38,19 +38,26 @@ The following capabilities are present in the current source.
 | Server-side injection differential suite | `src/modules/redteam/injection.rs` | Implemented |
 | Attack-hypothesis generation | `src/modules/hypotheses.rs` | Implemented |
 | NVD and CIRCL CVE mapping | `src/modules/cve.rs` | Implemented |
+| Planner intent binding and plan store | `src/planner.rs` | Implemented |
+| Completed-action reconciliation and goal-proof verification | `src/planner.rs` | Implemented |
+| Specialist sub-agents with bounded vocabulary | `src/subagent.rs`, `src/modules/recursive_agent.rs` | Implemented |
+| Prosecutor/defender/judge finding adjudication with a citation gate | `src/adjudication.rs` | Implemented |
+| Single finding-authority report view model | `src/report_view.rs` | Implemented |
+| Interactive finding drill-down with exploitation guidance | `src/report_html.rs` | Implemented |
+| Archived-engagement report re-render | `src/main.rs`, `src/report.rs` | Implemented |
 | Optional external scanner, ping, route, and SMB-tool execution | `src/modules/nmap.rs`, `src/modules/ping.rs`, `src/modules/hostinfo.rs`, `src/modules/smb.rs` | Implemented |
 
 ## Observed Release-Test Baseline
 
-The release test suite was observed with `cargo test --release`:
+The release test suite was observed with `cargo test --profile test-release`:
 
 | Test group | Count |
 |---|---:|
-| Library unit tests | 165 |
-| Integration tests | 23 |
+| Library unit tests | 289 |
+| Integration tests | 27 |
 | Binary tests | 0 |
 | Documentation tests | 0 |
-| **Total** | **188** |
+| **Total** | **316** |
 
 Integration-test breakdown:
 
@@ -58,8 +65,19 @@ Integration-test breakdown:
 |---|---:|
 | `tests/axfr.rs` | 2 |
 | `tests/codecs.rs` | 4 |
-| `tests/redteam_integration.rs` | 17 |
-| **Total** | **23** |
+| `tests/redteam_integration.rs` | 21 |
+| **Total** | **27** |
+
+> **Use `--profile test-release`, not `--release`.** The release profile's fat
+> LTO is applied to the test harness as well, and on a small host (4 GB) the
+> single link is OOM-killed with a bare `SIGKILL` and no diagnostic. The
+> `test-release` profile keeps release optimisation and drops fat LTO; the
+> shipped binary is still built with `cargo build --release`.
+
+Beyond the Rust suite, `tools/e2e_harness.py` runs the **real binary**
+against a **real vulnerable loopback target** and asserts five doctrine
+guarantees end to end, and `tools/verify_run.py` checks the
+cross-artefact consistency of the produced deliverable.
 
 The historical `26/26` expectation is obsolete.
 
@@ -203,6 +221,21 @@ For each source, define:
 - Add an end-to-end assessment fixture that exercises fixed and recursive engines without external services.
 - Add scope-bypass, redirect, model-output, and coverage-gap regression tests.
 - Add optional tests against a controlled vulnerable lab.
+
+**Partially delivered.** `tools/fixture_target.py` provides a loopback
+vulnerable target (SQL-injection oracle, IDOR endpoint, XSS sink, CRLF
+sink, SSTI evaluator, account-enumeration difference, and a negative
+control), and `tools/e2e_harness.py` runs the **real binary** against it
+with the NVIDIA endpoint replaced by the offline mock. Five scenarios
+(`clean`, `malformed`, `guard`, `empty`, `repeat`) each assert one
+doctrine guarantee end to end. `tools/verify_run.py` checks the
+cross-artefact consistency of the deliverable — banner against register,
+register against HTML, and the report-honesty rules — with its findings-
+presupposing checks made conditional on the data so an honest empty
+engagement is not a failure.
+
+**Remaining:** fixtures for the non-HTTP protocols, and the optional
+controlled-vulnerable-lab test.
 
 ### 11. Establish Performance Baselines
 

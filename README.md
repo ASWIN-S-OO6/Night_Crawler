@@ -239,6 +239,33 @@ The TUI's **E** key writes the same set through the same writer, and the
 Summary tab shows where `report.html` landed — open it in a browser and
 share it; the CSV and JSON are the archives that travel with it.
 
+### Reading the report
+
+The report is built to be **read once, top to bottom**, and to make exactly
+one claim per thing it says.
+
+- **Click any finding title** to open an interactive drill-down: **Evidence ·
+  Reproduction · How to exploit · Remediation · ATT&CK · Adjudication**, with
+  copy buttons and the evidence that established the finding.
+- **"How to exploit" is guidance, never a result.** Every guidance block
+  states *"NOT executed against the target"* — those commands are yours to
+  run, in your own terminal, under your own authorisation.
+- **Every finding states its proof basis** — `executed-live` (a differential
+  probe ran and the target behaved differently), `static-analysis-unexecuted`
+  (a version-verified advisory match) or `unverified`. A CVE match is never
+  presented as a trigger that happened.
+- **Hardening notes live in their own section.** A permissive CORS wildcard
+  is a real observation, but doctrine §13.6 says it is not a standalone
+  finding — so it does not inflate the risk score or the remediation
+  tracker.
+- **Each table appears once.** The findings list, the API route inventory,
+  the remediation tracker and the red-team operation log each have one
+  canonical section; every other section points at them instead of
+  reprinting them.
+- **The kill chain is honest.** A stage the engagement never entered reads
+  *"— Not reached"*, not "pending" — "pending" would promise work the
+  engagement never undertook.
+
 Alongside it, every run writes a resumable assessment state:
 
 ```
@@ -306,6 +333,9 @@ Night Crawler/
 │   │                         plus discovery — all through the single choke point.
 │   ├── graph.rs              Maltego-style entity graph + Mermaid export.
 │   ├── report.rs             Markdown report builder + report-set writer.
+│   ├── report_view.rs        The report's view model: the one authority on
+│   │                         what is a finding, the proof basis, and the
+│   │                         exploitation-guidance builders.
 │   ├── report_html.rs        The self-contained HTML dashboard generator.
 │   ├── ui.rs / ui_setup.rs   The ratatui console and the onboarding wizard.
 │   ├── tui/                  The interactive full-terminal operator console.
@@ -331,10 +361,29 @@ Night Crawler/
     │                           serves one truncated reply (recovery test);
     │                           MOCK_FIXED_ACTION=finish pins every round to a
     │                           premature finish (doctrine §9 guard test);
-    │                           MOCK_SUBAGENT=off suppresses the specialist.
+    │                           MOCK_EMPTY_ROUND=1 names no executable
+    │                           primitive (the "the agent only logged an
+    │                           intention" failure); MOCK_REPEAT_ACTION=<name>
+    │                           re-proposes an already-completed action
+    │                           (doctrine §7 repeat test); MOCK_SUBAGENT=off
+    │                           suppresses the specialist.
     │                           The specialist is proposed once per *process*,
     │                           so a harness that runs several engagements must
     │                           restart the mock between them.
+    ├── fixture_target.py       Deliberately vulnerable loopback target for the
+    │                           end-to-end harness. It mirrors the fixture in
+    │                           tests/redteam_integration.rs: an SQL-injection
+    │                           oracle, a true IDOR endpoint, an XSS sink, a
+    │                           CRLF sink, an SSTI evaluator, an
+    │                           account-enumeration difference, and a negative
+    │                           control that must *not* be reported. Binds to
+    │                           127.0.0.1 only.
+    ├── e2e_harness.py          The permanent end-to-end harness. Starts the
+    │                           fixture and the mock, runs the real binary,
+    │                           verifies the deliverable, and asserts the
+    │                           scenario-specific doctrine guarantee.
+    │                           Scenarios: clean, malformed, guard, empty,
+    │                           repeat.
     ├── vuln_test_server.py     Deliberately vulnerable fixture for end-to-end runs.
     ├── tui_pty_harness.py      Drives the TUI through a pty for smoke tests.
     ├── tui_model_selection_check.py
@@ -358,29 +407,68 @@ Night Crawler/
 ## Testing
 
 ```bash
-cargo test --release                    # 244 unit + 23 integration tests
-python3 tools/vuln_test_server.py 8766 & # start the vulnerable fixture
-./target/release/night-crawler --recursive --no-ai -o .scratch/e2e -p 8766 --module full 127.0.0.1
-python3 tools/verify_run.py .scratch/e2e
+cargo test --profile test-release         # 289 unit + 27 integration tests
+python3 tools/e2e_harness.py              # the five doctrine scenarios, end to end
 python3 tools/tui_model_selection_check.py   # TUI: model selection must advance
 python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tabs
 ```
 
-The OODA agent is the default, so the planner path is exercised against the
-offline mock NIM (no key, no egress):
+> **Use `--profile test-release`, not `--release`.** `cargo test --release`
+> inherits `[profile.release]`, whose fat LTO applies to the test harness
+> as well. A test binary contains the whole crate plus every integration
+> test, and on a small host (4 GB) that single link is OOM-killed — the
+> compile "fails" with a bare `SIGKILL` and no diagnostic. The
+> `test-release` profile keeps release optimisation and drops fat LTO; the
+> shipped binary is still built with `cargo build --release`.
+
+### The end-to-end harness
+
+`tools/e2e_harness.py` runs the **real binary** against a **real vulnerable
+target** with the NVIDIA endpoint replaced by the offline mock, then verifies
+the deliverable. It is the only check that exercises the whole chain:
+planner → engine → detectors → adjudication → report.
 
 ```bash
-python3 tools/mock_nvidia.py 18795 &     # mock NIM on :18795
-python3 tools/vuln_test_server.py 8766 & # vulnerable fixture on :8766
-mkdir -p .scratch/e2e_planner/out
-./target/release/night-crawler 127.0.0.1:8766 -o .scratch/e2e_planner/out \
-    > .scratch/e2e_planner/out/stdout.log 2> .scratch/e2e_planner/out/stderr.log
-python3 tools/verify_run.py .scratch/e2e_planner/out
+cargo build --release
+python3 tools/e2e_harness.py              # all five scenarios
+python3 tools/e2e_harness.py clean guard  # a subset
 ```
 
-Keep the terminal log **inside** the run directory: `verify_run.py` reads the
-banner from stderr, and a log left in the parent directory makes it pick up a
-stale sibling run instead of the one under test.
+| Scenario | What it proves |
+|----------|----------------|
+| `clean` | The planner drives, the agent finds the fixture's injection and access-control weaknesses, the adjudication argues them down, and the report says exactly what was found. |
+| `malformed` | A truncated first model reply is repaired once and the engagement carries on. |
+| `guard` | A model that tries to `finish` while critical gaps remain is vetoed, re-prompted, and handed over only after repeated identical attempts (doctrine §9). |
+| `empty` | A round that names no executable primitive is refused **with a reason**, recorded on the plan, and re-prompted — the "the agent only logged an intention" failure. |
+| `repeat` | A model that re-proposes a completed action is vetoed under doctrine §7, re-prompted, and handed over only after repeated identical attempts. |
+
+The fixture matters: a run against a dead port legitimately produces **zero**
+findings, and every report-quality check that depends on a finding then
+degenerates into "there is nothing to check". A green verifier over an empty
+target is not evidence. The fixture serves a genuine SQL-injection oracle, a
+true IDOR endpoint, an XSS sink, a CRLF sink, an SSTI evaluator, an
+account-enumeration difference, and a **negative control** that must never be
+reported.
+
+### Re-rendering an archived engagement
+
+```bash
+./target/release/night-crawler --render-from <FINDINGS_JSON> --output <DIR>
+python3 tools/verify_run.py <DIR>
+```
+
+Re-renders a full report set from an archived results bundle **without
+contacting the target**. The renderer is the same canonical writer
+(`report::write_reports`), so the archived engagement produces the same
+artefact tree as a live run — the timestamped report folder *and* the
+`assessments/<id>/` persistent state.
+
+Point the verifier at `<DIR>` (the **output root**), not at the report
+folder: the assessment state (`scope.md`, `state.md`, `assets.json`,
+`hypotheses.json`, `attack-paths.json`, `evidence/`) is written beside the
+report folder, not inside it.
+
+### The verifier
 
 `tools/verify_run.py` asserts that the terminal banner, the HTML deliverable,
 the JSON evidence bundle and the §30 persistent state all tell the same
@@ -390,17 +478,51 @@ It also checks the report folder carries the whole artefact set
 every OODA turn carries exactly one rationale, with the executed action
 matching the persisted decision log.
 
+Its checks are **conditional on the data**, because a run that honestly found
+nothing is not a failed run:
+
+| Situation | Rule |
+|-----------|------|
+| The register is empty | Doctrine §13.5 — *"zero confirmed findings is a valid outcome."* The findings-presupposing checks are skipped, not failed. |
+| The bundle predates a feature | The bundle records a **results-schema version** (`meta.schema_version`). A bundle below schema v2 could not have produced sub-agent or attack-path records, so those checks are skipped with the reason — the renderer cannot invent what the run never produced. |
+| The verdict was overruled | A judgement the citation gate took back is **engine-decided**, and the report has to say so. The model's citations are still shown, but as *overruled*. |
+
+Keep the terminal log **inside** the run directory: `verify_run.py` reads the
+banner from stderr, and a log left in the parent directory makes it pick up a
+stale sibling run instead of the one under test.
+
 It additionally checks the two closing mechanisms:
 
 - **Finding adjudication** — every surviving finding carries a verdict, the
   rejected list agrees with the bundle, every rejection carries a reason,
-  and every upheld judgement cites evidence the register actually holds.
+  and every **model-decided** judgement cites evidence the register actually
+  holds. A judgement the engine overruled is checked for the opposite
+  property: that it is *labelled* as engine-decided.
 - **Specialist sub-agents** — every sub-agent has a distinct name and a
   known status, ran nothing outside its granted vocabulary, and every
   finding it claims matches a register entry by **title and evidence**.
+  A run that delegated nothing is legitimate; the harness asserts that the
+  planner *did* delegate where the scenario requires it.
 - **Attack-path semantics** — every attack-path step is an existence proof
   (`expose` / `validate` / `corroborate`) with a severity, and no step
   proposes payload delivery.
+
+And the **report-quality** groups, which assert the document says only what
+happened:
+
+- **Driver provenance** — an AI-driven run never claims the agent was
+  offline, and carries the right driver badge.
+- **Hardening-note quarantine** — no hardening note reaches the findings
+  register or the findings table, and the headline counts match the
+  register.
+- **Kill-chain honesty** — every stage carries a known status and no
+  unreached stage is labelled "pending".
+- **API table collapse** — no repeated `(method, path, type)` route.
+- **Scope-refusal grouping** — refusals are grouped by host with the detail
+  list capped.
+- **Exploitation-guidance rails** — every guidance block states it was *not
+  executed* and names an explicit proof basis; no CVE finding claims an
+  executed-live proof.
 
 `tools/tui_model_selection_check.py` drives the real TUI through a PTY against
 a provider that lists models but rejects every chat completion with

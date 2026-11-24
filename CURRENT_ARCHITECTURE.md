@@ -35,6 +35,7 @@ src/main.rs
 | `--ports <spec>` | Optional port specification; otherwise the engine chooses a strategy |
 | `-c, --concurrency <n>` | TCP connect concurrency; default `400` |
 | `--recursive` | Selects the recursive engine instead of the fixed pipeline |
+| `--fixed-phases` | Opts out of the OODA agent and runs the fixed phase pipeline |
 | `--no-ai` | Disables model access and uses deterministic behavior |
 | `--no-pivot` | Prevents an IP target from expanding into domain-based phases |
 | `--module <name>` | Selects a red-team suite: `full`, `sqli`, `xss`, `access_control`, `enumeration`, or `injection`; repeatable |
@@ -46,6 +47,7 @@ src/main.rs
 | `--provider-config <file>` | Provider settings from a configuration file |
 | `--config <file>` | Explicit application configuration |
 | `--list-models` | Lists models available to the configured provider and exits |
+| `--render-from <FINDINGS_JSON>` | Re-renders a full report set from an archived results bundle without contacting the target |
 | `--tui` | Starts the interactive terminal operator console |
 | `--verbose` | Enables verbose diagnostics |
 
@@ -68,9 +70,13 @@ With no explicit `--module`, the fixed pipeline selects the full red-team operat
 | `src/egress.rs` | Per-host pacing, concurrency, jitter, backoff, and traffic accounting |
 | `src/coverage.rs` | Surface/risk coverage ledger and explicit gap semantics |
 | `src/assessment.rs` | Persistent assessment state and evidence artifacts |
+| `src/planner.rs` | Planner intent binding, plan store, completed-action reconciliation, goal-proof verification |
+| `src/subagent.rs` | Specialist sub-agent specification, bounds, and acceptance rules |
+| `src/adjudication.rs` | Prosecutor/defender/judge exchange, deterministic confidence gate, citation check |
 | `src/report.rs` | Standard report artifacts and assessment persistence trigger |
+| `src/report_view.rs` | The single authority on what is a finding: defensible set, hardening notes, proof basis, exploitation guidance |
 | `src/report_html.rs` | Self-contained graphical report generation |
-| `src/types.rs` | Shared assessment data structures |
+| `src/types.rs` | Shared assessment data structures, results-schema version, findings de-duplication |
 | `src/config.rs` | Application, provider, dorking, and scan configuration |
 | `src/util.rs` | Target parsing, registrable-domain logic, safe path names, timestamps |
 
@@ -215,12 +221,39 @@ The fixed and recursive engines wire this policy into their red-team contexts. I
 | Artifact | Contents |
 |---|---|
 | `findings.json` | Complete serialized assessment results |
+| `findings.csv` | The findings register as a spreadsheet |
 | `link_analysis.mmd` | Mermaid entity graph |
 | `link_analysis.json` | Structured entity graph |
 | `report.md` | Markdown assessment report |
 | `report.html` | Self-contained graphical report |
 
 After writing the HTML report, `src/report.rs` calls `SharedState::set_report_path()`, so terminal presentations can identify the generated report.
+
+### The Report Is a View Over the Evidence
+
+The renderer does not decide what a finding is. `src/report_view.rs` is the
+single authority: it separates the **defensible findings** (the register
+that survived adjudication), the **hardening notes** (real observations
+that doctrine §13.6 says are not standalone findings) and the
+**substantive observations** (validated but non-promotable probes). Every
+section of the HTML — the findings table, the risk score, the remediation
+tracker, the ATT&CK map and the executive summary — renders the defensible
+set and nothing else.
+
+Each finding carries an explicit **proof basis** (`executed-live`,
+`static-analysis-unexecuted`, `unverified`) and an **exploitation
+guidance** block. The guidance is operator guidance only: it states that it
+was not executed against the target, names the preconditions, and travels
+with the confidence caveat. Clicking a finding opens a modal drill-down
+(Evidence · Reproduction · How to exploit · Remediation · ATT&CK ·
+Adjudication) so the sortable table keeps its state.
+
+### Re-Rendering Without Touching the Target
+
+`--render-from <FINDINGS_JSON>` reconstructs the results from an archived
+bundle and calls the same `report::write_reports()` entry point the live
+path uses. It is a pure function of the archived evidence: no target is
+contacted, and the output tree is the same one a live run produces.
 
 ### Persistent Assessment Directory
 

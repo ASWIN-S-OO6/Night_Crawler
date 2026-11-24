@@ -71,8 +71,14 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | Untrusted evidence framing | `src/doctrine.rs` | Implemented | Nonce-tagged boundary used by both model-facing paths |
 | Coverage ledger | `src/coverage.rs` | Implemented | Explicit outcome and gap semantics per surface/risk pair |
 | Attack-hypothesis generation | `src/modules/hypotheses.rs` | Implemented | Evidence-derived hypotheses with confirmation status |
-| Evidence-based attack paths | `src/agent.rs`, `src/modules/recursive_agent.rs` | Implemented | Model-assisted with deterministic fallback |
+| Evidence-based attack paths | `src/agent.rs`, `src/modules/recursive_agent.rs` | Implemented | Model-assisted with deterministic fallback; steps are existence proofs |
 | Exploitation recommendations | `src/agent.rs`, `src/modules/recursive_agent.rs` | Implemented | Recommendations only; no arbitrary command execution |
+| Planner intent binding | `src/planner.rs` | Implemented | The model authors a direction; the engine binds it to an executable primitive |
+| Plan store and completed-action reconciliation | `src/planner.rs` | Implemented | Doctrine §7 repeats are vetoed; the plan survives between rounds |
+| Goal-proof verification | `src/planner.rs` | Implemented | A goal claim is matched against the findings register, not believed |
+| Specialist sub-agents | `src/subagent.rs`, `src/modules/recursive_agent.rs` | Implemented | Bounded vocabulary, bounded steps, `finish` never granted |
+| Finding adjudication | `src/adjudication.rs` | Implemented | Prosecutor → defender → judge, with a deterministic ceiling and a citation gate |
+| Recorded adjudication authority | `src/adjudication.rs` | Implemented | `decided_by` records model judge versus engine evidence gate |
 | Findings register | `src/types.rs`, `src/state.rs` | Implemented | `ReconResults::vulns` is authoritative |
 | Live findings and observations feed | `src/state.rs` | Implemented | `FindingKind` separates vulnerabilities from signals |
 | Successful zone-transfer finding promotion | `src/orchestrator.rs` | Implemented | Critical, confirmed register entry |
@@ -85,9 +91,14 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | Raw results JSON | `src/report.rs` | Implemented | `findings.json` |
 | Markdown report | `src/report.rs` | Implemented | `report.md` |
 | Graphical report | `src/report_html.rs` | Implemented | Self-contained `report.html` |
+| Findings spreadsheet | `src/report.rs` | Implemented | `findings.csv` |
 | Mermaid entity graph | `src/report.rs` | Implemented | `link_analysis.mmd` |
 | Structured entity graph | `src/report.rs` | Implemented | `link_analysis.json` |
 | Report-path tracking | `src/report.rs`, `src/state.rs` | Implemented | Actual HTML path stored after generation |
+| Single finding-authority view model | `src/report_view.rs` | Implemented | Defensible findings, hardening notes, proof basis, exploitation guidance |
+| Interactive finding drill-down | `src/report_html.rs` | Implemented | Modal with Evidence, Reproduction, How to exploit, Remediation, ATT&CK, Adjudication |
+| Exploitation-guidance safety rail | `src/report_view.rs` | Implemented | Every guidance block states it was NOT executed against the target |
+| Archived-engagement re-render | `src/main.rs`, `src/report.rs` | Implemented | `--render-from` rebuilds the artefact set without contacting the target |
 | Persistent scope document | `src/assessment.rs` | Implemented | `scope.md` |
 | Persistent engagement state | `src/assessment.rs` | Implemented | `state.md` |
 | Persistent asset inventory | `src/assessment.rs` | Implemented | `assets.json` |
