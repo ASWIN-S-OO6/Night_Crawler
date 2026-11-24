@@ -395,10 +395,12 @@ Night Crawler/
     │                           full engagement against the mock and verifies the
     │                           Adjudication / Sub-Agents / Summary tabs, the
     │                           report folder's artefacts, and that the run
-    │                           really adjudicated its findings. Owns the mock's
-    │                           lifecycle, so its result cannot depend on an
-    │                           earlier engagement having consumed the mock's
-    │                           one-shot specialist.
+    │                           really adjudicated its findings. Owns the
+    │                           mock's and the fixture's lifecycle, so its
+    │                           result cannot depend on an earlier engagement
+    │                           having consumed the mock's one-shot
+    │                           specialist — or on a target that was not
+    │                           running.
     ├── vt_screen.py            VT100 screen reconstructor used by the pty checks.
     └── verify_run.py           Cross-artefact consistency checker (banner vs
                                 register vs HTML vs §30 state).
@@ -536,9 +538,10 @@ prints the cited evidence and names the deciding authority; that the
 Sub-Agents tab shows the specialist the planner spawned; that the Summary
 tab shows where the graphical report landed; and — from the report bundle
 itself, not from the screen — that the engagement really adjudicated its
-findings and really spawned a specialist. It starts and stops its own mock,
-so a previous engagement cannot consume the mock's one-shot specialist and
-leave the check silently weaker.
+findings and really spawned a specialist. It starts and stops its own mock
+**and its own vulnerable fixture**, so a previous engagement cannot consume
+the mock's one-shot specialist and leave the check silently weaker, and a
+dead target port cannot be mistaken for a broken adjudication.
 
 ## Legal
 

@@ -36,10 +36,12 @@ from vt_screen import screen_sequence  # noqa: E402
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BIN = os.path.join(ROOT, "target", "release", "night-crawler")
 MOCK_SCRIPT = os.path.join(ROOT, "tools", "mock_nvidia.py")
+FIXTURE_SCRIPT = os.path.join(ROOT, "tools", "fixture_target.py")
 PORT = 18795
 MOCK = "http://127.0.0.1:%d/v1" % PORT
 HOME = os.path.join(ROOT, ".scratch", "tui_adj_home")
 TARGET = "127.0.0.1:8766"
+TARGET_PORT = int(TARGET.rsplit(":", 1)[1])
 
 
 def port_bound(port):
@@ -96,6 +98,46 @@ def stop_mock(proc):
         if not port_bound(PORT):
             return
         time.sleep(0.25)
+
+
+def start_fixture():
+    """Start the vulnerable loopback target, unless one is already up.
+
+    The check used to assume a target was running.  Without one the
+    engagement found nothing, and the adjudication assertions failed with
+    a message about *adjudication* — when the actual cause was a dead
+    port.  A check that cannot name its own precondition is a check that
+    misleads.
+    """
+    if port_bound(TARGET_PORT):
+        return None  # someone else's target; leave it alone
+    log = open(os.path.join(ROOT, ".scratch", "fixture_tui.log"), "wb")
+    proc = subprocess.Popen(
+        [sys.executable, FIXTURE_SCRIPT, str(TARGET_PORT)],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        cwd=ROOT,
+    )
+    for _ in range(60):
+        if port_bound(TARGET_PORT):
+            return proc
+        if proc.poll() is not None:
+            return None
+        time.sleep(0.25)
+    return None
+
+
+def stop_fixture(proc):
+    if proc is None:
+        return
+    try:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 def drive(seconds=240):
@@ -219,10 +261,19 @@ def main():
         print("FAIL  the mock NIM did not come up on port %d" % PORT)
         return 1
 
+    # The vulnerable target: the check owns it, so a dead port can never
+    # be mistaken for a broken adjudication.
+    fixture = start_fixture()
+    if fixture is None and not port_bound(TARGET_PORT):
+        print("FAIL  the vulnerable target did not come up on port %d" % TARGET_PORT)
+        stop_mock(mock)
+        return 1
+
     try:
         buf, chunks, tab_times = drive()
     finally:
         stop_mock(mock)
+        stop_fixture(fixture)
 
     text = buf.decode("utf-8", "replace")
     seq, scr = screen_sequence(text, step=64)
