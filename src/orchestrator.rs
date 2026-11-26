@@ -30,6 +30,20 @@ pub struct Opts {
     /// `access_control`, `enumeration`, `injection`, `full`).
     /// Empty = the autonomous agent decides whether to run them.
     pub modules: Vec<String>,
+    /// The Active Directory bind DN. `None` = anonymous bind only.
+    pub ad_bind_dn: Option<String>,
+    /// The Active Directory bind password.
+    pub ad_password: Option<String>,
+    /// Skip TLS certificate verification on an LDAPS bind. Internal CAs
+    /// frequently use certificates the system store does not trust.
+    pub ad_insecure_tls: bool,
+    /// Explicit LDAP port for the Active Directory phase.
+    ///
+    /// `None` = use the port the scan actually found open (LDAPS is
+    /// preferred over plain LDAP). An explicit value overrides discovery,
+    /// because directories are routinely published on a non-standard port
+    /// and a scan of a firewalled perimeter may never see 389 at all.
+    pub ad_port: Option<u16>,
 }
 
 impl Default for Opts {
@@ -43,6 +57,10 @@ impl Default for Opts {
             allow_pivot: true,
             output_dir: std::path::PathBuf::from("./reports"),
             modules: Vec::new(),
+            ad_bind_dn: None,
+            ad_password: None,
+            ad_insecure_tls: false,
+            ad_port: None,
         }
     }
 }
@@ -895,13 +913,26 @@ async fn run_scan_inner(
     let mut selected_modules: Vec<String> = Vec::new();
 
     let has_web = !web_ports.is_empty() || !http_infos.is_empty();
-    let has_ldap = open_ports.contains(&389) || open_ports.contains(&636) || open_ports.contains(&3268);
+    let has_ldap = open_ports.contains(&389)
+        || open_ports.contains(&636)
+        || open_ports.contains(&3268)
+        || opts.ad_port.is_some();
     let has_smb = open_ports.contains(&445) || open_ports.contains(&139) || open_ports.contains(&137);
     let likely_snmp = true; // UDP probe is harmless; attempt when not opted out
 
     if likely_snmp { selected_modules.push("snmp".into()); }
-    if has_ldap { selected_modules.push("ldap".into()); }
+    if has_ldap {
+        selected_modules.push("ldap".into());
+        // The native AD enumeration is the directory-level follow-up to
+        // the generic LDAP probe: it reads the DACLs and the group
+        // nesting, which is what turns "there is an LDAP server" into
+        // "here is the path to Domain Admin".
+        selected_modules.push("ad".into());
+    }
     if has_smb { selected_modules.push("netbios_smb".into()); }
+    // The local privilege-escalation surface is cheap, read-only and
+    // answers the operator's "where do I go from this shell" question.
+    selected_modules.push("privesc".into());
     if has_web { selected_modules.push("subdirs".into()); }
     if working_domain.is_some() {
         selected_modules.push("deep_subdomain".into());
@@ -951,6 +982,8 @@ async fn run_scan_inner(
                 exploitation_recommendations: vec![],
                 redteam: Default::default(),
                 hypotheses: Vec::new(),
+                ad: None,
+                privesc: None,
                 coverage: Vec::new(),
                 scope_denials: Vec::new(),
                 egress_profile: String::new(),
@@ -1492,7 +1525,13 @@ async fn run_scan_inner(
     if want("ldap") && has_ldap {
         shared.agent_task_status("ldap", PhaseStatus::Running);
         shared.running("LDAP Enumeration");
-        match modules::ldap::ldap_enum(ip, 389).await {
+        // An explicit `--ad-port` overrides the standard port for both the
+        // generic probe and the native enumeration — they must talk to the
+        // same directory.
+        let ldap_port = opts
+            .ad_port
+            .unwrap_or(if open_ports.contains(&636) { 636 } else { 389 });
+        match modules::ldap::ldap_enum(ip, ldap_port).await {
             Ok(l) => {
                 if l.anonymous_bind {
                     shared.signal(Severity::High, "ldap", "LDAP anonymous bind allowed");
@@ -1516,6 +1555,157 @@ async fn run_scan_inner(
         }
     } else {
         shared.skipped("LDAP Enumeration", "no LDAP service");
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 13b: Native Active Directory enumeration
+    //
+    // The generic LDAP module above answers "is there an LDAP service and
+    // does it allow anonymous binds". This phase answers the directory
+    // questions an attacker actually asks: who is in the domain, who can
+    // be delegated to, which objects carry a dangerous DACL, and which
+    // account reaches a privileged group. It reads the directory's own
+    // `nTSecurityDescriptor` and parses it, so the escalation paths are
+    // derived from the ACL rather than guessed from a group name.
+    // ------------------------------------------------------------------
+    let mut ad_res: Option<AdResults> = None;
+    // Use the directory port that was actually found open. LDAPS is
+    // preferred over plain LDAP; the Global Catalog port is a fallback
+    // that still answers the directory questions this phase asks. An
+    // explicit `--ad-port` overrides discovery, because a perimeter
+    // firewall may hide 389 entirely while the directory listens on a
+    // non-standard port.
+    let ad_port = opts.ad_port.or_else(|| {
+        if open_ports.contains(&636) {
+            Some(636)
+        } else if open_ports.contains(&389) {
+            Some(389)
+        } else if open_ports.contains(&3268) {
+            Some(3268)
+        } else {
+            None
+        }
+    });
+    if want("ad") && ad_port.is_some() {
+        let ad_port = ad_port.expect("ad port checked above");
+        shared.agent_task_status("ad", PhaseStatus::Running);
+        shared.running("Active Directory Enumeration");
+        let creds = modules::ad::AdCredentials {
+            bind_dn: opts.ad_bind_dn.clone(),
+            password: opts.ad_password.clone(),
+            insecure_tls: opts.ad_insecure_tls,
+        };
+        let limits = modules::ad::AdLimits::default();
+        match modules::ad::ad_enum(ip, ad_port, &creds, &limits).await {
+            Ok(a) => {
+                shared.done(
+                    "Active Directory Enumeration",
+                    &format!(
+                        "domain:{} users:{} groups:{} computers:{} escalation paths:{} ({} requests)",
+                        a.domain.clone().unwrap_or_else(|| "unknown".into()),
+                        a.users.len(),
+                        a.groups.len(),
+                        a.computers.len(),
+                        a.escalation_paths.len(),
+                        a.requests_issued
+                    ),
+                );
+                if a.anonymous_bind {
+                    shared.signal(
+                        Severity::Medium,
+                        "ad",
+                        "the directory accepted an anonymous bind — the account list is readable without credentials",
+                    );
+                }
+
+                // Promote the confirmed escalation paths into the findings
+                // register. These are ACL facts the directory itself
+                // returned (its own `nTSecurityDescriptor` was parsed), so
+                // they carry real evidence and are defensible.
+                let mut promoted = 0usize;
+                for f in a.to_vuln_findings() {
+                    if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                        continue;
+                    }
+                    shared.finding(f.severity.clone(), "ad", &f.title);
+                    vulns.push(f);
+                    promoted += 1;
+                }
+
+                for p in &a.escalation_paths {
+                    g.relate("ip", &ip.to_string(), "ad-principal", "principal", &p.principal);
+                }
+                if promoted > 0 {
+                    shared.signal(
+                        Severity::High,
+                        "ad",
+                        &format!(
+                            "{} Active Directory escalation path(s) promoted to the findings register",
+                            promoted
+                        ),
+                    );
+                }
+                shared.agent_task_status("ad", PhaseStatus::Done);
+                ad_res = Some(a);
+            }
+            Err(e) => shared.failed("Active Directory Enumeration", &format!("{}", e)),
+        }
+    } else {
+        shared.skipped("Active Directory Enumeration", "no LDAP service");
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 13c: Local privilege-escalation surface
+    //
+    // A LinPEAS-style read of the host the agent is running on: the
+    // concrete, evidence-backed paths from the current identity to root.
+    // This is the "where do I go next from here" answer for an operator
+    // who has a foothold on a Linux box.
+    // ------------------------------------------------------------------
+    let mut privesc_res: Option<PrivEscResults> = None;
+    if want("privesc") {
+        shared.agent_task_status("privesc", PhaseStatus::Running);
+        shared.running("Local Privilege Escalation Surface");
+        let p = modules::privesc::privesc_enum().await;
+        shared.done(
+            "Local Privilege Escalation Surface",
+            &format!(
+                "{} check(s) ran, {} escalation path(s) found",
+                p.checks_run.len(),
+                p.findings.len()
+            ),
+        );
+        for f in &p.findings {
+            shared.signal(f.severity.clone(), "privesc", &f.title);
+        }
+
+        // Promote the local escalation opportunities into the findings
+        // register. Every one of them names the exact file, permission or
+        // configuration line it was read from, so the operator can verify
+        // it by hand.
+        let mut promoted = 0usize;
+        for f in p.to_vuln_findings() {
+            if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                continue;
+            }
+            shared.finding(f.severity.clone(), "privesc", &f.title);
+            vulns.push(f);
+            promoted += 1;
+        }
+        if promoted > 0 {
+            shared.signal(
+                Severity::High,
+                "privesc",
+                &format!(
+                    "{} local privilege-escalation path(s) promoted to the findings register",
+                    promoted
+                ),
+            );
+        }
+        shared.agent_task_status("privesc", PhaseStatus::Done);
+        privesc_res = Some(p);
+    } else {
+        shared.skipped("Local Privilege Escalation Surface", "not selected");
     }
 
     // ------------------------------------------------------------------
@@ -1665,7 +1855,7 @@ async fn run_scan_inner(
                 &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
                 &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, g.data(),
                 ai_plan.clone(), final_decisions.clone(), pivots.clone(),
-                &[], &[], &[]);
+                &[], &[], &[], &ad_res, &privesc_res);
             let mut snap = evidence_snapshot(&inter);
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert(
@@ -1815,7 +2005,7 @@ async fn run_scan_inner(
                                 &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
                                 &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, g.data(),
                                 ai_plan.clone(), final_decisions.clone(), pivots.clone(),
-                                &[], &[], &[]),
+                                &[], &[], &[], &ad_res, &privesc_res),
                             &working_domain,
                         );
                         let valid: Vec<String> = domains
@@ -2086,7 +2276,8 @@ async fn run_scan_inner(
         &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
         &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, graph.clone(),
         ai_plan.clone(), final_decisions, pivots,
-        &api_discovery_results.as_ref().map(|r| r.endpoints.clone()).unwrap_or_default(), &attack_paths, &exploitation_recommendations);
+        &api_discovery_results.as_ref().map(|r| r.endpoints.clone()).unwrap_or_default(), &attack_paths, &exploitation_recommendations,
+        &ad_res, &privesc_res);
     results.graph = graph;
     results.attack_paths = attack_paths;
     results.exploitation_recommendations = exploitation_recommendations;
@@ -2408,6 +2599,8 @@ fn assemble_results(    cve_refs: &[DorkResult],
     api_endpoints: &[crate::modules::api_discovery::ApiEndpoint],
     attack_paths: &[AttackPath],
     exploitation_recommendations: &[ExploitationRecommendation],
+    ad: &Option<AdResults>,
+    privesc: &Option<PrivEscResults>,
 ) -> ReconResults {
     let cve_refs = cve_refs.to_vec();
     let cves = cves.to_vec();
@@ -2468,6 +2661,8 @@ fn assemble_results(    cve_refs: &[DorkResult],
         exploitation_recommendations: exploitation_recommendations.to_vec(),
         redteam: Default::default(),
         hypotheses: Vec::new(),
+        ad: ad.clone(),
+        privesc: privesc.clone(),
         coverage: Vec::new(),
         scope_denials: Vec::new(),
         egress_profile: String::new(),

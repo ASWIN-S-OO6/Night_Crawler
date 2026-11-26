@@ -870,6 +870,8 @@ mod tests {
             exploitation_recommendations: vec![],
             redteam: Default::default(),
             hypotheses: vec![],
+            ad: None,
+            privesc: None,
             coverage: vec![],
             scope_denials: vec![],
             egress_profile: "balanced".into(),

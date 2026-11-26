@@ -1,11 +1,13 @@
 pub mod cve;
 pub mod banner;
+pub mod ad;
 pub mod dnsrecon;
 pub mod dork;
 pub mod ldap;
 pub mod netbios;
 pub mod ping;
 pub mod portscan;
+pub mod privesc;
 pub mod smb;
 pub mod snmp;
 pub mod subdomain;

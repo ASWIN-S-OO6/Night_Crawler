@@ -365,13 +365,387 @@ pub struct NbnsResults {
     pub group: Vec<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Active Directory
+// ---------------------------------------------------------------------------
+
+/// One directory user.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdUser {
+    /// The object's distinguished name.
+    pub dn: String,
+    /// `sAMAccountName`.
+    pub sam: String,
+    /// `displayName`.
+    pub name: String,
+    pub email: Option<String>,
+    /// False when the account carries the `ACCOUNTDISABLE` flag.
+    pub enabled: bool,
+    /// The groups the user is a member of (`memberOf`).
+    pub member_of: Vec<String>,
+    /// `servicePrincipalName` values — a Kerberoasting candidate when the
+    /// account's password is also crackable.
+    pub spns: Vec<String>,
+    /// True when the account does **not** require Kerberos pre-authentication,
+    /// which makes it an AS-REP-roasting candidate.
+    pub asrep_roastable: bool,
+    /// True when the account is trusted for unconstrained delegation.
+    pub unconstrained_delegation: bool,
+    /// `msDS-AllowedToDelegateTo` — constrained delegation targets.
+    pub allowed_to_delegate_to: Vec<String>,
+    /// True when the account may create delegation-only objects (RBCD).
+    pub rbcd_allowed: bool,
+    /// The account's object SID, in text form.
+    pub sid: Option<String>,
+    /// `pwdLastSet`, as an LDAP generalized-time string.
+    pub pwd_last_set: Option<String>,
+    /// `lastLogonTime`, as an LDAP generalized-time string.
+    pub last_logon: Option<String>,
+    pub description: Option<String>,
+}
+
+/// One directory group.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdGroup {
+    pub dn: String,
+    /// `cn`.
+    pub name: String,
+    pub sam: Option<String>,
+    pub description: Option<String>,
+    /// The group's direct members (`member`).
+    pub members: Vec<String>,
+    /// The groups this group is nested in (`memberOf`).
+    pub member_of: Vec<String>,
+    /// `adminCount` — the directory's own "this group is protected" marker.
+    pub admin_count: bool,
+    pub sid: Option<String>,
+}
+
+/// One directory computer account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdComputer {
+    pub dn: String,
+    pub name: String,
+    pub dns_host_name: Option<String>,
+    pub os: Option<String>,
+    pub enabled: bool,
+    pub spns: Vec<String>,
+    pub unconstrained_delegation: bool,
+    pub allowed_to_delegate_to: Vec<String>,
+    pub rbcd_allowed: bool,
+    pub admin_count: bool,
+    pub sid: Option<String>,
+}
+
+/// One organisational unit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdOu {
+    pub dn: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub admin_count: bool,
+}
+
+/// A trust relationship between this directory and another.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdTrust {
+    /// The trusted domain's DNS name.
+    pub partner: String,
+    /// `trustDirection` rendered as a direction.
+    pub direction: String,
+    /// True when the trust is transitive.
+    pub transitive: bool,
+    /// The trust's GUID.
+    pub guid: Option<String>,
+}
+
+/// The domain's password policy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdPasswordPolicy {
+    pub min_length: Option<u32>,
+    pub complexity: bool,
+    pub history_count: Option<u32>,
+    pub lockout_threshold: Option<u32>,
+    pub lockout_duration_minutes: Option<u32>,
+    pub max_age_days: Option<u32>,
+}
+
+/// One least-privilege escalation opportunity in the directory.
+///
+/// These are the AD analogue of what LinPEAS finds on a Linux host: a
+/// specific, evidence-backed path from a low-privileged principal to a
+/// higher-privileged one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdEscalationPath {
+    /// A stable machine-readable identifier (`dcsync`, `generic_all`,
+    /// `write_dacl`, `spn_roast`, `asrep_roast`, `unconstrained_delegation`,
+    /// `group_membership`, `password_policy`).
+    pub kind: String,
+    /// The principal that holds the privilege (name or SID).
+    pub principal: String,
+    /// The principal's SID.
+    pub principal_sid: Option<String>,
+    /// The object the privilege is held on.
+    pub target: String,
+    /// The privilege's human-readable name.
+    pub detail: String,
+    /// The evidence that produced this path.
+    pub evidence: String,
+    pub severity: Severity,
+    pub confidence: String,
+    pub mitre: Option<String>,
+    pub cwe: Option<String>,
+    /// The remediation the operator should apply.
+    pub remediation: String,
+}
+
+/// A group-nesting chain that reaches a privileged group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdGroupPath {
+    /// The starting principal.
+    pub principal: String,
+    /// The chain of group names, ending at the privileged group.
+    pub path: Vec<String>,
+    /// The privileged group the chain reaches.
+    pub target_group: String,
+    pub severity: Severity,
+    pub evidence: String,
+}
+
+/// The result of an Active Directory enumeration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdResults {
+    /// The LDAP URL the enumeration ran against.
+    pub server: String,
+    /// The domain's DNS name (`dnsDomain`).
+    pub domain: Option<String>,
+    /// The forest's DNS name.
+    pub forest: Option<String>,
+    /// The domain's NetBIOS name.
+    pub netbios_domain: Option<String>,
+    /// The domain's object SID.
+    pub domain_sid: Option<String>,
+    /// `defaultNamingContext` — the base DN of the domain partition.
+    pub naming_context: Option<String>,
+    /// The domain controllers discovered.
+    pub domain_controllers: Vec<String>,
+    /// The organisational units discovered.
+    pub ous: Vec<AdOu>,
+    pub users: Vec<AdUser>,
+    pub groups: Vec<AdGroup>,
+    pub computers: Vec<AdComputer>,
+    /// Accounts with a `servicePrincipalName` — Kerberoasting candidates.
+    pub spn_accounts: Vec<String>,
+    /// Accounts that do not require pre-authentication — AS-REP candidates.
+    pub asrep_roastable: Vec<String>,
+    /// Accounts trusted for unconstrained delegation.
+    pub unconstrained_delegation: Vec<String>,
+    /// Accounts allowed constrained delegation to specific services.
+    pub constrained_delegation: Vec<String>,
+    pub trusts: Vec<AdTrust>,
+    pub password_policy: Option<AdPasswordPolicy>,
+    /// The least-privilege escalation opportunities found.
+    pub escalation_paths: Vec<AdEscalationPath>,
+    /// Group-nesting chains that reach a privileged group.
+    pub group_paths: Vec<AdGroupPath>,
+    /// The RootDSE attributes that were read.
+    pub root_dse: Vec<(String, String)>,
+    /// True when the anonymous bind was accepted.
+    pub anonymous_bind: bool,
+    /// True when the enumeration ran with supplied credentials.
+    pub authenticated: bool,
+    /// The number of LDAP requests the enumeration issued.
+    pub requests_issued: usize,
+    /// Everything that was attempted and did not work, recorded so the
+    /// operator can see what was *not* covered.
+    pub notes: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Local privilege escalation (LinPEAS-style)
+// ---------------------------------------------------------------------------
+
+/// One locally-checked privilege-escalation opportunity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivEscFinding {
+    /// A stable machine-readable identifier (`sudo_nopasswd`, `suid_root`, …).
+    pub id: String,
+    pub title: String,
+    pub severity: Severity,
+    pub confidence: String,
+    pub category: String,
+    /// The asset the finding is about (usually the local hostname).
+    pub asset: String,
+    /// The raw evidence — the file path, the sudoers line, the capability set.
+    pub evidence: String,
+    pub description: String,
+    pub remediation: String,
+    pub mitre: Option<String>,
+    pub cwe: Option<String>,
+}
+
+/// The result of a local privilege-escalation surface enumeration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrivEscResults {
+    /// The host the checks ran against.
+    pub host: String,
+    /// The detected platform (`linux`, `windows`, …).
+    pub os: String,
+    /// The privilege level the checks ran at.
+    pub current_privilege: String,
+    /// The findings.
+    pub findings: Vec<PrivEscFinding>,
+    /// The names of the checks that ran, so a clean result is auditable.
+    pub checks_run: Vec<String>,
+    /// The checks that could not run, and why.
+    pub notes: Vec<String>,
+}
+
+impl PrivEscResults {
+    /// Convert the local escalation opportunities into register entries.
+    ///
+    /// The conversion is deliberately conservative: a locally-checked
+    /// condition is a **confirmed configuration fact** — the file's
+    /// permissions and the sudoers line were read from the running
+    /// host — but whether the condition is *exploitable* depends on what
+    /// the attacker can actually reach. The confidence therefore reflects
+    /// the configuration fact, and the description says exactly what was
+    /// observed and what remains the operator's step.
+    pub fn to_vuln_findings(&self) -> Vec<VulnFinding> {
+        self.findings
+            .iter()
+            .map(|f| VulnFinding {
+                title: f.title.clone(),
+                severity: f.severity.clone(),
+                confidence: f.confidence.clone(),
+                cve: None,
+                affected: if f.asset.trim().is_empty() {
+                    self.host.clone()
+                } else {
+                    f.asset.clone()
+                },
+                evidence: f.evidence.clone(),
+                description: f.description.clone(),
+                reference: f.cwe.clone(),
+                exploit_available: None,
+                exploit_sources: Vec::new(),
+                remediation_priority: Some(remediation_priority(&f.severity)),
+                next_steps: vec![f.remediation.clone()],
+            })
+            .collect()
+    }
+}
+
+impl AdResults {
+    /// Convert the directory's escalation paths into register entries.
+    ///
+    /// An ACL-derived path is read from the directory's own
+    /// `nTSecurityDescriptor`, so the *grant* is a confirmed fact. The
+    /// path's exploitability still depends on the operator's access to the
+    /// principal, and the description says so rather than claiming the
+    /// domain was compromised.
+    pub fn to_vuln_findings(&self) -> Vec<VulnFinding> {
+        self.escalation_paths
+            .iter()
+            .map(|p| {
+                let domain = self.domain.clone().unwrap_or_else(|| "the domain".into());
+                VulnFinding {
+                    title: ad_finding_title(p),
+                    severity: p.severity.clone(),
+                    confidence: p.confidence.clone(),
+                    cve: None,
+                    affected: p.target.clone(),
+                    evidence: p.evidence.clone(),
+                    description: format!(
+                        "{} holds '{}' on {}. {} This is the ACL the directory itself returned; \
+                         reaching the principal and exercising the right is the operator's step.",
+                        p.principal, p.detail, p.target, domain
+                    ),
+                    reference: p.cwe.clone(),
+                    exploit_available: None,
+                    exploit_sources: Vec::new(),
+                    remediation_priority: Some(remediation_priority(&p.severity)),
+                    next_steps: vec![p.remediation.clone()],
+                }
+            })
+            .collect()
+    }
+}
+
+/// The title of the register entry for an AD escalation path.
+///
+/// The weakness family is the first thing the operator reads, so it leads
+/// the title and the principal follows it — two paths of the same family
+/// against different principals stay distinct because the principal is in
+/// the title.
+pub fn ad_finding_title(p: &AdEscalationPath) -> String {
+    let family = match p.kind.as_str() {
+        // The replication rights are the DCSync family.
+        "dcsync_get_changes" | "dcsync_get_changes_all" | "dcsync_set_secret" => {
+            "DCSync rights granted".to_string()
+        }
+        "all_extended_rights" => "All extended rights granted".to_string(),
+        "generic_all" => "GenericAll on a directory object".to_string(),
+        "generic_all_object_type" => "Blanket grant on a directory object type".to_string(),
+        "write_dacl" => "WriteDacl on a directory object".to_string(),
+        "write_owner" => "WriteOwner on a directory object".to_string(),
+        "write_memberof" => "Write access to memberOf on a group".to_string(),
+        "write_password" => "Write access to a password attribute".to_string(),
+        "write_serviceprincipalname" => {
+            "Write access to servicePrincipalName on an account".to_string()
+        }
+        "write_properties" => "Unqualified write access to a directory object".to_string(),
+        "set_password" => "Password-setting right on an account".to_string(),
+        "owner_is_principal" => "Unprivileged owner of a directory object".to_string(),
+        "unrestricted_dacl" => "Directory object with no effective ACL".to_string(),
+        "spn_roast" => "Kerberoastable service account".to_string(),
+        "asrep_roast" => "AS-REP roastable account".to_string(),
+        "unconstrained_delegation" => "Unconstrained delegation enabled".to_string(),
+        "constrained_delegation" => "Constrained delegation configured".to_string(),
+        "rbcd" => "Resource-based constrained delegation configured".to_string(),
+        "group_membership" => "Nested membership in a privileged group".to_string(),
+        "password_policy" => "Weak domain password policy".to_string(),
+        "stale_credentials" => "Stale credential on a directory account".to_string(),
+        other => other.replace('_', " "),
+    };
+    format!("{} — {}", family, p.principal)
+}
+
+/// The remediation priority for a severity, on the 1 (highest) to 10 scale.
+fn remediation_priority(sev: &Severity) -> u8 {
+    match sev {
+        Severity::Critical => 1,
+        Severity::High => 2,
+        Severity::Medium => 5,
+        Severity::Low => 8,
+        Severity::Info => 10,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmbResults {
+    /// The enumeration mechanisms that were available and used.
     pub tools_available: Vec<String>,
     pub shares: Vec<String>,
     pub users: Vec<String>,
     pub groups: Vec<String>,
     pub notes: Vec<String>,
+    /// True when the enumeration ran through the built-in pure-Rust SMB
+    /// client rather than an external binary.
+    #[serde(default)]
+    pub native: bool,
+    /// The sessions that were established (`anonymous`, `authenticated`).
+    #[serde(default)]
+    pub sessions: Vec<String>,
+    /// The administrative shares that were reachable.
+    #[serde(default)]
+    pub admin_shares: Vec<String>,
+    /// The shares the session could write to.
+    #[serde(default)]
+    pub writable_shares: Vec<String>,
+    /// The directory entries read from the shares: `(share, entry name)`.
+    #[serde(default)]
+    pub listing: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,6 +789,51 @@ pub struct GEdge {
 pub struct GraphData {
     pub nodes: Vec<GNode>,
     pub edges: Vec<GEdge>,
+}
+
+impl GraphData {
+    /// Record a relationship between two entities.
+    ///
+    /// The node pair is de-duplicated, so the same relationship recorded
+    /// twice produces one edge rather than two identical arrows.
+    pub fn relate(
+        &mut self,
+        from_kind: &str,
+        from_label: &str,
+        edge: &str,
+        to_kind: &str,
+        to_label: &str,
+    ) {
+        let mut node_id = |nodes: &mut Vec<GNode>, kind: &str, label: &str| -> usize {
+            if let Some(n) = nodes
+                .iter()
+                .find(|n| n.kind == kind && n.label == label)
+            {
+                return n.id;
+            }
+            let id = nodes.len();
+            nodes.push(GNode {
+                id,
+                kind: kind.to_string(),
+                label: label.to_string(),
+            });
+            id
+        };
+        let from = node_id(&mut self.nodes, from_kind, from_label);
+        let to = node_id(&mut self.nodes, to_kind, to_label);
+        if self
+            .edges
+            .iter()
+            .any(|e| e.from == from && e.to == to && e.label == edge)
+        {
+            return;
+        }
+        self.edges.push(GEdge {
+            from,
+            to,
+            label: edge.to_string(),
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -565,6 +984,14 @@ pub struct ReconResults {
     /// survive.
     #[serde(default)]
     pub rejected_findings: Vec<crate::adjudication::RejectedFinding>,
+    /// The Active Directory enumeration — domain, users, groups, computers,
+    /// delegation, SPNs, trusts, ACL analysis and the least-privilege
+    /// escalation paths derived from them.
+    #[serde(default)]
+    pub ad: Option<AdResults>,
+    /// The local privilege-escalation surface enumeration (LinPEAS-style).
+    #[serde(default)]
+    pub privesc: Option<PrivEscResults>,
 }
 
 /// How the engagement's action sequence was actually driven.

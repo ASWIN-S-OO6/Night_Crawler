@@ -2,6 +2,7 @@
 //! 
 //! Core library for Night Crawler - scanning, agent, orchestration
 
+pub mod adsec;
 pub mod agent;
 pub mod adjudication;
 pub mod ai;

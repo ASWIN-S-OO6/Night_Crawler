@@ -385,6 +385,10 @@ pub struct RecursiveAgent {
     ldap_res: Option<LdapResults>,
     netbios_res: Option<NbnsResults>,
     smb_res: Option<SmbResults>,
+    /// The native Active Directory enumeration, when it ran.
+    ad_res: Option<AdResults>,
+    /// The LinPEAS-style local privilege-escalation surface, when it ran.
+    privesc_res: Option<PrivEscResults>,
     whois_res: Option<WhoisResults>,
     dorks: Vec<DorkResult>,
     api_results: Option<ApiDiscoveryResult>,
@@ -513,6 +517,8 @@ impl RecursiveAgent {
             ldap_res: None,
             netbios_res: None,
             smb_res: None,
+            ad_res: None,
+            privesc_res: None,
             whois_res: None,
             dorks: Vec::new(),
             api_results: None,
@@ -1768,6 +1774,8 @@ impl RecursiveAgent {
             }
             "snmp_enum" => self.run_snmp_enum().await,
             "ldap_enum" => self.run_ldap_enum().await,
+            "ad_enum" => self.run_ad_enum().await,
+            "privesc_enum" => self.run_privesc_enum().await,
             "netbios_smb" => self.run_netbios_smb().await,
             "whois" => self.run_whois().await,
             "dorking" => self.run_dorking().await,
@@ -2336,6 +2344,167 @@ impl RecursiveAgent {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Run the native Active Directory enumeration.
+    ///
+    /// The generic LDAP module answers *"is there an LDAP service?"*. This
+    /// one answers the directory questions that decide whether the domain
+    /// is attackable: who the accounts are, which of them carry a
+    /// `servicePrincipalName`, which directory objects carry a DACL that
+    /// grants DCSync / GenericAll / WriteDacl, and which principal reaches
+    /// a privileged group through nesting.
+    ///
+    /// The security descriptors are read from the directory's own
+    /// `nTSecurityDescriptor` attribute and parsed by `src/adsec.rs`, so
+    /// the grants are facts the directory returned — not a name-pattern
+    /// guess. The grants that belong to the accounts that are *supposed* to
+    /// hold them (Domain Admins, Domain Controllers, SYSTEM, Schema
+    /// Admins) are filtered out, because "Domain Admins can DCSync" is
+    /// not a finding.
+    async fn run_ad_enum(&mut self) -> Result<()> {
+        let Some(ip) = self.target.ip else {
+            self.shared
+                .failed("Active Directory Enumeration", "the target has no IP address");
+            return Ok(());
+        };
+        if !(self.open_ports.contains(&389)
+            || self.open_ports.contains(&636)
+            || self.open_ports.contains(&3268)
+            || self.open_ports.contains(&3269)
+            || self.opts.ad_port.is_some())
+        {
+            self.shared.skipped(
+                "Active Directory Enumeration",
+                "no LDAP or GC port is open on the target",
+            );
+            return Ok(());
+        }
+
+        self.shared.running("Active Directory Enumeration");
+        let creds = crate::modules::ad::AdCredentials {
+            bind_dn: self.opts.ad_bind_dn.clone(),
+            password: self.opts.ad_password.clone(),
+            insecure_tls: self.opts.ad_insecure_tls,
+        };
+        let limits = crate::modules::ad::AdLimits::default();
+        // Prefer LDAPS when the host offers it — the credentials travel
+        // encrypted when the operator supplied any. An explicit
+        // `--ad-port` overrides discovery, because a perimeter firewall may
+        // hide 389 while the directory answers on its own port.
+        let port = self.opts.ad_port.unwrap_or_else(|| {
+            if self.open_ports.contains(&636) {
+                636
+            } else if self.open_ports.contains(&389) {
+                389
+            } else if self.open_ports.contains(&3268) {
+                3268
+            } else {
+                3269
+            }
+        });
+
+        match crate::modules::ad::ad_enum(ip, port, &creds, &limits).await {
+            Ok(a) => {
+                self.shared.done(
+                    "Active Directory Enumeration",
+                    &format!(
+                        "domain:{} users:{} groups:{} computers:{} escalation paths:{} ({} requests)",
+                        a.domain.clone().unwrap_or_else(|| "unknown".into()),
+                        a.users.len(),
+                        a.groups.len(),
+                        a.computers.len(),
+                        a.escalation_paths.len(),
+                        a.requests_issued
+                    ),
+                );
+
+                if a.anonymous_bind {
+                    self.shared.signal(
+                        Severity::Medium,
+                        "ad",
+                        "the directory accepted an anonymous bind — account data is readable without credentials",
+                    );
+                }
+
+                // Promote the confirmed escalation paths into the findings
+                // register. These are ACL facts the directory itself
+                // returned, so they carry real evidence.
+                let mut promoted = 0usize;
+                for f in a.to_vuln_findings() {
+                    if self.vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                        continue;
+                    }
+                    self.shared
+                        .finding(f.severity.clone(), "ad", &f.title);
+                    self.vulns.push(f);
+                    promoted += 1;
+                }
+
+                for p in &a.escalation_paths {
+                    let principal = p.principal.clone();
+                    self.graph
+                        .relate("ip", &ip.to_string(), "ad-principal", "principal", &principal);
+                }
+                if promoted > 0 {
+                    self.shared.signal(
+                        Severity::High,
+                        "ad",
+                        &format!(
+                            "{} Active Directory escalation path(s) promoted to the findings register",
+                            promoted
+                        ),
+                    );
+                }
+                self.ad_res = Some(a);
+            }
+            Err(e) => self
+                .shared
+                .failed("Active Directory Enumeration", &e.to_string()),
+        }
+        Ok(())
+    }
+
+    /// Run the LinPEAS-style local privilege-escalation surface read.
+    ///
+    /// This answers the operator's *"I am in this shell — where do I go
+    /// from here?"* question. Every check is read-only and every finding
+    /// names the exact file, permission or configuration line it came
+    /// from, so the operator can verify it by hand.
+    async fn run_privesc_enum(&mut self) -> Result<()> {
+        self.shared.running("Local Privilege Escalation Surface");
+        let p = crate::modules::privesc::privesc_enum().await;
+        self.shared.done(
+            "Local Privilege Escalation Surface",
+            &format!(
+                "{} check(s) ran, {} escalation path(s) found",
+                p.checks_run.len(),
+                p.findings.len()
+            ),
+        );
+
+        let mut promoted = 0usize;
+        for f in p.to_vuln_findings() {
+            if self.vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                continue;
+            }
+            self.shared
+                .finding(f.severity.clone(), "privesc", &f.title);
+            self.vulns.push(f);
+            promoted += 1;
+        }
+        if promoted > 0 {
+            self.shared.signal(
+                Severity::High,
+                "privesc",
+                &format!(
+                    "{} local privilege-escalation path(s) promoted to the findings register",
+                    promoted
+                ),
+            );
+        }
+        self.privesc_res = Some(p);
         Ok(())
     }
 
@@ -2937,6 +3106,26 @@ impl RecursiveAgent {
             "api_endpoints": self.api_results.as_ref().map(|r| r.endpoints.len()).unwrap_or(0),
             "snmp": self.snmp_res.is_some(),
             "ldap": self.ldap_res.is_some(),
+            "ad": self.ad_res.as_ref().map(|a| json!({
+                "domain": a.domain,
+                "users": a.users.len(),
+                "groups": a.groups.len(),
+                "computers": a.computers.len(),
+                "domain_controllers": a.domain_controllers.len(),
+                "spn_accounts": a.spn_accounts.len(),
+                "asrep_roastable": a.asrep_roastable.len(),
+                "unconstrained_delegation": a.unconstrained_delegation.len(),
+                "escalation_paths": a.escalation_paths.len(),
+                "group_paths": a.group_paths.len(),
+                "requests_issued": a.requests_issued,
+            })),
+            "privesc": self.privesc_res.as_ref().map(|p| json!({
+                "host": p.host,
+                "os": p.os,
+                "current_privilege": p.current_privilege,
+                "checks_run": p.checks_run.len(),
+                "findings": p.findings.len(),
+            })),
             "netbios_smb": self.netbios_res.is_some() || self.smb_res.is_some(),
             "whois": self.whois_res.is_some(),
             "dorks": self.dorks.len(),
@@ -2995,6 +3184,23 @@ impl RecursiveAgent {
             && !self.action_executed("ldap_enum")
         {
             gaps.push(CoverageGap { area: "ldap".into(), severity: "high".into(), description: "LDAP ports open but no enumeration performed".into(), suggested_actions: vec!["ldap_enum".into()], evidence_refs: vec!["ldap_ports_open".into()] });
+        }
+        // The native AD enumeration is the directory-level follow-up to the
+        // generic LDAP probe. It only makes sense when the generic probe
+        // already showed there is a directory to enumerate — otherwise the
+        // gap would fire against every host that has no AD at all.
+        if ev["coverage"]["has_ldap"].as_bool().unwrap_or(false)
+            && !self.action_executed("ad_enum")
+        {
+            gaps.push(CoverageGap { area: "ad".into(), severity: "critical".into(), description: "LDAP service present but no Active Directory enumeration performed — no DACL, SPN, delegation or group-nesting analysis".into(), suggested_actions: vec!["ad_enum".into()], evidence_refs: vec!["ldap_ports_open".into()] });
+        }
+        // The local privilege-escalation surface is the "where do I go from
+        // this shell" answer. It is cheap, read-only and always applicable
+        // when the agent runs on a Linux host.
+        if cfg!(target_os = "linux")
+            && !self.action_executed("privesc_enum")
+        {
+            gaps.push(CoverageGap { area: "privesc".into(), severity: "high".into(), description: "No local privilege-escalation surface enumerated (sudo, SUID, cron, systemd, writable PATH, Docker socket)".into(), suggested_actions: vec!["privesc_enum".into()], evidence_refs: vec!["local_host".into()] });
         }
         if ev["coverage"]["has_snmp"].as_bool().unwrap_or(false)
             && !self.action_executed("snmp_enum")
@@ -3136,6 +3342,8 @@ impl RecursiveAgent {
         }
         if !self.state.action_history.iter().any(|a| a.action_type == "snmp_enum") && self.open_ports.contains(&161) { actions.push("snmp_enum".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "ldap_enum") && (self.open_ports.contains(&389) || self.open_ports.contains(&636)) { actions.push("ldap_enum".into()); }
+        if !self.state.action_history.iter().any(|a| a.action_type == "ad_enum") && (self.open_ports.contains(&389) || self.open_ports.contains(&636) || self.open_ports.contains(&3268) || self.open_ports.contains(&3269) || self.opts.ad_port.is_some()) { actions.push("ad_enum".into()); }
+        if !self.state.action_history.iter().any(|a| a.action_type == "privesc_enum") { actions.push("privesc_enum".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "netbios_smb") && (self.open_ports.contains(&445) || self.open_ports.contains(&139)) { actions.push("netbios_smb".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "whois") && (self.target.input_kind == "domain" || self.target.input_kind == "ip") && self.whois_res.is_none() { actions.push("whois".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "dorking") && self.get_working_domain().is_some() && self.dorks.is_empty() { actions.push("dorking".into()); }
@@ -3149,7 +3357,7 @@ impl RecursiveAgent {
             let pivots = pivot_candidates(&crate::types::ReconResults {
                 meta: crate::types::Meta { schema_version: crate::types::RESULTS_SCHEMA_VERSION, tool: String::new(), version: String::new(), target_input: String::new(), started_at: String::new(), finished_at: String::new(), duration_secs: 0 },
                 target: self.target.clone(),
-                ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(),
+                ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(), ad: None, privesc: None,
  coverage: Vec::new(),
  scope_denials: Vec::new(),
  egress_profile: String::new(),
@@ -3618,6 +3826,8 @@ impl RecursiveAgent {
             exploitation_recommendations: self.exploitation_recs.clone(),
             redteam: self.redteam.clone(),
             hypotheses: Vec::new(),
+            ad: self.ad_res.clone(),
+            privesc: self.privesc_res.clone(),
             // The coverage ledger, scope-enforcement evidence and egress
             // counters all live on the red-team results and are carried
             // into the run-level results from there.

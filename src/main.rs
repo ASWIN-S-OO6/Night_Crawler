@@ -225,6 +225,53 @@ struct Cli {
     /// The target argument is not required in this mode.
     #[arg(long = "render-from", value_name = "FINDINGS_JSON")]
     render_from: Option<PathBuf>,
+
+    /// Active Directory bind DN, e.g. `CORP\svc-scan` or
+    /// `CN=svc-scan,OU=Service,DC=corp,DC=local`.
+    ///
+    /// Without it the directory is queried over an anonymous bind, which
+    /// on most networks exposes almost nothing. The value is read-only:
+    /// it is used for a single `simple_bind` and never written anywhere.
+    #[arg(long = "ad-bind-dn", value_name = "DN")]
+    ad_bind_dn: Option<String>,
+
+    /// Active Directory bind password.
+    ///
+    /// Prefer the environment variable `NIGHT_CRAWLER_AD_PASSWORD` over
+    /// this flag — a command line is visible in the process table and in
+    /// the shell history.
+    #[arg(long = "ad-password", value_name = "PASSWORD")]
+    ad_password: Option<String>,
+
+    /// Skip TLS certificate verification on the LDAPS bind.
+    ///
+    /// Internal certificate authorities routinely issue certificates the
+    /// system trust store does not contain. Only use this on a network
+    /// you are authorised to test.
+    #[arg(long = "ad-insecure-tls")]
+    ad_insecure_tls: bool,
+
+    /// LDAP port for the Active Directory enumeration.
+    ///
+    /// Omit it and the phase uses the directory port the scan actually
+    /// found open (LDAPS is preferred). Set it when the directory is
+    /// published on a non-standard port, or when a perimeter firewall
+    /// hides 389 and the directory only answers on its own port.
+    #[arg(long = "ad-port", value_name = "PORT")]
+    ad_port: Option<u16>,
+}
+
+/// Resolve the Active Directory bind password.
+///
+/// The environment variable wins over the flag, because a password on a
+/// command line is visible in the process table and in the shell history.
+/// The value is never written to the report or to the persistent
+/// assessment state.
+fn resolve_ad_password(cli: &Cli) -> Option<String> {
+    std::env::var("NIGHT_CRAWLER_AD_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| cli.ad_password.clone())
 }
 
 async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<ai::NvClient> {
@@ -390,6 +437,10 @@ async fn main() -> Result<()> {
             allow_pivot: !cli.no_pivot,
             output_dir: cli.output.clone(),
             modules: cli.modules.clone(),
+            ad_bind_dn: cli.ad_bind_dn.clone(),
+            ad_password: resolve_ad_password(&cli),
+            ad_insecure_tls: cli.ad_insecure_tls,
+            ad_port: cli.ad_port,
         };
         return tui::run_tui(cli.target.clone(), opts, cfg).await;
     }
@@ -418,6 +469,10 @@ async fn main() -> Result<()> {
         allow_pivot: !cli.no_pivot,
         output_dir: cli.output.clone(),
         modules: cli.modules.clone(),
+        ad_bind_dn: cli.ad_bind_dn.clone(),
+        ad_password: resolve_ad_password(&cli),
+        ad_insecure_tls: cli.ad_insecure_tls,
+        ad_port: cli.ad_port,
     };
 
     let shared = state::SharedState::new(target.clone());

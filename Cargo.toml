@@ -50,6 +50,11 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 percent-encoding = "2"
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
+# Native SMB2 client — pure Rust, no C toolchain, no external binaries.
+smb = "0.12"
+# The RPC layer's share-type definitions (used to classify a share).
+smb-rpc = "0.12"
+futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls-pki-types = "1"

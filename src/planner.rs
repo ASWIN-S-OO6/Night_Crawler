@@ -909,6 +909,29 @@ pub const ACTION_CATALOGUE: &[ActionSpec] = &[
         keywords: &["ldap", "directory", "anonymous bind", "objectclass"],
     },
     ActionSpec {
+        name: "ad_enum",
+        family: "service",
+        description: "Enumerate Active Directory: users, groups, computers, DACLs (DCSync / GenericAll / WriteDacl), SPN and delegation candidates, group nesting and the password policy.",
+        keywords: &[
+            "active directory", "activedirectory", "ad ", "domain controller", "domain controllers",
+            "dcsync", "genericall", "write dacl", "writedacl", "kerberoast", "kerberoasting",
+            "asrep", "as-rep", "delegation", "msds-trust", "trust relationship", "group nesting",
+            "nested group", "password policy", "password policy", "servicePrincipalName", "spn",
+            "domain admin", "domain admins", "enterprise admin", "ntsecuritydescriptor", "dacl",
+        ],
+    },
+    ActionSpec {
+        name: "privesc_enum",
+        family: "post-exploit",
+        description: "Enumerate the local privilege-escalation surface: sudo rules, SUID/SGID binaries, writable cron targets, writable systemd units, writable PATH directories, the Docker socket and sensitive file permissions.",
+        keywords: &[
+            "privilege escalation", "privilege escalation", "privesc", "linpeas", "linux-peas",
+            "sudo", "nopasswd", "suid", "sgid", "cron", "crontab", "systemd", "writable path",
+            "docker socket", "escalate", "escalation", "root shell", "become root", "capabilities",
+            "capability", "ld preload", "ld_preload",
+        ],
+    },
+    ActionSpec {
         name: "netbios_smb",
         family: "service",
         description: "Enumerate NetBIOS and SMB.",

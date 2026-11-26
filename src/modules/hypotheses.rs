@@ -714,6 +714,8 @@ mod tests {
             exploitation_recommendations: vec![],
             redteam: RedTeamResults::default(),
             hypotheses: vec![],
+            ad: None,
+            privesc: None,
             coverage: Vec::new(),
             scope_denials: Vec::new(),
             egress_profile: String::new(),
