@@ -131,6 +131,12 @@ pub fn build_html(results: &ReconResults) -> String {
     // DNS recon + the zone-transfer verdict: first-class attack-surface
     // evidence, and the place a Critical AXFR finding must be visible.
     h.push_str(&dns_block(results));
+    // The directory-level and local escalation surfaces: the two places a
+    // least-privilege path becomes visible. They are first-class sections
+    // because "here is the path to Domain Admin" is the answer an operator
+    // is looking for, not a footnote under an LDAP banner.
+    h.push_str(&ad_block(results));
+    h.push_str(&privesc_block(results));
     h.push_str(&kill_chain_graph_block(results));
     h.push_str(&attack_paths_graph_block(results));
     h.push_str(&vulnerability_heatmap_block(results));
@@ -1254,6 +1260,8 @@ fn vulnerability_heatmap_block(results: &ReconResults) -> String {
     <option value="all">All Types</option>
     <option value="web">Web</option>
     <option value="api">API</option>
+    <option value="identity">Active Directory</option>
+    <option value="local">Local Privilege Escalation</option>
     <option value="infra">Infrastructure</option>
     <option value="credential">Credentials</option>
     <option value="config">Misconfiguration</option>
@@ -2857,8 +2865,382 @@ reconnaissance map of the target's DNS, not a sample.</p>\
     h
 }
 
+/// The Active Directory enumeration section.
+///
+/// The section states what was read, from where, and — critically — what
+/// was **not** covered. A directory enumeration that silently stopped at
+/// the request budget looks identical to a clean domain, and that
+/// difference is the difference between a useful assessment and a
+/// misleading one.
+fn ad_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Active Directory Enumeration", "🏛️"));
+
+    let Some(ad) = &results.ad else {
+        h.push_str(
+            "<p class='muted'>No Active Directory enumeration was performed. This is \
+             either because the target exposes no LDAP or Global Catalog service, or \
+             because the enumeration was not selected for this engagement.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    };
+
+    // ---- domain identity --------------------------------------------------
+    h.push_str("<h3>Directory identity</h3>");
+    h.push_str("<table><tbody>");
+    let identity: Vec<(&str, String)> = vec![
+        ("Server", ad.server.clone()),
+        (
+            "Domain",
+            ad.domain.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "Forest",
+            ad.forest.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "NetBIOS name",
+            ad.netbios_domain.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "Domain SID",
+            ad.domain_sid.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "Naming context",
+            ad.naming_context.clone().unwrap_or_else(|| "—".into()),
+        ),
+        (
+            "Bind mode",
+            if ad.authenticated {
+                "authenticated (credentials supplied)".to_string()
+            } else if ad.anonymous_bind {
+                "anonymous (no credentials)".to_string()
+            } else {
+                "none — the enumeration did not establish a session".to_string()
+            },
+        ),
+        ("LDAP requests issued", ad.requests_issued.to_string()),
+    ];
+    for (k, v) in identity {
+        h.push_str(&format!(
+            "<tr><th style='width:220px;'>{}</th><td><code>{}</code></td></tr>",
+            html_escape(k),
+            html_escape(&v)
+        ));
+    }
+    h.push_str("</tbody></table>");
+
+    // ---- what was found ---------------------------------------------------
+    h.push_str(&format!(
+        "<p class='meta'>{} domain controller(s) · {} OU(s) · {} user(s) · {} group(s) \
+         · {} computer account(s)</p>",
+        ad.domain_controllers.len(),
+        ad.ous.len(),
+        ad.users.len(),
+        ad.groups.len(),
+        ad.computers.len()
+    ));
+
+    if !ad.domain_controllers.is_empty() {
+        h.push_str("<h3>Domain controllers</h3><ul>");
+        for dc in ad.domain_controllers.iter().take(50) {
+            h.push_str(&format!("<li><code>{}</code></li>", html_escape(dc)));
+        }
+        h.push_str("</ul>");
+    }
+
+    // ---- escalation paths -------------------------------------------------
+    if !ad.escalation_paths.is_empty() {
+        h.push_str("<h3>Least-privilege escalation paths</h3>");
+        h.push_str(&format!(
+            "<p class='meta'>{} path(s) derived from the directory's own security \
+             descriptors. Each row names the right that was granted, the principal \
+             that holds it, and the object it is held on. <b>The grant is a confirmed \
+             fact — exercising it is the operator's step.</b></p>",
+            ad.escalation_paths.len()
+        ));
+        h.push_str("<table><thead><tr><th>Severity</th><th>Weakness</th><th>Principal</th>\
+                    <th>Object</th><th>Right granted</th><th>Confidence</th><th>MITRE</th>\
+                    </tr></thead><tbody>");
+        for p in &ad.escalation_paths {
+            h.push_str(&format!(
+                "<tr><td><span style='color:{};'>{}</span></td><td>{}</td>\
+                 <td><code>{}</code></td><td><code>{}</code></td><td>{}</td>\
+                 <td>{}</td><td>{}</td></tr>",
+                sev_color(&p.severity),
+                sev_label(&p.severity),
+                html_escape(&p.kind.replace('_', " ")),
+                html_escape(&p.principal),
+                html_escape(&p.target),
+                html_escape(&p.detail),
+                html_escape(&p.confidence),
+                p.mitre
+                    .as_ref()
+                    .map(|m| format!("<code>{}</code>", html_escape(m)))
+                    .unwrap_or_else(|| "—".into()),
+            ));
+        }
+        h.push_str("</tbody></table>");
+    } else {
+        h.push_str(
+            "<p class='muted'>No dangerous DACL, delegation, roastable account or \
+             nested privileged membership was found in the objects that were read. \
+             This is a statement about what was read — see the notes below for what \
+             was not.</p>",
+        );
+    }
+
+    // ---- group nesting ----------------------------------------------------
+    if !ad.group_paths.is_empty() {
+        h.push_str("<h3>Group nesting into privileged groups</h3>");
+        h.push_str("<table><thead><tr><th>Severity</th><th>Principal</th>\
+                    <th>Path</th><th>Target group</th></tr></thead><tbody>");
+        for gp in &ad.group_paths {
+            let chain = gp.path.join(" → ");
+            h.push_str(&format!(
+                "<tr><td><span style='color:{};'>{}</span></td><td><code>{}</code></td>\
+                 <td>{}</td><td><code>{}</code></td></tr>",
+                sev_color(&gp.severity),
+                sev_label(&gp.severity),
+                html_escape(&gp.principal),
+                html_escape(&chain),
+                html_escape(&gp.target_group),
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---- roastable / delegation candidates --------------------------------
+    let candidates: Vec<(&str, &Vec<String>, &str)> = vec![
+        ("Kerberoasting candidates (servicePrincipalName)", &ad.spn_accounts, "SPN"),
+        (
+            "AS-REP roasting candidates (no pre-authentication)",
+            &ad.asrep_roastable,
+            "AS-REP",
+        ),
+        (
+            "Unconstrained delegation",
+            &ad.unconstrained_delegation,
+            "DELEG",
+        ),
+        (
+            "Constrained delegation",
+            &ad.constrained_delegation,
+            "CDEL",
+        ),
+    ];
+    let any_candidates = candidates.iter().any(|(_, v, _)| !v.is_empty());
+    if any_candidates {
+        h.push_str("<h3>Credential and delegation candidates</h3>");
+        h.push_str("<p class='meta'>These accounts carry a property that makes a \
+                     credential recoverable <i>offline</i>, without touching the \
+                     account's failed-login counter. The property was read from the \
+                     directory; the recovery was not attempted.</p>");
+        for (label, list, tag) in &candidates {
+            if list.is_empty() {
+                continue;
+            }
+            h.push_str(&format!(
+                "<p class='meta'><b>{}</b> ({}): {}</p>",
+                html_escape(label),
+                list.len(),
+                list.iter()
+                    .take(40)
+                    .map(|n| format!("<code>{}</code>", html_escape(n)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            if list.len() > 40 {
+                h.push_str(&format!(
+                    "<p class='muted'>Showing the first 40 of {} — the full set is in \
+                     the JSON evidence bundle.</p>",
+                    list.len()
+                ));
+            }
+            let _ = tag;
+        }
+    }
+
+    // ---- password policy --------------------------------------------------
+    if let Some(pp) = &ad.password_policy {
+        h.push_str("<h3>Domain password policy</h3>");
+        h.push_str("<table><tbody>");
+        let rows: Vec<(&str, String)> = vec![
+            (
+                "Minimum password length",
+                pp.min_length.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "Complexity required",
+                if pp.complexity { "yes" } else { "no" }.to_string(),
+            ),
+            (
+                "Password history",
+                pp.history_count
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "Lockout threshold",
+                pp.lockout_threshold
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "Lockout duration (minutes)",
+                pp.lockout_duration_minutes
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "Maximum password age (days)",
+                pp.max_age_days
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+        ];
+        for (k, v) in rows {
+            h.push_str(&format!(
+                "<tr><th style='width:260px;'>{}</th><td>{}</td></tr>",
+                html_escape(k),
+                html_escape(&v)
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---- trusts -----------------------------------------------------------
+    if !ad.trusts.is_empty() {
+        h.push_str("<h3>Trust relationships</h3>");
+        h.push_str("<table><thead><tr><th>Partner domain</th><th>Direction</th>\
+                    <th>Transitive</th></tr></thead><tbody>");
+        for t in &ad.trusts {
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                html_escape(&t.partner),
+                html_escape(&t.direction),
+                if t.transitive { "yes" } else { "no" }
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    // ---- what was not covered --------------------------------------------
+    if !ad.notes.is_empty() {
+        h.push_str("<h3>Coverage notes — what was attempted and did not work</h3>");
+        h.push_str("<ul>");
+        for n in ad.notes.iter().take(40) {
+            h.push_str(&format!("<li>{}</li>", html_escape(n)));
+        }
+        h.push_str("</ul>");
+        if ad.notes.len() > 40 {
+            h.push_str(&format!(
+                "<p class='muted'>Showing the first 40 of {} notes — the full set is in \
+                 the JSON evidence bundle.</p>",
+                ad.notes.len()
+            ));
+        }
+    }
+
+    h.push_str(&section_close());
+    h
+}
+
+/// The local privilege-escalation surface section.
+///
+/// Every row names the exact file, permission or configuration line the
+/// condition was read from, so the operator can verify it by hand rather
+/// than take the engine's word for it.
+fn privesc_block(results: &ReconResults) -> String {
+    let mut h = String::new();
+    h.push_str(&section_open("Local Privilege Escalation Surface", "🪜"));
+
+    let Some(p) = &results.privesc else {
+        h.push_str(
+            "<p class='muted'>No local privilege-escalation surface was enumerated in \
+             this engagement.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    };
+
+    h.push_str("<table><tbody>");
+    let rows: Vec<(&str, String)> = vec![
+        ("Host", p.host.clone()),
+        ("Platform", p.os.clone()),
+        ("Current privilege", p.current_privilege.clone()),
+        ("Checks run", p.checks_run.len().to_string()),
+        ("Escalation paths found", p.findings.len().to_string()),
+    ];
+    for (k, v) in rows {
+        h.push_str(&format!(
+            "<tr><th style='width:220px;'>{}</th><td><code>{}</code></td></tr>",
+            html_escape(k),
+            html_escape(&v)
+        ));
+    }
+    h.push_str("</tbody></table>");
+
+    if !p.checks_run.is_empty() {
+        h.push_str("<h3>Checks that ran</h3><p class='meta'>");
+        h.push_str(
+            &p.checks_run
+                .iter()
+                .map(|c| format!("<code>{}</code>", html_escape(c)))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        h.push_str("</p>");
+    }
+
+    if !p.findings.is_empty() {
+        h.push_str("<h3>Escalation paths</h3>");
+        h.push_str("<p class='meta'>Each row was read from the running host's own \
+                     configuration. <b>No exploitation was performed.</b></p>");
+        h.push_str("<table><thead><tr><th>Severity</th><th>Finding</th><th>Category</th>\
+                    <th>Evidence</th><th>Confidence</th><th>MITRE</th></tr></thead><tbody>");
+        for f in &p.findings {
+            h.push_str(&format!(
+                "<tr><td><span style='color:{};'>{}</span></td><td>{}</td><td>{}</td>\
+                 <td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+                sev_color(&f.severity),
+                sev_label(&f.severity),
+                html_escape(&f.title),
+                html_escape(&f.category),
+                html_escape(&f.evidence),
+                html_escape(&f.confidence),
+                f.mitre
+                    .as_ref()
+                    .map(|m| format!("<code>{}</code>", html_escape(m)))
+                    .unwrap_or_else(|| "—".into()),
+            ));
+        }
+        h.push_str("</tbody></table>");
+    } else {
+        h.push_str(
+            "<p class='muted'>No local privilege-escalation condition was found in \
+             the checks that ran. The checks that ran are listed above, and the \
+             notes below record the ones that could not.</p>",
+        );
+    }
+
+    if !p.notes.is_empty() {
+        h.push_str("<h3>Coverage notes — what was not checked</h3><ul>");
+        for n in p.notes.iter().take(40) {
+            h.push_str(&format!("<li>{}</li>", html_escape(n)));
+        }
+        h.push_str("</ul>");
+    }
+
+    h.push_str(&section_close());
+    h
+}
+
 fn findings_block(results: &ReconResults) -> String {
     use crate::report_view;
+
 
     let mut h = String::new();
     h.push_str(&section_open("All Findings", "📋"));
@@ -4728,9 +5110,9 @@ struct VulnHeatmapItem {
 
 fn build_vuln_heatmap_data(results: &ReconResults) -> Vec<VulnHeatmapItem> {
     let mut items = Vec::new();
-    
+
     for v in crate::report_view::defensible_findings(results) {
-        let vuln_type = categorize_vuln(v);
+        let vuln_type = categorize_vuln(results, v);
         items.push(VulnHeatmapItem {
             asset: v.affected.clone(),
             vuln_type,
@@ -4741,28 +5123,33 @@ fn build_vuln_heatmap_data(results: &ReconResults) -> Vec<VulnHeatmapItem> {
             count: 1,
         });
     }
-    
+
     items
 }
 
-fn categorize_vuln(v: &VulnFinding) -> String {
-    let title = v.title.to_lowercase();
-    let desc = v.description.to_lowercase();
-    
-    if title.contains("sql") || title.contains("sqli") || desc.contains("sql injection") {
-        "web".to_string()
-    } else if title.contains("xss") || title.contains("cross-site") {
-        "web".to_string()
-    } else if title.contains("api") || title.contains("rest") || title.contains("graphql") {
-        "api".to_string()
-    } else if title.contains("ssh") || title.contains("rdp") || title.contains("smb") {
-        "infra".to_string()
-    } else if title.contains("cred") || title.contains("password") || title.contains("token") || title.contains("key") {
-        "credential".to_string()
-    } else if title.contains("config") || title.contains("misconfig") || title.contains("exposed") || title.contains("default") {
-        "config".to_string()
-    } else {
-        "web".to_string()
+/// The heatmap's category for a finding.
+///
+/// The category is derived from the **same classifier** the drill-down
+/// uses, so a finding cannot be filed as "web" in one place and as
+/// "identity" in another. A directory escalation path is not a web
+/// vulnerability, and a local filesystem fact is not either — the heatmap
+/// is the operator's map of *where* the weaknesses are.
+fn categorize_vuln(results: &ReconResults, v: &VulnFinding) -> String {
+    use crate::report_view::Weakness;
+
+    let probe = crate::report_view::origin_probe(results, v);
+    match crate::report_view::classify(results, v, probe) {
+        Weakness::ActiveDirectory => "identity".to_string(),
+        Weakness::LocalPrivilegeEscalation => "local".to_string(),
+        Weakness::SqlInjection
+        | Weakness::Xss
+        | Weakness::Cors
+        | Weakness::TemplateInjection
+        | Weakness::HeaderInjection
+        | Weakness::ObjectAccess
+        | Weakness::InformationDisclosure => "web".to_string(),
+        Weakness::Cve => "web".to_string(),
+        Weakness::WeakService | Weakness::Generic => "infra".to_string(),
     }
 }
 
@@ -4854,10 +5241,10 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
     
     let findings = crate::report_view::defensible_findings(results);
     for (i, v) in findings.iter().enumerate() {
-        let phase = match categorize_vuln(v).as_str() {
-            "web" | "api" => "recon",
+        let phase = match categorize_vuln(results, v).as_str() {
+            "web" | "api" | "config" => "recon",
             "credential" => "credential-access",
-            "config" => "recon",
+            "identity" | "local" => "privilege-escalation",
             _ => "exploit",
         };
         
@@ -4991,7 +5378,7 @@ fn build_remediation_data(results: &ReconResults) -> Vec<RemediationItem> {
     }
     
     // Misconfigurations
-    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Low | Severity::Info) && categorize_vuln(v) == "config").take(5) {
+    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Low | Severity::Info) && categorize_vuln(results, v) == "config").take(5) {
         push(&mut items, &mut seen, v, "low", "Low", "Harden configuration");
     }
     
@@ -6608,6 +6995,8 @@ mod tests {
             exploitation_recommendations: vec![],
             redteam: RedTeamResults::default(),
             hypotheses: Vec::new(),
+            ad: None,
+            privesc: None,
             coverage: Vec::new(),
             scope_denials: Vec::new(),
             egress_profile: String::new(),
