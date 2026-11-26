@@ -36,6 +36,45 @@ cargo build --release
 ./target/release/night-crawler example.com --no-ai
 ```
 
+### Build requirements
+
+| Requirement | Why |
+|---|---|
+| Rust (stable) | The whole product is Rust. |
+| A C compiler (`gcc`/`clang`) | `ring` — the crypto backend behind rustls, which backs every HTTPS request — is a C library, and `cc-rs` compiles it at build time. This is a **hard** requirement, not an optional convenience. |
+
+A host without gcc fails in a way that reads like a dependency bug rather
+than a missing toolchain:
+
+```
+warning: ring@0.17.14: Compiler family detection failed ...
+warning: ring@0.17.14: rust-lld: error: unknown argument '-ffunction-sections'
+error: failed to run custom build command for `ring v0.17.14`
+```
+
+The second line is the giveaway: a **linker** was handed **compiler** flags.
+It happens when one file named `cc` does two different jobs.
+
+`tools/setup_c_toolchain.sh` fixes that on a host with no gcc, by giving the
+two jobs two separate files and putting both outside `/tmp` so they survive
+a reboot:
+
+```
+~/.cargo/bin/cc       the C compiler driver (zig cc)
+~/.cargo/bin/cc-link  the linker driver for rustc (rust-lld)
+~/.cargo/config.toml  points rustc's linker at cc-link
+```
+
+```bash
+tools/setup_c_toolchain.sh --zig /path/to/zig.tar.xz
+cargo build --release          # works with no environment setup
+```
+
+The script is idempotent and does nothing if a real gcc/clang is already
+installed. The shipped binary links against the **system** glibc only
+(`ldd target/release/night-crawler` shows `libc.so.6`, `libgcc_s.so.1`,
+`libm.so.6`) — no bundled libc, no musl.
+
 - **First run**: provider key → model → target → engine & modules. The key and
   the selected model are **saved** to `~/.config/nightcrawler/provider.toml`.
 - **Every later launch**: the model picker opens with your saved key. Press
@@ -389,6 +428,12 @@ Night Crawler/
 │   └── e2e_wizard.py           Full pty-driven lifecycle E2E (wizard → scan →
 │                              saved provider → second run).
 └── tools/
+    ├── setup_c_toolchain.sh      Host build setup for a machine without gcc:
+    │                           separates the C compiler (`cc` → zig cc) from
+    │                           the linker (`cc-link` → rust-lld), installs
+    │                           both outside /tmp, and points cargo at the
+    │                           linker. Idempotent; does nothing when a real
+    │                           gcc/clang is present.
     ├── mock_nvidia.py          OpenAI-compatible mock NIM speaking the planner
     │                           contract, so the OODA path can be exercised
     │                           offline. It also answers the prosecutor,
