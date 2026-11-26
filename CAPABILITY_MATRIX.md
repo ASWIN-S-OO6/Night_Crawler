@@ -32,13 +32,28 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | SNMP enumeration | `src/modules/snmp.rs` | Implemented | Protocol enumeration with configured communities |
 | LDAP enumeration | `src/modules/ldap.rs` | Implemented | `ldap3` client with anonymous/bind attempts |
 | NetBIOS name query | `src/modules/netbios.rs` | Implemented | Native NBNS query |
-| SMB share and account enumeration | `src/modules/smb.rs` | Partial | Depends on optional external SMB tools |
+| SMB share and account enumeration | `src/modules/smb.rs` | Implemented | Native SMB2 via the pure-Rust `smb` crate: admin-share detection, anonymous→guest fallback, bounded share and entry reads. No external binary |
 | Domain and IP registration lookup | `src/modules/whois.rs` | Implemented | RDAP first with TCP/43 fallback |
 | OSINT dorking | `src/modules/dork.rs` | Implemented | Programmable search, alternate search API, and HTML-search fallback |
 | IP geolocation | `src/modules/geo.rs` | Implemented | Multiple external geolocation providers |
 | Route tracing and hop enrichment | `src/modules/hostinfo.rs`, `src/modules/geo.rs` | Implemented | Optional system route tracer plus geolocation enrichment |
 | Version-based vulnerability fingerprinting | `src/modules/vulns.rs` | Implemented | Local product and configuration matching |
 | CVE enrichment | `src/modules/cve.rs` | Implemented | NVD with CIRCL fallback; version matches are not confirmed findings |
+
+## Identity and Privilege Escalation
+
+| Capability | Module | Status | Implementation notes |
+|---|---|---|---|
+| Active Directory enumeration | `src/modules/ad.rs` | Implemented | Native LDAPv3 with paging: RootDSE, domain/forest/NetBIOS identity, domain controllers, OUs, users, groups, computers, trusts, password policy. Read-only; bounded request and object budgets |
+| Windows security-descriptor parsing | `src/adsec.rs` | Implemented | SD/ACL/ACE decoder: access masks, object-specific ACEs, extended-right GUIDs, property-specific GUIDs, dangerous-right classification |
+| DCSync right detection | `src/adsec.rs`, `src/modules/ad.rs` | Implemented | Replication rights are read from the **domain object's own** descriptor. A control-access ACE carrying a `READ_CONTROL`-style mask and no `GENERIC_ALL` bit is recognised; grants to principals supposed to hold the right are filtered out as noise |
+| Dangerous-ACL least-privilege paths | `src/modules/ad.rs` | Implemented | `GenericAll`, `WriteDACL`, `WriteOwner`, `WriteMemberOf`, `WritePassword`, `WriteServicePrincipalName`, `AllExtendedRights` and unqualified write grants resolved by object class |
+| Group-nesting escalation paths | `src/modules/ad.rs` | Implemented | Nested membership chains that reach a privileged group, with the chain recorded as evidence |
+| Kerberoast / AS-REP / delegation candidates | `src/modules/ad.rs` | Implemented | SPN inventory, accounts without pre-authentication, unconstrained and constrained delegation, RBCD. Candidates only — no ticket was requested or cracked |
+| Least-privilege escalation-path register entries | `src/types.rs`, `src/report_view.rs` | Implemented | Every confirmed path becomes a register finding with a stable machine-generated identifier, an ATT&CK technique, a CWE and a remediation |
+| Local privilege-escalation surface | `src/modules/privesc.rs` | Implemented | LinPEAS-style local read of the running host: sudo NOPASSWD, sudoers writability, SUID/SGID inventory, writable cron and systemd targets, writable PATH directories, writable sensitive files, Docker socket, user namespaces, credential-store exposure. Pure Rust — no external binary. File capabilities are skipped with an explicit note |
+| Identity report sections | `src/report_html.rs` | Implemented | `🏛️ Active Directory Enumeration` and `🪜 Local Privilege Escalation Surface`, each stating that no exploitation was performed |
+| Identity exploitation guidance | `src/report_view.rs` | Implemented | Per-family operator guidance (`ldapsearch`, `Get-AD*`, `find`, `sysctl`, …) with the mandatory "NOT executed against the target" rail |
 
 ## Red-Team Validation
 
@@ -142,7 +157,7 @@ No implementation module exists for the capabilities below.
 | Credential attack module | Not implemented | No spraying, stuffing, or password-testing path |
 | Lateral-movement or post-exploitation module | Not implemented | Outside the current engine |
 | Cloud or container assessment module | Not implemented | No corresponding module |
-| Active Directory attack-path execution module | Not implemented | No corresponding module |
+| Active Directory attack-path **execution** module | Not implemented | The directory is enumerated and the weakest links are proven; no ticket is requested, no hash is cracked, no credential is used to pivot. Doctrine forbids uncontrolled credential attacks |
 | Operator approval queue | Not implemented | No durable request/decision workflow |
 | Tool manifest and health-check registry | Not implemented | Optional tools are detected by individual modules |
 | Automatic tool installation | Not implemented | No install, checksum, or rollback workflow |
@@ -156,3 +171,5 @@ No implementation module exists for the capabilities below.
 - A successful zone transfer is a confirmed finding. A version/CVE match remains enrichment until supported by reproducible evidence.
 - A coverage entry with `NeedsFollowUp` or `NotExercised` is an unresolved gap, not a clean result.
 - Display names are not integration evidence.
+- The Active Directory and local privilege-escalation modules **read** their facts; they do not exploit them. A DCSync right is reported as a granted right on the domain object's descriptor — the engagement did not request a replication, and a Kerberoastable account is reported as a candidate — no ticket was requested and no hash was cracked.
+- The local privilege-escalation checks describe the **running host**, which is the machine Night Crawler itself is on. They are a local-surface assessment, not a remote assessment of the scanned target.

@@ -199,6 +199,8 @@ Repeated model failures trigger permanent deterministic degradation rather than 
 | Findings and evidence | Standard report and assessment directories | Filename sanitization and deterministic evidence naming | Files are plain text/JSON with no encryption or automatic retention policy |
 | Scope and scope denials | `scope.md`, report data, live state | Explicit persistence and reviewable text | Enforcement currently applies to red-team HTTP requests |
 | Per-host traffic counts | Report and live state | Separate admitted, dialed, and governor counters | Reconnaissance traffic is not represented by the red-team counters |
+| AD bind credential | Process environment (`NIGHT_CRAWLER_AD_PASSWORD`) or the `--ad-password` flag | Kept out of assessment result structures; the environment variable wins over the flag so it stays out of shell history | No engine-managed secret store, rotation workflow, or at-rest encryption |
+| Directory security descriptors | In-memory during enumeration; the *decoded* grants in the report | The raw descriptor bytes are not persisted; only the decoded right, the object and the principal are | The report therefore records the finding, not the raw SD blob |
 
 ## Prompt-Level Policy
 
@@ -216,6 +218,9 @@ Doctrine is important but not itself a sandbox. The enforceable controls in this
 6. **There is no operator approval workflow.** The current code does not implement a durable queue for privileged validation, credential testing, lateral movement, or destructive actions.
 7. **Tool installation is not managed.** The engine can detect optional tools but does not install, pin, checksum, or approve them.
 8. **Findings still require interpretation.** Version matches and model recommendations are not confirmed vulnerabilities; confirmed findings require reproducible evidence.
+9. **The identity modules read; they do not exploit.** The Active Directory module does not request a replication, does not request a Kerberos ticket, does not crack a hash and does not test a password. The local privilege-escalation module reads the host the engine is running on, not the scanned target.
+10. **The identity modules are read-only but not side-effect-free.** An LDAP bind and a search are recorded on the domain controller's logs, and a bind with a supplied credential is an authentication event. The enumeration is bounded (`AdLimits`) but it is not invisible.
+11. **LDAPS certificate verification is operator-controlled.** `--ad-insecure-tls` disables chain validation for the LDAPS connection, the same way the red-team HTTP client accepts invalid certificates — that is an assessment affordance, not certificate validation.
 
 ## Secure Operator Practice
 

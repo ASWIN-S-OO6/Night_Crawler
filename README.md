@@ -111,6 +111,7 @@ never trap you on the picker.
 | 4. Fingerprinting | Banner grabbing, product/version extraction, OS fingerprint from ICMP TTL, traceroute, geo/ASN/ISP lookup, PTR everywhere |
 | 5. CVE mapping | product→CPE → NVD API 2.0 → client-side version-range verification → CVSS-ranked results, with CIRCL and Google CSE fallbacks |
 | 6. Recon modules | DNS + **AXFR** zone transfer, subdomains (crt.sh + brute), web directories, **ZAP-style web scan**, SNMP walk, LDAP, NetBIOS/SMB, WHOIS, dorking, API discovery |
+| 6b. Identity & local privilege | **Native** Active Directory enumeration (paged LDAP, security descriptors, DCSync rights, group-nesting paths, Kerberoast/AS-REP/delegation candidates, password policy, least-privilege paths) and a **LinPEAS-style** local privilege-escalation surface read from the running host's real permissions — no external binaries |
 | 7. Red-team operations | Differential probes across five risk classes — `sqli`, `xss`, `access_control`, `enumeration`, `injection` — each compared against an unmodified baseline so a finding only fires when behaviour actually differed |
 | 8. Hypothesis engine | Candidates are held as hypotheses with `CONFIRMED / LIKELY / POSSIBLE / UNCONFIRMED` confidence and an explicit verification status |
 | 9. Coverage ledger | Every (surface × risk class) pair gets an explicit outcome; what was not tested is a recorded **gap**, not an implicit clean bill of health |
@@ -217,8 +218,14 @@ night-crawler [OPTIONS] [TARGET]
       --subdomains-list <FILE>   custom subdomain wordlist
       --dirs-list <FILE>         custom directory wordlist
       --snmp-communities <FILE>  custom SNMP communities list
+      --ad-bind-dn <DN>          Active Directory bind DN (anonymous by default)
+      --ad-password <PASS>       AD bind password (env NIGHT_CRAWLER_AD_PASSWORD wins)
+      --ad-insecure-tls          do not verify the LDAPS certificate
+      --ad-port <PORT>           override the LDAP/GC port (e.g. 636, 3268)
   -o, --output <DIR>       reports output directory          [default: ./reports]
   -t, --tui                launch the interactive operator console (TUI)
+      --render-from <FINDINGS_JSON>   re-render an archived engagement's report
+                                      set without touching the target
       --verbose            verbose debug logging
   -h, --help / -V, --version
 ```
@@ -229,7 +236,7 @@ Every scan writes one folder per engagement — `./reports/nightcrawler_<target>
 
 | File | Contents |
 |---|---|
-| **`report.html`** | Self-contained graphical dashboard: stat cards, severity donut, findings-by-area bars, severity-coloured finding cards with confidence + evidence, ports/services table, **DNS & zone-transfer verdict**, interactive SVG entity graph, attack-surface map, kill-chain graph, attack paths with copyable commands, vulnerability heatmap, credential map, network topology, timelines, the **§27.16 Red Team Assessment** (16 sub-sections), the **agent plan**, the **specialist sub-agents**, the **finding adjudication** (prosecutor · defender · judge, with the deciding authority and the cited evidence per finding), the findings table, a searchable raw-evidence explorer and the remediation tracker. Zero external dependencies — opens offline in any browser. |
+| **`report.html`** | Self-contained graphical dashboard: stat cards, severity donut, findings-by-area bars, severity-coloured finding cards with confidence + evidence, ports/services table, **DNS & zone-transfer verdict**, **🏛️ Active Directory Enumeration** (domain identity, DCs, OUs, users/groups/computers, least-privilege escalation paths, group nesting, Kerberoast/AS-REP/delegation candidates, password policy, trusts), **🪜 Local Privilege Escalation Surface** (host/platform, every check that ran, every escalation path), interactive SVG entity graph, attack-surface map, kill-chain graph, attack paths with copyable commands, vulnerability heatmap, credential map, network topology, timelines, the **§27.16 Red Team Assessment** (16 sub-sections), the **agent plan**, the **specialist sub-agents**, the **finding adjudication** (prosecutor · defender · judge, with the deciding authority and the cited evidence per finding), the findings table, a searchable raw-evidence explorer and the remediation tracker. Zero external dependencies — opens offline in any browser. |
 | `report.md` | The same content as Markdown |
 | `findings.json` | Complete machine-readable results (`ReconResults`) |
 | `findings.csv` | The findings register as a spreadsheet (one row per finding) |
@@ -328,6 +335,22 @@ Night Crawler/
 │   │   ├── recursive_agent.rs The OODA loop: budget ledger, terminal reasons,
 │   │   │                     deterministic fallback planner, action history.
 │   │   ├── hypotheses.rs      The hypothesis register and its verification states.
+│   │   ├── ad.rs              Native Active Directory enumeration: LDAP paging,
+│   │   │                     domain/OU/user/group/computer/trust inventory,
+│   │   │                     nTSecurityDescriptor ACL analysis, DCSync rights,
+│   │   │                     group-nesting paths, Kerberoast/AS-REP/delegation
+│   │   │                     candidates, password policy, least-privilege paths.
+│   │   ├── adsec.rs           The Windows security-descriptor parser: SD/ACL/
+│   │   │                     ACE decoding, access masks, extended-right GUIDs,
+│   │   │                     object-specific property rights, dangerous-right
+│   │   │                     classification.
+│   │   ├── privesc.rs         LinPEAS-style local privilege-escalation surface:
+│   │   │                     sudo NOPASSWD, sudoers writability, SUID/SGID
+│   │   │                     inventory, writable cron/systemd targets, writable
+│   │   │                     PATH dirs, docker socket, user namespaces,
+│   │   │                     credential-store exposure. Pure Rust, no binaries.
+│   │   ├── smb.rs             Native SMB2 share enumeration (pure-Rust `smb`
+│   │   │                     crate) — admin shares, guest fallback, bounded reads.
 │   │   └── redteam/          The five differential operation suites:
 │   │                         sqli, xss, access_control, enumeration, injection,
 │   │                         plus discovery — all through the single choke point.
@@ -343,12 +366,24 @@ Night Crawler/
 │   │                         by the HTML report.
 │   └── modules/              Recon modules: ping, portscan, banner, tls_capture,
 │                             cve, vulns, dnsrecon, subdomain, subdir, snmp,
-│                             netbios, smb, ldap, whois, dork, geo, hostinfo,
-│                             nmap, webscan, api_discovery.
+│                             netbios, smb, ldap, ad, privesc, whois, dork, geo,
+│                             hostinfo, nmap, webscan, api_discovery.
 ├── tests/
 │   ├── redteam_integration.rs  17 integration tests, including the three
 │   │                           scope/budget/egress invariants asserted against
 │   │                           the fixture server's own request counter.
+│   ├── identity_integration.rs 6 live tests against a real BER-encoded LDAPv3
+│   │                           fixture: directory enumeration, real-vs-noise ACL
+│   │                           separation, anonymous bind, closed port, request
+│   │                           budget, and the local privesc surface.
+│   ├── ldap_responder.py      The live LDAPv3 fixture server — a real BER
+│   │                           encoder, not a mock of the module: RootDSE, the
+│   │                           domain object, users/groups/computers/OUs, a trust,
+│   │                           the password policy, and security descriptors
+│   │                           carrying a real DCSync ACE, a real memberOf
+│   │                           write ACE, a READ_CONTROL-only negative control
+│   │                           and a GenericAll grant to a principal that is
+│   │                           supposed to hold it.
 │   ├── codecs.rs               SNMP BER walk, NBNS, wrong-community.
 │   ├── axfr.rs                 AXFR success + refused.
 │   └── e2e_wizard.py           Full pty-driven lifecycle E2E (wizard → scan →
@@ -409,7 +444,7 @@ Night Crawler/
 ## Testing
 
 ```bash
-cargo test --profile test-release         # 289 unit + 27 integration tests
+cargo test --profile test-release         # 337 unit + 33 integration tests
 python3 tools/e2e_harness.py              # the five doctrine scenarios, end to end
 python3 tools/tui_model_selection_check.py   # TUI: model selection must advance
 python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tabs
@@ -422,6 +457,40 @@ python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tab
 > compile "fails" with a bare `SIGKILL` and no diagnostic. The
 > `test-release` profile keeps release optimisation and drops fat LTO; the
 > shipped binary is still built with `cargo build --release`.
+
+### The identity subsystem
+
+The Active Directory and local privilege-escalation modules are **native** —
+no `nmap`/`ldapsearch`/`linpeas`/`smbclient` binary is invoked, and nothing
+is fabricated. They read the target directly:
+
+| Module | What it reads | What it proves |
+|--------|---------------|----------------|
+| `modules::ad` | LDAPv3 over 389/636/3268/3269, paged | The domain inventory, the security descriptors, and the least-privilege paths |
+| `adsec` | The `nTSecurityDescriptor` bytes | Which principal holds which right, on which object |
+| `modules::privesc` | The running host's filesystem | The local escalation surface, from the real permissions |
+| `modules::smb` | SMB2 over 445/139 | The share surface, without shelling out to `smbclient` |
+
+The live proof is a **real LDAPv3 server** — `tests/ldap_responder.py`
+encodes BER by hand and serves a directory whose security descriptors carry
+an actual DCSync ACE (the control-access ACE shape that uses a
+`READ_CONTROL`-style mask and **no** `GENERIC_ALL` bit), an actual
+`memberOf` write ACE, a `READ_CONTROL`-only grant that must never be
+reported, and a `GenericAll` grant to a principal that is supposed to hold
+it. The integration tests assert the negative controls, so the classic
+DCSync false positive cannot come back unnoticed.
+
+```bash
+cargo test --profile test-release --test identity_integration
+```
+
+Run the real binary against that fixture to see the whole path:
+
+```bash
+python3 tests/ldap_responder.py 0 &          # prints the bound port
+./target/release/night-crawler 127.0.0.1 --no-ai --fixed-phases \
+    --ad-port <PORT> --ports <PORT>
+```
 
 ### The end-to-end harness
 

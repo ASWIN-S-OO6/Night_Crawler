@@ -42,6 +42,10 @@ src/main.rs
 | `--subdomains-list <file>` | Custom subdomain wordlist |
 | `--dirs-list <file>` | Custom directory wordlist |
 | `--snmp-communities <file>` | Custom SNMP community list |
+| `--ad-bind-dn <DN>` | Active Directory bind DN; anonymous by default |
+| `--ad-password <PASS>` | AD bind password; `NIGHT_CRAWLER_AD_PASSWORD` takes precedence |
+| `--ad-insecure-tls` | Do not verify the LDAPS certificate |
+| `--ad-port <port>` | Override the discovered LDAP/GC port (`636` preferred, then `389`, then `3268`) |
 | `-o, --output <dir>` | Output root; default `./reports` |
 | `--api-key`, `--model`, `--base-url` | Model connection settings |
 | `--provider-config <file>` | Provider settings from a configuration file |
@@ -62,6 +66,9 @@ With no explicit `--module`, the fixed pipeline selects the full red-team operat
 | `src/modules/recursive_agent.rs` | Recursive OODA engine, action dispatch, deterministic planner, evidence-based reporting |
 | `src/state.rs` | Thread-safe live state, phase display, findings/signals feed, report-path tracking |
 | `src/modules/` | Reconnaissance and protocol modules |
+| `src/modules/ad.rs` | Native Active Directory enumeration: paged LDAP, directory inventory, ACL analysis, least-privilege paths |
+| `src/adsec.rs` | Windows security-descriptor / ACL / ACE decoder and dangerous-right classification |
+| `src/modules/privesc.rs` | LinPEAS-style local privilege-escalation surface read from the running host |
 | `src/modules/redteam/` | Shared red-team discovery and five risk suites |
 | `src/ai.rs` | Model client, model discovery, token accounting, turn budget |
 | `src/agent.rs` | Model prompts, structured decisions, deterministic attack paths and recommendations |
@@ -97,6 +104,8 @@ The fixed pipeline in `src/orchestrator.rs` performs these stages:
 11. **Built-in web checks** — run the internal HTTP probes in `src/modules/webscan.rs`.
 12. **Red-team validation** — run the selected suites in `src/modules/redteam/` against the discovered web surface.
 13. **Protocol enumeration** — use `src/modules/snmp.rs`, `src/modules/ldap.rs`, `src/modules/netbios.rs`, and `src/modules/smb.rs` as applicable.
+13b. **Active Directory enumeration** — `src/modules/ad.rs` reads the directory over LDAPv3 (paged, bounded): the domain identity, the domain controllers, the OUs, the users, the groups, the computers, the trusts, the password policy, and the `nTSecurityDescriptor` of each candidate object. `src/adsec.rs` decodes the descriptors, and the module turns the dangerous grants into least-privilege escalation paths.
+13c. **Local privilege-escalation surface** — `src/modules/privesc.rs` reads the running host's real permissions: sudo NOPASSWD, sudoers writability, the SUID/SGID inventory, writable cron and systemd targets, writable PATH directories, writable sensitive files, the Docker socket, user namespaces, and credential-store exposure.
 14. **Registration and OSINT** — use `src/modules/whois.rs` and `src/modules/dork.rs`.
 15. **Follow-up and pivot analysis** — chain additional actions from combined evidence and construct the entity graph.
 16. **Hypotheses and attack paths** — generate hypotheses in `src/modules/hypotheses.rs` and record evidence-based paths.
@@ -248,6 +257,28 @@ with the confidence caveat. Clicking a finding opens a modal drill-down
 (Evidence · Reproduction · How to exploit · Remediation · ATT&CK ·
 Adjudication) so the sortable table keeps its state.
 
+The proof basis is derived from what the engagement **read**, not from the
+family a finding belongs to. A directory escalation path is `executed-live`
+because the security descriptor bytes came out of the directory's own
+`nTSecurityDescriptor`; a local escalation fact is `executed-live` because
+the file's mode came out of the running host's filesystem. Both are
+recognised by the **stable machine-generated identifier** the module
+assigned, so a reworded title cannot demote them to "unverified" — and the
+same identifier drives the guidance family, so a Linux filesystem fact can
+never receive `curl` commands.
+
+### Identity Sections
+
+The HTML report carries two identity-specific sections in addition to the
+register:
+
+| Section | Contents |
+|---|---|
+| `🏛️ Active Directory Enumeration` | Directory identity, DC/OU/user/group/computer counts, the domain-controller list, the least-privilege escalation-path table, the group-nesting table, the Kerberoast/AS-REP/delegation candidate lists, the password-policy table, the trusts table, and the coverage notes |
+| `🪜 Local Privilege Escalation Surface` | Host, platform and privilege level, every check that ran, the escalation-path table, and the coverage notes |
+
+Both state plainly that **no exploitation was performed**.
+
 ### Re-Rendering Without Touching the Target
 
 `--render-from <FINDINGS_JSON>` reconstructs the results from an archived
@@ -286,3 +317,4 @@ reports/assessments/<assessment-id>/
 - Persistent assessment files are plain text and JSON; there is no engine-managed encryption, access control, retention policy, or secure deletion.
 - Display-phase names do not establish external service integrations.
 - Model availability and third-party API availability remain runtime dependencies when those features are selected.
+- The Active Directory module **reads** the directory; it does not exercise the paths it finds. No replication is requested, no Kerberos ticket is requested, and no recovered credential is used. The local privilege-escalation module reads the host Night Crawler is running on — it is a local-surface assessment, not a remote assessment of the scanned target.

@@ -45,7 +45,12 @@ The following capabilities are present in the current source.
 | Single finding-authority report view model | `src/report_view.rs` | Implemented |
 | Interactive finding drill-down with exploitation guidance | `src/report_html.rs` | Implemented |
 | Archived-engagement report re-render | `src/main.rs`, `src/report.rs` | Implemented |
-| Optional external scanner, ping, route, and SMB-tool execution | `src/modules/nmap.rs`, `src/modules/ping.rs`, `src/modules/hostinfo.rs`, `src/modules/smb.rs` | Implemented |
+| Native Active Directory enumeration | `src/modules/ad.rs` | Implemented |
+| Windows security-descriptor / ACL decoding | `src/adsec.rs` | Implemented |
+| Directory least-privilege escalation paths | `src/modules/ad.rs`, `src/types.rs` | Implemented |
+| Native SMB2 share enumeration | `src/modules/smb.rs` | Implemented |
+| LinPEAS-style local privilege-escalation surface | `src/modules/privesc.rs` | Implemented |
+| Optional external scanner, ping, route, and SMB-tool execution | `src/modules/nmap.rs`, `src/modules/ping.rs`, `src/modules/hostinfo.rs` | Implemented |
 
 ## Observed Release-Test Baseline
 
@@ -53,11 +58,11 @@ The release test suite was observed with `cargo test --profile test-release`:
 
 | Test group | Count |
 |---|---:|
-| Library unit tests | 289 |
-| Integration tests | 27 |
+| Library unit tests | 337 |
+| Integration tests | 33 |
 | Binary tests | 0 |
 | Documentation tests | 0 |
-| **Total** | **316** |
+| **Total** | **370** |
 
 Integration-test breakdown:
 
@@ -65,8 +70,9 @@ Integration-test breakdown:
 |---|---:|
 | `tests/axfr.rs` | 2 |
 | `tests/codecs.rs` | 4 |
+| `tests/identity_integration.rs` | 6 |
 | `tests/redteam_integration.rs` | 21 |
-| **Total** | **27** |
+| **Total** | **33** |
 
 > **Use `--profile test-release`, not `--release`.** The release profile's fat
 > LTO is applied to the test harness as well, and on a small host (4 GB) the
@@ -234,8 +240,17 @@ register against HTML, and the report-honesty rules — with its findings-
 presupposing checks made conditional on the data so an honest empty
 engagement is not a failure.
 
-**Remaining:** fixtures for the non-HTTP protocols, and the optional
-controlled-vulnerable-lab test.
+**Remaining:** fixtures for the non-HTTP protocols other than LDAP (DNS, TLS, SNMP, SMB failure modes), and the optional controlled-vulnerable-lab test.
+
+**Partially delivered — identity protocols.** `tests/ldap_responder.py` is a
+**real BER-encoded LDAPv3 server** (not a mock of the module): it serves the
+RootDSE, the domain object, users/groups/computers/OUs, a trust, the
+password policy, and `nTSecurityDescriptor` bytes carrying a real
+control-access DCSync ACE, a real `memberOf` write ACE, a
+`READ_CONTROL`-only negative control and a `GenericAll` grant to a
+principal that is supposed to hold it. `tests/identity_integration.rs`
+asserts the negative controls against it, so the classic DCSync false
+positive cannot return unnoticed.
 
 ### 11. Establish Performance Baselines
 
@@ -262,7 +277,9 @@ The following are not current capabilities and have no implementation module:
 | Credential spraying or password attacks | Not implemented | Safety boundary; requires a separately approved design |
 | Lateral movement or post-exploitation | Not implemented | Outside the current reconnaissance and bounded-validation engine |
 | Cloud or container exploitation | Not implemented | No corresponding module |
-| Active Directory attack-path execution | Not implemented | No corresponding module |
+| Active Directory **attack-path execution** | Not implemented | The directory is enumerated and the weakest links are proven to exist (`src/modules/ad.rs`); no replication is requested, no Kerberos ticket is requested, no hash is cracked, and no credential is used to pivot. Doctrine §1 forbids uncontrolled credential attacks |
+| Active Directory **enumeration** | Implemented | `src/modules/ad.rs` — paged LDAP, directory inventory, security-descriptor analysis, least-privilege paths |
+| Local privilege-escalation surface enumeration | Implemented | `src/modules/privesc.rs` — reads the running host's real permissions |
 | Arbitrary model-selected command execution | Not implemented | Action dispatch is code-owned |
 | Automatic external-tool installation | Not implemented | No approval or integrity workflow |
 | Automatic assessment resume | Not implemented | Persistence exists, but resume behavior does not |

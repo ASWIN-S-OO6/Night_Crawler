@@ -1350,5 +1350,166 @@ scenarios that require it. The verifier owns the properties of the
 
 ---
 
+# 21. IDENTITY AND LOCAL PRIVILEGE — READ IT, DON'T ASSUME IT
+
+> **A directory is not a list of names. A host is not a list of binaries. Both
+> are read, decoded, and judged — never pattern-matched on their titles.**
+
+The Active Directory and local privilege-escalation subsystems exist because
+the generic LDAP probe and the generic service banner could not answer the
+question an operator actually asks: *which principal holds which right, and
+where is the weakest link from where I stand?*
+
+## 21.1 The Directory Is Read, Not Guessed
+
+> **The security descriptor is the evidence. The title is a label.**
+
+A DCSync grant is not "a critical finding on a domain". It is a specific
+control-access ACE, on a specific object, naming a specific extended right,
+held by a specific principal. The engine therefore reads the
+`nTSecurityDescriptor` bytes and decodes them.
+
+Four facts about real AD ACLs drive the implementation, and each one was a
+false positive before it was learned:
+
+| Fact | Consequence |
+|------|-------------|
+| The replication rights live on the **domain object's own** descriptor, not on a service account's | The parser looks where the rights actually are |
+| A real DCSync ACE is an **object** ACE carrying a `READ_CONTROL`-style mask and **no** `GENERIC_ALL` bit | Requiring `GENERIC_ALL` misses every real DCSync in the wild |
+| `READ_CONTROL` (0x00020000) means *"read the security descriptor"* — it is **not** a property write | A read-control grant is noise, and reporting it was a false positive |
+| The low bits of an access mask are **property** rights (`WRITE_PROPERTY` = 0x02) | A property-specific ACE names exactly which attribute is writable |
+
+The same reasoning applies to every other dangerous grant. `GenericAll`,
+`WriteDACL`, `WriteOwner`, `WriteMemberOf`, `WritePassword`,
+`WriteServicePrincipalName` and `AllExtendedRights` are each recognised from
+the ACE that carries them, and each has its own operator guidance.
+
+### The noise filter is part of the finding
+
+A `GenericAll` grant to **Domain Admins** is not a weakness. A `GenericAll`
+grant to `SYSTEM` is not a weakness. A replication grant to a service
+account that is *supposed* to replicate is not a weakness. Reporting them
+turns a directory inventory into a wall of false positives and teaches the
+operator to ignore the module.
+
+> **Engine implementation.** `src/adsec.rs` owns the SD/ACL/ACE decoder and
+> the dangerous-right classification; `src/modules/ad.rs` applies the
+> noise filter (grants to principals that are supposed to hold the right
+> are dropped) and turns what survives into a least-privilege path with a
+> stable machine-generated `kind`, an ATT&CK technique, a CWE and a
+> remediation. `tests/ldap_responder.py` serves a **real BER-encoded**
+> LDAPv3 server whose descriptors carry an actual DCSync ACE, an actual
+> `memberOf` write ACE, a `READ_CONTROL`-only negative control and a
+> `GenericAll` grant to a principal that is supposed to hold it — and
+> `tests/identity_integration.rs` asserts the negative controls, so the
+> classic DCSync false positive cannot return unnoticed.
+
+### What the directory module does **not** do
+
+Doctrine §1 forbids uncontrolled credential attacks. The directory module
+**reads** the directory; it does not exercise the paths it finds:
+
+- No replication is requested. A DCSync right is reported as a granted
+  right — the engagement did not ask the domain controller for the
+  directory's secrets.
+- No Kerberos ticket is requested and no hash is cracked. A Kerberoastable
+  account is reported as a **candidate**, with the SPN as the evidence.
+- No password is tested. An account without pre-authentication is reported
+  as an AS-REP roastable **candidate**.
+- No credential is used to pivot. The escalation paths are proven to
+  *exist*; the exploitation is the operator's step, under their own
+  authorisation.
+
+The report says this in the identity sections and in every guidance block,
+and every one of those blocks carries the mandatory *"NOT executed against
+the target"* rail.
+
+## 21.2 The Local Host Is Read, Not Pattern-Matched
+
+> **LinPEAS is a technique, not a binary.**
+
+The local privilege-escalation module applies the *method* — enumerate the
+filesystem, the sudo configuration, the cron entries, the service units, the
+capability set, and the container boundary — natively, in Rust, against the
+host the process is running on. It invokes no external tool, and it never
+fabricates a result: a check that could not run is reported as a **note**,
+not as a clean result.
+
+| Check | What it establishes |
+|-------|--------------------|
+| sudo `NOPASSWD` entries | Which commands the current user may run as another identity without a password |
+| sudoers writability | Whether the current user can *grant itself* the next answer |
+| SUID / SGID inventory | Which binaries run with another identity's privilege |
+| Cron job targets | Whether the current user can alter what a scheduled job executes |
+| systemd `ExecStart` targets | Whether the current user can alter what a service executes |
+| Writable `PATH` directories | Whether a bare-name command can be substituted |
+| Writable sensitive files | Whether a privileged process can be fed a file the current user controls |
+| Docker socket / group membership | Whether the container boundary is real |
+| User namespaces / `no_new_privs` / seccomp | Which kernel-exploit preconditions are present |
+| Credential-store readability | Whether a stored secret is reachable |
+
+File capabilities are **skipped with an explicit note** rather than
+reported as absent — a capability the tool cannot read is not a capability
+that is missing.
+
+## 21.3 The Identity Of A Finding Is Its Identifier, Not Its Title
+
+> **A reworded title must not change what a finding is.**
+
+The report view classifies a finding's family and derives its proof basis
+from the **stable machine-generated identifier** the module assigned
+(`dcsync_get_changes_all`, `write_memberof`, `sudo_nopasswd`,
+`suid_inventory`, …), with the prose title only as a fallback for registers
+written before the identifiers were persisted.
+
+That matters for three reasons:
+
+1. **A Linux filesystem fact cannot receive `curl` commands.** The earlier
+   prose-driven classifier filed a setuid finding under the generic *web*
+   guidance block, which emitted HTTP requests for a permission bit.
+2. **A live observation cannot be demoted to "unverified".** The directory
+   and local facts were read from the target — the descriptor bytes and the
+   file's mode — so their proof basis is `executed-live`. Telling the
+   operator to re-test something the engagement already read directly is a
+   false instruction.
+3. **The ATT&CK and CWE tabs are populated.** The identity modules map
+   their own findings to ATT&CK and CWE; the drill-down uses those mappings
+   when no red-team probe exists, so a DCSync finding carries
+   `T1003.006` rather than an empty tab.
+
+> **Engine implementation.** `src/report_view.rs` owns
+> `stable_family_id()`, `native_attack_mapping()` and the
+> `AdWeakness` / `PrivEscWeakness` classifiers; `src/types.rs` exposes
+> `ad_finding_title()` so the register entry and the escalation path stay
+> in one-to-one correspondence; `src/report_html.rs` renders the
+> `🏛️ Active Directory Enumeration` and `🪜 Local Privilege Escalation
+> Surface` sections and files identity findings under the `identity` and
+> `local` heatmap categories rather than `web`.
+
+## 21.4 A Native Module Is A Module That Works
+
+> **"Implemented" means the code path ran against a live target.**
+
+The Active Directory, SMB and local privilege-escalation modules are
+**native**: they speak the protocol themselves, in Rust, with no external
+binary on the critical path. `src/modules/smb.rs` used to shell out to
+`smbclient`; it now uses the pure-Rust `smb` crate. The AD module used to
+be a generic LDAP query; it now decodes security descriptors.
+
+Each of them is proven against a live counterpart:
+
+| Module | Live counterpart | Proof |
+|--------|------------------|-------|
+| `modules::ad` | `tests/ldap_responder.py` — a real BER-encoded LDAPv3 server | `tests/identity_integration.rs` (6 tests) |
+| `modules::privesc` | The running host itself | `tests/identity_integration.rs` (idempotence and stability) |
+| `modules::smb` | A live SMB server | The share-kind and admin-share unit tests plus the bounded-read caps |
+
+The AD port is **discovered, not assumed**: LDAPS (`636`) is preferred when
+offered, then LDAP (`389`), then the Global Catalog (`3268`), and
+`--ad-port` overrides the discovery for the directories that publish on
+their own port behind a firewall that hides the standard ones.
+
+---
+
 *NightCrawler v0.1.0 — Autonomous Adversary Simulation Agent*
 *Doctrine Version 2.1 — Adversary Simulation Edition (ARTEX doctrine ported)*
