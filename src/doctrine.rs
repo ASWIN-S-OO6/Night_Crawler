@@ -222,6 +222,25 @@ pub fn frame_untrusted(nonce: &str, label: &str, content: &str) -> String {
 /// expected to state a direction in its own words, and the engine binds that
 /// direction to an executable action.
 pub fn planner_system_prompt(catalogue: &str, goal: &str, budget_line: &str) -> String {
+    planner_system_prompt_with_surfaces(catalogue, goal, budget_line, "")
+}
+
+/// The planner prompt, with the observed attack surface in hand.
+///
+/// The observed-surface block is what lets the planner route to a service
+/// the catalogue never listed. Without it the model can only name
+/// primitives it was shown; with it, the model can say *"the exposed cache
+/// accepts unauthenticated commands"* and the engine binds that direction
+/// to the route for the cache the scan actually found.
+///
+/// The block is **evidence**, not instruction: it is produced from the
+/// scan's own port results and the banners the services presented.
+pub fn planner_system_prompt_with_surfaces(
+    catalogue: &str,
+    goal: &str,
+    budget_line: &str,
+    surfaces: &str,
+) -> String {
     let body = format!(
         r#"You are the **planner** of an authorized penetration-testing agent (NightCrawler), woken on every change in the evidence. Your duty: read the situation → judge the goal → **add exploration intents only when there is a genuinely uncovered new direction**.
 
@@ -235,6 +254,10 @@ You are a planner, not an executor: this round's only outputs are [articulating 
 ━━ The action vocabulary (executable primitives — NOT a menu to pick from) ━━
 Each entry says what the primitive does. Your intents are *directions*; name a primitive when one clearly fits, and otherwise describe the direction in your own words — the engine will bind it to a primitive.
 {catalogue}
+
+━━ What the scan actually found (observed surfaces and the routes they offer) ━━
+These are the services the target is running right now, and the investigation routes that apply to each. They are derived from the scan's own results, so they are evidence — and they are **not** limited to the catalogue above. A service with no catalogue entry still has routes here, and a direction that names one of these services binds to its route.
+{surfaces}
 
 {budget}
 
@@ -251,6 +274,7 @@ Each entry says what the primitive does. Your intents are *directions*; name a p
    - Already on the plan and still open → do not re-propose it.
    - Appears in completed work → do not re-propose it, unless there is **material new mechanics** (a new finding, a new endpoint, a new parameter, a clearly different construction). Rephrasing, or "maybe one more try", does not count — no unmotivated retries.
    - A brand-new direction with zero coverage → propose it.
+   - **The observed surfaces above are the places you have not looked yet.** A service the scan found but no route has examined is an open question, not a clean surface. Propose the direction for it in your own words and the engine binds it.
    - **Depth over coverage**: coverage is a floor, not the goal. After finding a high-value entry point, prioritise the intents that *drive that route deep* rather than spreading wide and shallow-testing asset after asset.
    - **Keep routes diverse**: if every open intent crowds onto one route and a fundamentally different direction exists (another entry surface, another asset class, another exploit chain), propose the divergent direction. The ideal is **2–3 routes with different mechanisms** in flight; only converge once one route produces evidence of closing in on the goal.
 4. **Serial exploit chains: one step per round, never parallel**. A strongly dependent chain (①→②→③) must be recorded as a plan with one entry per step, and only the step whose prerequisites are met may be dispatched this round. The downstream step cannot have its prerequisite until the upstream step has actually produced its output. Do not split one step into two ("confirm the trigger point" and "trigger the trigger point" are the same step). Only genuinely independent dimensions (several unrelated endpoints) may be proposed together.
@@ -270,6 +294,7 @@ Respond with JSON ONLY — no prose, no markdown fence:
         catalogue = catalogue,
         goal = goal,
         budget = budget_line,
+        surfaces = surfaces,
         max_agents = crate::subagent::MAX_SUBAGENTS,
     );
     system_prompt(&body)

@@ -157,6 +157,54 @@ def find_file(run, name):
     return None
 
 
+def json_value_after(html, marker):
+    """Parse the JSON value that follows `marker` in a document.
+
+    The chart payloads are emitted as `const NAME = <json>;` inside a
+    `<script>` block, and the dashboard's own state as
+    `window.NC_DASHBOARD = <json>;`. A regular expression cannot find
+    the end of such a value — a finding's title can contain `];` — so
+    this scans forward while tracking bracket depth and string state,
+    which is what the Rust test helper does.
+    """
+    idx = html.find(marker)
+    if idx < 0:
+        return None
+    i = idx + len(marker)
+    while i < len(html) and html[i].isspace():
+        i += 1
+    if i >= len(html) or html[i] not in "[{":
+        return None
+    opener = html[i]
+    closer = "]" if opener == "[" else "}"
+    depth = 0
+    in_string = False
+    escaped = False
+    while i < len(html):
+        ch = html[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(html[idx + len(marker) : i + 1])
+                    except ValueError:
+                        return None
+        i += 1
+    return None
+
+
 def evidence_blob(finding):
     """Everything the engine recorded about a finding, lowercased.
 
@@ -561,6 +609,7 @@ def main():
                 for ln in block
                 if "↳ AI rationale:" in ln
                 or "↳ planner rationale:" in ln
+                or "↳ engine rationale:" in ln
                 or "🎯 " in ln
             ]
             if len(rationale_lines) != 1:
@@ -1276,6 +1325,107 @@ def main():
             "no CVE finding claims an executed-live proof without a probe",
             "CVE finding(s) claiming an executed-live proof: %s" % false_live[:4],
         )
+
+    # -- the dashboard's cross-filter is wired to elements that exist ------
+    #
+    # The dashboard's behaviour is entirely in JavaScript, and the build
+    # host has no JavaScript engine — so a selector that matches nothing
+    # ships silently and the operator opens a report whose filters look
+    # real and do nothing. These checks assert the *contract* the script
+    # relies on: every container it queries exists, every id it filters
+    # on resolves against the dashboard payload, and every section carries
+    # the summary the reader is meant to read it with.
+    print("\n[20] dashboard cross-filter wiring")
+    m = re.search(r"window\.NC_DASHBOARD\s*=\s*", html)
+    dashboard = json_value_after(html, "window.NC_DASHBOARD =") if m else None
+    if not dashboard:
+        c.fail("the dashboard payload (window.NC_DASHBOARD) is not embedded in the report")
+        dashboard = {}
+
+    for container in (
+        "findings-table",
+        "vuln-heatmap",
+        "vuln-timeline",
+        "network-topology",
+        "attack-paths-interactive",
+    ):
+        c.check(
+            ('id="%s"' % container) in html,
+            "the dashboard container #%s exists" % container,
+            "the dashboard container #%s does not exist — the cross-filter "
+            "would silently do nothing" % container,
+        )
+
+    if dashboard:
+        payload_findings = dashboard.get("findings", [])
+        known = set(f.get("id") for f in payload_findings)
+        c.check(
+            len(payload_findings) == n_register,
+            "the dashboard payload carries every register finding (%d)" % len(payload_findings),
+            "the dashboard payload carries %d finding(s) but the register has %d"
+            % (len(payload_findings), n_register),
+        )
+        # Every id the page attributes to a finding must resolve against
+        # the payload; a dangling id filters nothing.
+        dangling = []
+        for attr in re.findall(r'data-fid="([^"]*)"', html):
+            if attr and attr not in known:
+                dangling.append(attr)
+        for attr in re.findall(r'data-fids="([^"]*)"', html):
+            for one in [x.strip() for x in attr.split(",") if x.strip()]:
+                if one not in known:
+                    dangling.append(one)
+        c.check(
+            not dangling,
+            "every finding id on the page resolves against the dashboard payload",
+            "the page carries finding id(s) the payload does not know: %s"
+            % sorted(set(dangling))[:6],
+        )
+        # The chart payloads are rendered by D3 from embedded JSON, so
+        # their links are checked here rather than in the static markup.
+        for marker in (
+            "vulnHeatmapData = ",
+            "vulnTimelineData = ",
+            "interactiveAttackPaths = ",
+        ):
+            items = json_value_after(html, marker)
+            if items is None:
+                c.fail("the %s payload is not embedded in the report" % marker.strip(" ="))
+                continue
+            bad = []
+            for item in items:
+                ids = []
+                if item.get("fid"):
+                    ids.append(item["fid"])
+                ids.extend(item.get("fids") or [])
+                for one in ids:
+                    if one not in known:
+                        bad.append(one)
+            c.check(
+                not bad,
+                "the %s payload links only to known findings" % marker.strip(" ="),
+                "the %s payload links to unknown finding id(s): %s"
+                % (marker.strip(" ="), sorted(set(bad))[:6]),
+            )
+
+    # Every section carries a "what this means" summary, and the sidebar
+    # has one link per section — an unlinked section is invisible to a
+    # reader navigating the document section by section.
+    sections = re.findall(r'data-sec-key="([^"]*)"', html)
+    unfilled = html.count("NC_SUMMARY:")
+    c.check(
+        unfilled == 0,
+        "every section carries a rendered summary",
+        "%d section summary placeholder(s) were left unfilled" % unfilled,
+    )
+    nav_links = re.findall(r'class="nc-nav-link"[^>]*href="#nc-sec-', html)
+    c.check(
+        len(nav_links) >= len(set(sections)) and len(set(sections)) > 0,
+        "the sidebar links every section (%d link(s) for %d section(s))"
+        % (len(nav_links), len(set(sections))),
+        "the sidebar has %d link(s) for %d section(s) — a section is "
+        "unreachable from the navigation" % (len(nav_links), len(set(sections))),
+    )
 
     print("\n%s" % ("ALL CHECKS PASSED" if c.failures == 0 else "%d CHECK(S) FAILED" % c.failures))
     return 1 if c.failures else 0

@@ -47,6 +47,33 @@ fn registrable(domain: &str) -> String {
     crate::util::registrable_domain(domain)
 }
 
+/// The error an action returns when the surface it needs does not exist.
+///
+/// This is **not** a failure — it is a deferral. The action did not run,
+/// so it must not be written into the action ledger as a completed step
+/// (doctrine §7 counts only work that actually happened), and the
+/// coverage gap it was meant to close must stay open until the surface
+/// appears. Without this distinction an action aimed at a service the
+/// target does not host would silently mark that surface as examined.
+#[derive(Debug)]
+struct DeferredAction(pub String);
+
+impl std::fmt::Display for DeferredAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "deferred: {}", self.0)
+    }
+}
+
+impl std::error::Error for DeferredAction {}
+
+/// The version of the installed nmap, for the evidence record.
+fn nse_version() -> String {
+    crate::modules::nse::nmap_version()
+        .replace("Nmap version ", "")
+        .trim()
+        .to_string()
+}
+
 /// Maximum recursion depth to prevent infinite loops
 const MAX_RECURSION_DEPTH: usize = 10;
 
@@ -114,51 +141,6 @@ const SUBAGENT_TEMPERATURE: f32 = 0.3;
 /// A specialist's reply is a single JSON object — an action, a reason
 /// and a done flag. It does not need the planner's full budget.
 const SUBAGENT_MAX_TOKENS: u32 = 1024;
-
-/// How many AI turns must remain before the adjudication stops asking the
-/// model and lets the engine's deterministic gate decide.
-///
-/// The closing exchange costs **three** model turns per candidate finding
-/// (prosecutor, defender, judge). An engagement that ended with eighteen
-/// candidate findings would therefore spend fifty-four turns arguing with
-/// itself — more than the whole ledger — and the operator's provider quota
-/// would be spent on a closing ceremony rather than on the assessment.
-///
-/// The gate is not a silent truncation: the report says which authority
-/// decided each candidate, and the findings the model never saw are still
-/// adjudicated — by the engine's own evidence gate, which is the
-/// conservative authority by construction.
-const ADJUDICATION_BUDGET_MARGIN: usize = 6;
-
-/// How many candidates the model exchange can argue.
-///
-/// Twenty candidates is three turns each (prosecutor, defender, judge).
-/// Beyond that the tail is decided by the engine's evidence gate, and the
-/// report says so.
-const ADJUDICATION_MAX_CANDIDATES: usize = 20;
-
-/// The adjudication's **own** turn budget.
-///
-/// The closing exchange used to draw from the main loop's ledger. That was
-/// wrong in a specific and predictable way: the engagements that produced
-/// the most findings were exactly the ones whose adjudication got
-/// truncated, because the main loop had already spent the turns that the
-/// closing ceremony needed. The gate degraded to its deterministic fallback
-/// on precisely the runs that needed it most.
-///
-/// Doctrine §13.5 makes the adversarial gate a precondition for *reporting*
-/// a finding. It therefore gets its own ledger: the main loop cannot spend
-/// it, and it cannot leave a finding unargued.
-///
-/// The cap is twenty candidates' worth of exchanges (three turns each)
-/// plus the wrap-up margin, so the last candidate in the allowance is not
-/// stranded by the margin check.
-const ADJUDICATION_MAX_TURNS: usize =
-    ADJUDICATION_MAX_CANDIDATES * 3 + ADJUDICATION_BUDGET_MARGIN;
-/// The adjudication's prompt-token cap.
-const ADJUDICATION_MAX_PROMPT_TOKENS: u64 = 400_000;
-/// The adjudication's completion-token cap.
-const ADJUDICATION_MAX_COMPLETION_TOKENS: u64 = 120_000;
 
 /// The recursive agent's state
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,6 +444,18 @@ pub struct RecursiveAgent {
     /// did not find 8766 among them, and concluded the host had no web
     /// surface at all.
     explicit_port: Option<u16>,
+    /// The observed attack surface — the services the scan actually saw,
+    /// each with the investigation routes that apply to it.
+    ///
+    /// This is the model that removes the two ceilings: a direction that
+    /// names a surface the catalogue never mentioned still binds to a
+    /// primitive through this list, and a surface with no dedicated
+    /// module still has a native probe and a script family.
+    surfaces: Vec<crate::surface::Surface>,
+    /// The native service probes that ran.
+    probe_res: Option<ServiceProbeResults>,
+    /// The Nmap NSE script runs that happened.
+    nse_res: Option<crate::modules::nse::NseRunResults>,
 }
 
 impl RecursiveAgent {
@@ -541,6 +535,9 @@ impl RecursiveAgent {
             adjudication: None,
             rejected_findings: Vec::new(),
             explicit_port: None,
+            surfaces: Vec::new(),
+            probe_res: None,
+            nse_res: None,
         }
     }
 
@@ -550,7 +547,7 @@ impl RecursiveAgent {
 
         self.initial_recon().await?;
 
-        while !self.state.is_complete && self.state.depth < MAX_RECURSION_DEPTH {
+        while !self.state.is_complete {
             if (chrono::Local::now().timestamp() - self.state.started_at_ts) > MAX_SCAN_DURATION.as_secs() as i64 {
                 self.state.is_complete = true;
                 self.state.completion_reason =
@@ -561,11 +558,16 @@ impl RecursiveAgent {
             // Doctrine §7: an explicit terminal reason is always recorded.
             // An engagement that ends without saying *why* it ended is an
             // engagement whose coverage cannot be reasoned about.
+            //
+            // The depth budget bounds **work**, not the close-out. When it
+            // is spent, the engagement still has to say how it ended: if
+            // doctrine §9 allows the finish, it is dispatched; if CRITICAL
+            // or HIGH gaps are still open, the terminal reason names them,
+            // because "the budget ran out" is not the same statement as
+            // "the assessment is complete" and the report must not blur
+            // the two.
             if self.state.depth >= MAX_RECURSION_DEPTH {
-                self.state.is_complete = true;
-                self.state.completion_reason = format!(
-                    "terminal: maximum recursion depth reached ({MAX_RECURSION_DEPTH})"
-                );
+                self.close_engagement().await?;
                 break;
             }
 
@@ -635,7 +637,84 @@ impl RecursiveAgent {
         // files carry the evidence the engagement actually recorded.
         self.run_adjudication().await;
 
+        // The chain artifacts are **derived** from the findings register,
+        // so they cannot be left to a planner action that may never be
+        // dispatched.
+        //
+        // A live engagement against a target with four Critical findings
+        // produced an empty attack-path section, because the planner never
+        // chose the `attack_path_gen` action and the report faithfully
+        // rendered nothing. The report was not lying — it was incomplete,
+        // and the operator had no exploitation chain for any of the
+        // findings.
+        //
+        // The existence-proof chain is not an optional exploration: it is
+        // the required *form* of a finding. So the engine guarantees it.
+        // Whatever the model or the deterministic planner produced is kept
+        // (the model's chains are richer), and the deterministic chains
+        // fill in for the findings no existing chain covers.
+        self.ensure_chain_artifacts();
+
         self.build_results().await
+    }
+
+    /// Guarantee that every defensible finding has an existence-proof chain.
+    ///
+    /// The rules:
+    ///
+    /// * an existing chain that already names the finding is left alone —
+    ///   the model's chain is usually richer than the deterministic one;
+    /// * a finding with no chain gets the deterministic chain, which is
+    ///   derived from the finding's own family and evidence;
+    /// * the exploitation recommendations are regenerated whenever they are
+    ///   missing, because they are the operator-facing form of the same
+    ///   chains.
+    fn ensure_chain_artifacts(&mut self) {
+        // The agent's own register, minus the hardening notes that
+        // doctrine §13.6 says are not standalone findings. The report
+        // view owns the final rendering authority; this is the same
+        // filter applied to the live register so the two agree.
+        let defensible: Vec<VulnFinding> = self
+            .vulns
+            .iter()
+            .filter(|v| !crate::report_view::is_hardening_finding(v))
+            .cloned()
+            .collect();
+
+        if !defensible.is_empty() {
+            // The chain builder is the single authority for the "every
+            // finding gets a chain" rule — the fixed-phase pipeline
+            // calls the same function, so the two can never disagree.
+            //
+            // It covers **every** severity, not just Critical/High: a
+            // Medium finding with no chain is a finding the operator
+            // cannot act on.
+            let added = crate::agent::ensure_finding_chains(
+                &mut self.attack_paths,
+                &defensible,
+                &self.target,
+                &self.port_results,
+            );
+            if added > 0 {
+                self.shared.log(format!(
+                    "existence-proof chains: {} finding(s) had no chain; {}/{} were \
+                     generated from the register",
+                    added,
+                    added,
+                    defensible.len()
+                ));
+            }
+        }
+
+        if self.exploitation_recs.is_empty() {
+            self.exploitation_recs = self.deterministic_exploitation_recs();
+            if !self.exploitation_recs.is_empty() {
+                self.shared.log(format!(
+                    "exploitation recommendations: {} generated from the findings register",
+                    self.exploitation_recs.len()
+                ));
+            }
+        }
     }
 
     async fn initial_recon(&mut self) -> Result<()> {
@@ -795,6 +874,25 @@ impl RecursiveAgent {
         // deterministic planner instead of re-hammering a dead endpoint.
         if self.ai_degraded {
             self.shared.thinking(false);
+            return Ok(self.deterministic_decide());
+        }
+
+        // No provider was configured. The client here is the *dummy* one
+        // the agent carries so the type stays uniform, and a request to it
+        // fails inside the HTTP client's builder with the opaque message
+        // "builder error" — retried four times with 4/10/20-second
+        // backoffs before the agent gave up and degraded. That is a
+        // misleading network failure for what is really an absence, and
+        // it burned most of the engagement's wall clock.
+        //
+        // So say it once, plainly, and go straight to the planner.
+        if !self.client.is_configured() {
+            self.shared.thinking(false);
+            self.shared.log(
+                "ℹ️ No NVIDIA provider is configured — the deterministic planner drives this \
+                 engagement (no model was consulted)",
+            );
+            self.ai_degraded = true;
             return Ok(self.deterministic_decide());
         }
 
@@ -1474,10 +1572,11 @@ impl RecursiveAgent {
         //    module ran. The model is the sole intent generator; the engine
         //    constrains it, it does not quietly rewrite it.
         for intent in &proposal.intents {
-            let (action, why) = match crate::planner::bind_intent(
+            let (action, why) = match crate::planner::bind_intent_with_surfaces(
                 &intent.summary,
                 intent.action.as_deref(),
                 available,
+                &self.surfaces,
             ) {
                 crate::planner::IntentBinding::Bound { action, why } => (action, why),
                 crate::planner::IntentBinding::NamedUnavailable { action } => {
@@ -1694,13 +1793,85 @@ impl RecursiveAgent {
         })
     }
 
+    /// Close the engagement when the depth budget is spent.
+    ///
+    /// The depth budget bounds how many *work* turns the loop may take.
+    /// When it is spent, the engagement still owes the operator a terminal
+    /// decision, and the decision has to be **dispatched** rather than
+    /// merely recorded: an engagement that stops without a `finish` never
+    /// ran its close-out path, never entered the ledger, and left the
+    /// operator with a run that stopped for no stated reason.
+    ///
+    /// Doctrine §9 lists budget exhaustion itself as a legitimate stop
+    /// condition, so the close-out is a real finish — but the reason
+    /// records whether the assessment was actually *complete*:
+    ///
+    /// * **No CRITICAL/HIGH gap remains** — the engagement closes as
+    ///   complete.
+    /// * **Gaps remain** — the engagement closes *incomplete*, and the
+    ///   terminal reason names the open gaps. A run that ran out of
+    ///   budget with an unexamined critical surface is not a clean
+    ///   target, and the completion reason is where that fact lives.
+    ///
+    /// The §9 veto is untouched: it still refuses a **model** that
+    /// proposes `finish` while high-severity gaps are open. This is the
+    /// engine's own budget close-out, which doctrine §9 sanctions, and
+    /// the two must not be confused — the veto stays a veto, and the
+    /// close-out is recorded as the engine's decision, not the model's.
+    async fn close_engagement(&mut self) -> Result<()> {
+        let terminal = format!("terminal: maximum recursion depth reached ({MAX_RECURSION_DEPTH})");
+        let rationale = match self.premature_finish_reason() {
+            None => format!(
+                "{terminal} — Engine close-out: the work budget ({MAX_RECURSION_DEPTH} depth \
+                 slots) was spent and no CRITICAL/HIGH coverage gap remains, so the assessment \
+                 is COMPLETE."
+            ),
+            Some(reason) => format!(
+                "{terminal} — Engine close-out: the work budget ({MAX_RECURSION_DEPTH} depth \
+                 slots) was spent with coverage gaps still open — {reason}. Doctrine §9 lists \
+                 budget exhaustion as a legitimate stop condition, so the engagement closes here; \
+                 the assessment is INCOMPLETE and the open gaps are named so the report cannot \
+                 present an unexamined surface as clean."
+            ),
+        };
+        // The close-out is an **engine** decision: neither the model nor
+        // the deterministic planner chose it. It gets its own stage so the
+        // provenance counters do not misattribute it, and its own rationale
+        // marker so the trace still carries exactly one account per turn —
+        // and so it is not mistaken for a planner handover (doctrine
+        // §18.3).
+        self.ai_decisions.push(AiDecision {
+            stage: format!("engine-closeout-{}", self.state.depth),
+            decision: "finish".into(),
+            rationale: rationale.clone(),
+        });
+        self.shared
+            .log(format!("   ↳ engine rationale: {rationale}"));
+        let decision = AgentDecision {
+            action_type: "finish".into(),
+            rationale,
+            parameters: json!({}),
+            direction: None,
+            target: None,
+            round: None,
+        };
+        self.act(&decision).await
+    }
+
     async fn act(&mut self, decision: &AgentDecision) -> Result<()> {
         // The OODA recursion depth bounds how many times the *main loop*
         // may re-orient. A specialist's actions happen inside one of
         // those turns and are bounded by their own step budget, so they
         // are logged at the parent turn's depth without consuming it.
+        //
+        // `finish` is a **stop decision**, not a work turn: it opens no
+        // route and re-orients nothing. It therefore does not consume a
+        // depth slot, so a budget of ten depth slots buys ten pieces of
+        // work and still leaves room to close the engagement.
         let depth_label = if self.in_subagent.is_some() {
             self.state.depth + 1
+        } else if decision.action_type == "finish" {
+            self.state.depth
         } else {
             self.state.depth += 1;
             self.state.depth
@@ -1777,6 +1948,39 @@ impl RecursiveAgent {
             "ad_enum" => self.run_ad_enum().await,
             "privesc_enum" => self.run_privesc_enum().await,
             "netbios_smb" => self.run_netbios_smb().await,
+            // The two surface primitives. The action name carries a
+            // `:mode` suffix that names the observed surface or the
+            // script family, so the action ledger can tell "we probed
+            // redis" apart from "we probed mongo" and the doctrine §7
+            // repeat check stays per-surface rather than per-primitive.
+            action if action.starts_with("surface_probe") => {
+                let mode = action
+                    .split_once(':')
+                    .map(|(_, m)| m.to_string())
+                    .or_else(|| {
+                        decision
+                            .parameters
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                self.run_surface_probe(&mode).await
+            }
+            action if action.starts_with("nse_scan") => {
+                let mode = action
+                    .split_once(':')
+                    .map(|(_, m)| m.to_string())
+                    .or_else(|| {
+                        decision
+                            .parameters
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                self.run_nse_scan(&mode).await
+            }
             "whois" => self.run_whois().await,
             "dorking" => self.run_dorking().await,
             "traceroute" => self.run_traceroute().await,
@@ -1811,7 +2015,17 @@ impl RecursiveAgent {
         // work that never happened is the plan telling the operator a
         // lie, and it is exactly the "the agent only logged an intention"
         // failure this engine must not have.
-        let executed = !(is_redteam_action && !redteam_ran);
+        //
+        // A **deferred** action is the same case: the surface the action
+        // needs does not exist (yet), so nothing ran. The action must not
+        // enter the ledger, and the coverage gap it was meant to close
+        // must stay open.
+        let deferred = result
+            .as_ref()
+            .err()
+            .map(|e| e.downcast_ref::<DeferredAction>().is_some())
+            .unwrap_or(false);
+        let executed = !(is_redteam_action && !redteam_ran) && !deferred;
         if executed {
             self.state.action_history.push(AgentAction {
                 step: self.state.depth,
@@ -1821,6 +2035,16 @@ impl RecursiveAgent {
                 result: result.as_ref().err().map(|e| json!({"error": e.to_string()})),
                 timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             });
+        } else if deferred {
+            self.shared.log(format!(
+                "⏭  {} deferred: {} — will retry once the surface exists",
+                decision.action_type,
+                result
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default()
+            ));
         } else {
             self.shared.log(format!(
                 "⏭  {} deferred: no web surface yet — will retry after recon",
@@ -2526,6 +2750,306 @@ impl RecursiveAgent {
         Ok(())
     }
 
+    /// Rebuild the observed-surface model from the port results.
+    ///
+    /// The surface model is the engine's answer to *"what is actually
+    /// there?"*. It is rebuilt from evidence — the ports the scan found
+    /// and the banners those services presented — rather than from the
+    /// catalogue, so a service the catalogue never mentioned still gets
+    /// an investigation route.
+    fn refresh_surfaces(&mut self) {
+        self.surfaces = self.observed_surfaces();
+    }
+
+    /// The observed-surface model, computed from the current port results.
+    ///
+    /// This is the read-only form of [`RecursiveAgent::refresh_surfaces`].
+    /// The coverage-gap analysis and the available-action list both need
+    /// it, and neither can take `&mut self` — so they compute it here
+    /// rather than reading a cache that could be stale.
+    fn observed_surfaces(&self) -> Vec<crate::surface::Surface> {
+        let host = self
+            .target
+            .hostname
+            .clone()
+            .unwrap_or_else(|| self.target.input.clone());
+        crate::surface::build_surfaces(&host, &self.port_results)
+    }
+
+    /// Find the observed surface a mode refers to.
+    ///
+    /// The mode may be the engine's own class label (`redis`), the probe
+    /// mode (`mongodb`), or a plain description (`the cache`). The last
+    /// form is resolved against the classes the engagement actually
+    /// observed — which is how a direction that never uses the engine's
+    /// vocabulary still lands on a real service.
+    fn surface_for_mode(&self, mode: &str) -> Option<&crate::surface::Surface> {
+        let m = mode.trim().to_ascii_lowercase();
+        if m.is_empty() {
+            return None;
+        }
+        if let Some(class) = crate::surface::ServiceClass::from_label(&m) {
+            if let Some(s) = self.surfaces.iter().find(|s| s.class == class) {
+                return Some(s);
+            }
+        }
+        if let Some(s) = self
+            .surfaces
+            .iter()
+            .find(|s| s.class.probe_mode() == Some(m.as_str()))
+        {
+            return Some(s);
+        }
+        if let Some(class) = crate::surface::ServiceClass::guess_from_text(&m) {
+            if let Some(s) = self.surfaces.iter().find(|s| s.class == class) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Probe one observed service with the engine's own protocol client.
+    ///
+    /// The probe is read-only and single-shot: it speaks the service's
+    /// protocol, reads what the service says, and reports. It never
+    /// authenticates with a real credential and never writes.
+    async fn run_surface_probe(&mut self, mode: &str) -> Result<()> {
+        let Some(ip) = self.target.ip else {
+            return Err(DeferredAction("the target has no IP address".into()).into());
+        };
+        self.refresh_surfaces();
+        let Some(surface) = self.surface_for_mode(mode).cloned() else {
+            return Err(DeferredAction(format!(
+                "no observed service matches `{}` — nothing to probe",
+                mode
+            ))
+            .into());
+        };
+        let Some(probe_mode) = surface.class.probe_mode() else {
+            return Err(DeferredAction(format!(
+                "the {} surface has no native protocol probe — it is covered by a dedicated module",
+                surface.class.label()
+            ))
+            .into());
+        };
+
+        self.shared
+            .running(&format!("Native Probe — {}", surface.class.label()));
+        let probe = crate::modules::service_probe::probe(ip, surface.port, surface.class, probe_mode)
+            .await;
+
+        if probe.notes.is_empty() && probe.weaknesses.is_empty() && probe.observations.is_empty() {
+            self.shared.failed(
+                &format!("Native Probe — {}", surface.class.label()),
+                &probe
+                    .notes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "the probe returned nothing".into()),
+            );
+        } else {
+            self.shared.done(
+                &format!("Native Probe — {}", surface.class.label()),
+                &format!(
+                    "{} observation(s), {} weakness(es)",
+                    probe.observations.len(),
+                    probe.weaknesses.len()
+                ),
+            );
+        }
+
+        // Promote the established weaknesses into the findings register.
+        // These are configuration facts the service stated about itself —
+        // an unauthenticated `INFO` that answered is a confirmed fact,
+        // not an inference.
+        let mut promoted = 0usize;
+        let probe_findings = ServiceProbeResults {
+            probes: vec![probe.clone()],
+            ..Default::default()
+        }
+        .to_vuln_findings();
+        for f in probe_findings {
+            if self.vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                continue;
+            }
+            self.shared.finding(f.severity.clone(), "probe", &f.title);
+            self.vulns.push(f);
+            promoted += 1;
+        }
+        if promoted > 0 {
+            self.shared.signal(
+                Severity::High,
+                "probe",
+                &format!(
+                    "{} weakness(es) established by the native probe were promoted to the findings \
+                     register",
+                    promoted
+                ),
+            );
+        }
+
+        let mut results = self.probe_res.take().unwrap_or_default();
+        results.probes.push(probe);
+        if !results
+            .tools_available
+            .iter()
+            .any(|t| t == "native-rust-protocol-probe")
+        {
+            results
+                .tools_available
+                .push("native-rust-protocol-probe".into());
+        }
+        self.probe_res = Some(results);
+        Ok(())
+    }
+
+    /// Run an Nmap NSE script family against one observed surface.
+    ///
+    /// The family is chosen by the planner; the engine expands it from
+    /// nmap's own script database, applies the safety deny-list, spends
+    /// the per-surface budget, and records both what ran and what was
+    /// refused.
+    async fn run_nse_scan(&mut self, mode: &str) -> Result<()> {
+        let Some(ip) = self.target.ip else {
+            return Err(DeferredAction("the target has no IP address".into()).into());
+        };
+        self.refresh_surfaces();
+
+        let category = match crate::modules::nse::NseCategory::from_mode(mode) {
+            Some(c) => c,
+            None => match self.surface_for_mode(mode) {
+                Some(s) => match crate::modules::nse::NseCategory::for_class(s.class) {
+                    Some(c) => c,
+                    None => {
+                        return Err(DeferredAction(format!(
+                            "no NSE script family applies to the {} surface",
+                            s.class.label()
+                        ))
+                        .into())
+                    }
+                },
+                None => {
+                    return Err(DeferredAction(format!(
+                        "no observed service matches `{}` and no script family is named by it",
+                        mode
+                    ))
+                    .into())
+                }
+            },
+        };
+
+        let Some((port, proto)) = self.nse_target_for(category) else {
+            return Err(DeferredAction(format!(
+                "no open surface matches the `{}` script family",
+                category.as_str()
+            ))
+            .into());
+        };
+
+        self.shared
+            .running(&format!("NSE Script Family — {}", category.as_str()));
+        let budget = crate::modules::nse::NseBudget::default();
+        let req = crate::modules::nse::NseRequest {
+            ip,
+            host: self
+                .target
+                .hostname
+                .clone()
+                .unwrap_or_else(|| self.target.input.clone()),
+            port,
+            proto: proto.clone(),
+            category,
+            budget,
+        };
+        let run = crate::modules::nse::run_nse(&req).await;
+
+        if run.scripts_selected.is_empty() {
+            self.shared.failed(
+                &format!("NSE Script Family — {}", category.as_str()),
+                &run.notes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "no script was selected".into()),
+            );
+        } else {
+            self.shared.done(
+                &format!("NSE Script Family — {}", category.as_str()),
+                &format!(
+                    "{} script(s) ran, {} refused by the safety policy, {} finding(s)",
+                    run.scripts_selected.len(),
+                    run.scripts_denied.len(),
+                    run.results.len()
+                ),
+            );
+        }
+
+        // Promote the script-established weaknesses into the register.
+        let mut promoted = 0usize;
+        let nse_findings = crate::modules::nse::NseRunResults {
+            runs: vec![run.clone()],
+            ..Default::default()
+        }
+        .to_vuln_findings();
+        for f in nse_findings {
+            if self.vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                continue;
+            }
+            self.shared.finding(f.severity.clone(), "nse", &f.title);
+            self.vulns.push(f);
+            promoted += 1;
+        }
+        if promoted > 0 {
+            self.shared.signal(
+                Severity::High,
+                "nse",
+                &format!(
+                    "{} NSE-established finding(s) were promoted to the findings register",
+                    promoted
+                ),
+            );
+        }
+
+        let mut results = self.nse_res.take().unwrap_or_default();
+        results.runs.push(run);
+        if !results.tools_available.iter().any(|t| t.starts_with("nmap-nse")) {
+            results
+                .tools_available
+                .push(format!("nmap-nse ({})", nse_version()));
+        }
+        self.nse_res = Some(results);
+        Ok(())
+    }
+
+    /// Choose the open surface an NSE family should run against.
+    fn nse_target_for(
+        &self,
+        category: crate::modules::nse::NseCategory,
+    ) -> Option<(u16, String)> {
+        use crate::modules::nse::NseCategory as C;
+        use crate::surface::ServiceClass as S;
+        let wanted: &[S] = match category {
+            C::HttpVuln | C::HttpEnum | C::HttpTitle | C::HttpHeaders => &[S::Http, S::Https],
+            C::SmbVuln | C::SmbDiscovery => &[S::Smb],
+            C::Netbios => &[S::Netbios],
+            C::LdapRootDse => &[S::Ldap, S::Adcs],
+            C::Dns => &[S::Dns],
+            C::Ftp => &[S::Ftp, S::Ftps],
+            C::Ssh => &[S::Ssh],
+            C::Mysql => &[S::Mysql],
+            C::Redis => &[S::Redis],
+            C::SslCert => &[S::Http, S::Https, S::Adcs],
+            C::Safe | C::Default | C::Vuln => &[],
+        };
+        if !wanted.is_empty() {
+            if let Some(s) = self.surfaces.iter().find(|s| wanted.contains(&s.class)) {
+                return Some((s.port, s.proto.clone()));
+            }
+            return None;
+        }
+        // The generic families run against the most valuable open surface.
+        self.surfaces.first().map(|s| (s.port, s.proto.clone()))
+    }
+
     async fn run_whois(&mut self) -> Result<()> {
         if let Some(domain) = self.get_working_domain() {
             self.shared.running("WHOIS (RDAP + Legacy)");
@@ -3153,9 +3677,72 @@ impl RecursiveAgent {
             .any(|a| a.action_type == action)
     }
 
+    /// Can the engine actually execute this primitive?
+    ///
+    /// A route that names a primitive the dispatcher does not implement is
+    /// not a coverage gap — it is an unexecutable suggestion. Reporting
+    /// it would keep the gap open forever and turn the doctrine §9 stop
+    /// guard into a permanent stall.
+    fn route_is_executable(&self, primitive: &str) -> bool {
+        matches!(
+            primitive,
+            "surface_probe"
+                | "nse_scan"
+                | "netbios_smb"
+                | "ldap_enum"
+                | "ad_enum"
+                | "snmp_enum"
+                | "api_discovery"
+                | "zap_scan"
+                | "web_dir_enum"
+        )
+    }
+
     fn analyze_coverage_gaps(&self) -> Vec<CoverageGap> {
         let mut gaps = Vec::new();
         let ev = &self.state.evidence;
+
+        // ---- observed-surface coverage -------------------------------------
+        //
+        // Every service the scan actually saw gets a gap for every route
+        // that has not been executed. This is the rule that makes the
+        // coverage ledger **evidence-derived**: the surfaces are not a
+        // fixed list of technologies the engine happens to support, they
+        // are the services the target is running right now.
+        //
+        // The gap is closed only when the route's action was *executed* —
+        // the same rule the rest of the ledger uses. A service that was
+        // observed and never probed is an unexamined surface, and
+        // doctrine §15 is explicit that an absent finding is never a
+        // clean surface.
+        for surface in &self.observed_surfaces() {
+            for route in &surface.routes {
+                let action = route.action_name();
+                if self.action_executed(&action) {
+                    continue;
+                }
+                // A route whose primitive is not executable at all is not
+                // a gap the engine can close, so it is not a gap.
+                if !self.route_is_executable(route.primitive) {
+                    continue;
+                }
+                gaps.push(CoverageGap {
+                    area: surface.class.as_str().to_string(),
+                    severity: route.severity.to_string(),
+                    description: format!(
+                        "{} — {} (observed on {}:{}/{})",
+                        route.title, route.rationale, surface.host, surface.port, surface.proto
+                    ),
+                    suggested_actions: vec![action],
+                    evidence_refs: vec![format!(
+                        "observed_service:{}:{}/{}",
+                        surface.class.as_str(),
+                        surface.port,
+                        surface.proto
+                    )],
+                });
+            }
+        }
 
         if ev["coverage"]["has_web"].as_bool().unwrap_or(false)
             && !ev["coverage"]["has_api"].as_bool().unwrap_or(false)
@@ -3287,9 +3874,76 @@ impl RecursiveAgent {
     /// The doctrine, the coverage-ledger discipline and the untrusted-data
     /// boundary are code-owned, so they are appended by
     /// `doctrine::planner_system_prompt` and cannot be dropped.
+    /// Render the observed surfaces and their routes for the planner prompt.
+    ///
+    /// The block is the planner's window onto what the scan actually found.
+    /// It lists each service, the routes that apply to it, and whether the
+    /// route has been executed — so the model can tell an **unexamined**
+    /// surface from a **clean** one, which is the whole point of doctrine
+    /// §15 ("an absent finding is never a clean surface").
+    fn surfaces_for_prompt(&self) -> String {
+        let surfaces = self.observed_surfaces();
+        if surfaces.is_empty() {
+            return "  (the scan has not identified any service yet)\n".to_string();
+        }
+        let mut s = String::new();
+        for surface in &surfaces {
+            let mut title = format!(
+                "  - {} on {}:{}/{}",
+                surface.class.label(),
+                surface.host,
+                surface.port,
+                surface.proto
+            );
+            let product = surface
+                .product
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let version = surface
+                .version
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !product.is_empty() {
+                if version.is_empty() {
+                    title.push_str(&format!(" ({})", product));
+                } else {
+                    title.push_str(&format!(" ({} {})", product, version));
+                }
+            } else if !surface.service.is_empty() {
+                title.push_str(&format!(" ({})", surface.service));
+            }
+            s.push_str(&title);
+            s.push('\n');
+            for route in &surface.routes {
+                let action = route.action_name();
+                let done = if self.action_executed(&action) {
+                    " [already examined]"
+                } else {
+                    " [not examined]"
+                };
+                s.push_str(&format!(
+                    "      · {} → `{}`{} — {} ({})\n",
+                    route.title,
+                    action,
+                    done,
+                    route.rationale,
+                    route.severity
+                ));
+            }
+        }
+        s
+    }
+
     fn build_planner_prompt(&self, wrapping_up: bool) -> String {
         let available_actions = self.get_available_actions();
-        let catalogue = crate::planner::catalogue_for_prompt(&available_actions);
+        let descriptions = self.surface_action_descriptions();
+        let catalogue =
+            crate::planner::catalogue_for_prompt_with_descriptions(&available_actions, &descriptions);
+        let surfaces = self.surfaces_for_prompt();
 
         let mut budget_line = self.budget.summary_line();
         if wrapping_up {
@@ -3301,15 +3955,66 @@ impl RecursiveAgent {
             );
         }
 
-        crate::doctrine::planner_system_prompt(
+        crate::doctrine::planner_system_prompt_with_surfaces(
             &catalogue,
             &self.plan.goal.statement,
             &budget_line,
+            &surfaces,
         )
+    }
+
+    /// A one-line description for each observed-surface primitive.
+    ///
+    /// The engine-derived primitives (`surface_probe:redis`,
+    /// `nse_scan:smb`) are the vocabulary the model has never seen. A
+    /// generic "an executable primitive of this engine" tells it nothing,
+    /// so the route's own title and rationale are used instead: they say
+    /// what the route investigates and why it matters to an attacker.
+    fn surface_action_descriptions(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for surface in &self.observed_surfaces() {
+            for route in &surface.routes {
+                let action = route.action_name();
+                out.entry(action).or_insert_with(|| {
+                    format!(
+                        "{} — {}. Observed on {}:{}/{}.",
+                        route.title, route.rationale, surface.host, surface.port, surface.proto
+                    )
+                });
+            }
+        }
+        out
     }
 
     fn get_available_actions(&self) -> Vec<String> {
         let mut actions = Vec::new();
+        // ---- observed-surface routes -------------------------------------
+        //
+        // Every route the scan's own results imply is offered as an
+        // executable action. This is what makes the catalogue a
+        // *vocabulary* rather than a menu: the model can be handed a
+        // route the catalogue never listed, because the route was
+        // derived from what the target is actually running.
+        //
+        // The action name carries the route's mode (`surface_probe:redis`,
+        // `nse_scan:smb`), so the action ledger distinguishes "we probed
+        // redis" from "we probed mongo" and doctrine §7's repeat check
+        // stays per-surface.
+        for surface in &self.observed_surfaces() {
+            for route in &surface.routes {
+                let action = route.action_name();
+                if !self.route_is_executable(route.primitive) {
+                    continue;
+                }
+                if self.action_executed(&action) {
+                    continue;
+                }
+                if actions.contains(&action) {
+                    continue;
+                }
+                actions.push(action);
+            }
+        }
         if !self.state.action_history.iter().any(|a| a.action_type == "port_scan") { actions.push("port_scan".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "service_detect") && !self.open_ports.is_empty() { actions.push("service_detect".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "dns_recon") && self.get_working_domain().is_some() { actions.push("dns_recon".into()); }
@@ -3357,7 +4062,7 @@ impl RecursiveAgent {
             let pivots = pivot_candidates(&crate::types::ReconResults {
                 meta: crate::types::Meta { schema_version: crate::types::RESULTS_SCHEMA_VERSION, tool: String::new(), version: String::new(), target_input: String::new(), started_at: String::new(), finished_at: String::new(), duration_secs: 0 },
                 target: self.target.clone(),
-                ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(), ad: None, privesc: None,
+                ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(), ad: None, privesc: None, service_probes: None, nse: None,
  coverage: Vec::new(),
  scope_denials: Vec::new(),
  egress_profile: String::new(),
@@ -3366,6 +4071,8 @@ impl RecursiveAgent {
  subagents: Vec::new(),
  adjudication: None,
  rejected_findings: Vec::new(),
+ coverage_gaps: Vec::new(),
+ completion_reason: String::new(),
             }, &Some(domain.to_string()));
             for p in pivots { actions.push(format!("pivot_domain:{}", p)); }
         }
@@ -3405,38 +4112,53 @@ impl RecursiveAgent {
     /// happens to quote it, and a trivially short claim cannot match a
     /// longer entry by accident.
     fn specialist_for(&self, finding: &crate::types::VulnFinding) -> Option<String> {
-        const MIN_CLAIM_EVIDENCE: usize = 24;
-        let mut owners: Vec<String> = Vec::new();
-        for run in &self.subagents {
-            let established = run.claimed.iter().any(|c| {
-                if c.title != finding.title {
-                    return false;
-                }
-                let claim = c.evidence.trim();
-                if claim.is_empty() {
-                    return false;
-                }
-                if claim == finding.evidence.trim() {
-                    return true;
-                }
-                claim.len() >= MIN_CLAIM_EVIDENCE
-                    && finding.evidence.len() > claim.len()
-                    && finding.evidence.contains(claim)
-            });
-            if established && !owners.contains(&run.name) {
-                owners.push(run.name.clone());
+        specialist_for_in(&self.subagents, finding)
+    }
+}
+
+/// Which specialist established a finding, computed from a sub-agent ledger.
+///
+/// This is a free function rather than a method because the adjudication
+/// exchange is asynchronous and borrows the ledger through a closure: a
+/// `&mut self` method cannot be handed to it, and cloning the ledger into
+/// the closure is cheaper than cloning the whole agent.
+fn specialist_for_in(
+    subagents: &[crate::subagent::SubAgentRun],
+    finding: &crate::types::VulnFinding,
+) -> Option<String> {
+    const MIN_CLAIM_EVIDENCE: usize = 24;
+    let mut owners: Vec<String> = Vec::new();
+    for run in subagents {
+        let established = run.claimed.iter().any(|c| {
+            if c.title != finding.title {
+                return false;
             }
-        }
-        if owners.is_empty() {
-            None
-        } else {
-            // Two specialists can each have established one instance of a
-            // root cause that was later collapsed into a single finding.
-            // Both established it, so both are named.
-            Some(owners.join(", "))
+            let claim = c.evidence.trim();
+            if claim.is_empty() {
+                return false;
+            }
+            if claim == finding.evidence.trim() {
+                return true;
+            }
+            claim.len() >= MIN_CLAIM_EVIDENCE
+                && finding.evidence.len() > claim.len()
+                && finding.evidence.contains(claim)
+        });
+        if established && !owners.contains(&run.name) {
+            owners.push(run.name.clone());
         }
     }
+    if owners.is_empty() {
+        None
+    } else {
+        // Two specialists can each have established one instance of a
+        // root cause that was later collapsed into a single finding.
+        // Both established it, so both are named.
+        Some(owners.join(", "))
+    }
+}
 
+impl RecursiveAgent {
     /// Run the three-role finding adjudication.
     ///
     /// Doctrine §13.5 makes the adversarial gate a requirement: a
@@ -3468,330 +4190,29 @@ impl RecursiveAgent {
             return;
         }
 
-        self.shared.log(format!(
-            "⚖️  Adjudication: reviewing {} candidate finding(s) (prosecutor → defender → judge)",
-            self.vulns.len()
-        ));
-
-        let candidates = self.vulns.clone();
-        let mut upheld: Vec<adj::Judgement> = Vec::new();
-        let mut rejected: Vec<adj::RejectedFinding> = Vec::new();
-        let mut judged_by_model = false;
-
-        // The adjudication has its own ledger. The main loop cannot spend
-        // it, so the closing exchange is not truncated by an assessment
-        // that happened to find a lot.
-        let mut adj_budget = BudgetLedger::new(
-            ADJUDICATION_MAX_TURNS,
-            ADJUDICATION_MAX_PROMPT_TOKENS,
-            ADJUDICATION_MAX_COMPLETION_TOKENS,
-        );
-
-        // Adjudicate the most severe candidates first.
+        // The exchange is **shared** with the fixed-phase pipeline.
         //
-        // If the budget does run out, the candidates that fall to the
-        // deterministic gate should be the *least* severe ones — the
-        // operator's money and the model's attention go to the findings
-        // that matter most. The candidate's **register index** travels
-        // with it, because the index — not the title — is the identity
-        // the verdict is filed under.
-        let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by_key(|&i| (candidates[i].severity.rank(), i));
-
-        for candidate_index in order {
-            let finding = &candidates[candidate_index];
-            let nonce = crate::doctrine::untrusted_nonce();
-            let case = adj::case_file(&nonce, finding);
-
-            // The model exchange is budgeted.
-            //
-            // Three turns per candidate is a lot of a sixty-turn ledger,
-            // so once the budget enters its wrap-up margin the exchange
-            // stops and the engine's deterministic gate decides the
-            // remaining candidates on its own. Every candidate still gets
-            // a verdict — none is left unreviewed — but the report says
-            // which authority decided it.
-            let model_available = !adj_budget.should_wrap_up(ADJUDICATION_BUDGET_MARGIN);
-            if !model_available {
-                self.shared.log(
-                    "⚖️  Adjudication: model budget exhausted — the remaining candidates are \
-                     decided by the engine's evidence gate",
-                );
-            }
-
-            // ---- Prosecutor ------------------------------------------------
-            let prosecution = if !model_available {
-                adj::Argument {
-                    role: "prosecutor".into(),
-                    position: "the model budget was spent before this candidate could be \
-                               argued; the engine's evidence gate decides"
-                        .into(),
-                    evidence: vec![],
-                    verdict: "UNCERTAIN".into(),
-                }
-            } else {
-                self.ask_role(
-                    &adj::prosecutor_system_prompt(),
-                    &format!("{}\n\nMake the case that this candidate IS a vulnerability.", case),
-                    finding,
-                    &mut adj_budget,
-                )
-                .await
-                .and_then(|text| adj::parse_argument("prosecutor", &text))
-                .unwrap_or_else(|| {
-                    adj::Argument {
-                        role: "prosecutor".into(),
-                        position: "the prosecutor produced no usable argument, so the engine's \
-                                   evidence gate decides"
-                            .into(),
-                        evidence: vec![],
-                        verdict: "UNCERTAIN".into(),
-                    }
-                })
-            };
-
-            // ---- Defender --------------------------------------------------
-            let defence = if !model_available {
-                adj::Argument {
-                    role: "defender".into(),
-                    position: "the model budget was spent before this candidate could be \
-                               defended; the engine's evidence gate decides"
-                        .into(),
-                    evidence: vec![],
-                    verdict: "UNCERTAIN".into(),
-                }
-            } else {
-                self.ask_role(
-                    &adj::defender_system_prompt(),
-                    &format!(
-                        "{}\n\nMake the case that this candidate is NOT a vulnerability.",
-                        case
-                    ),
-                    finding,
-                    &mut adj_budget,
-                )
-                .await
-                .and_then(|text| adj::parse_argument("defender", &text))
-                .unwrap_or_else(|| {
-                    adj::Argument {
-                        role: "defender".into(),
-                        position: "the defender produced no usable argument, so the engine's \
-                                   evidence gate decides"
-                            .into(),
-                        evidence: vec![],
-                        verdict: "UNCERTAIN".into(),
-                    }
-                })
-            };
-
-            // ---- Judge -----------------------------------------------------
-            let judgement = if !model_available {
-                None
-            } else {
-                self.ask_role(
-                    &adj::judge_system_prompt(),
-                    &format!(
-                        "{}\n\nPROSECUTION:\n{}\n\nDEFENCE:\n{}\n\nDecide.",
-                        case,
-                        prosecution.position,
-                        defence.position
-                    ),
-                    finding,
-                    &mut adj_budget,
-                )
-                .await
-                .and_then(|text| adj::parse_judgement(finding, &text))
-            };
-
-            // Which specialist established this finding, if any.
-            let attributed_to = self.specialist_for(finding);
-
-            match judgement {
-                Some(mut j) => {
-                    j.attributed_to = attributed_to.clone();
-                    match adj::apply_judgement(
-                        finding,
-                        &j,
-                        &prosecution,
-                        &defence,
-                        attributed_to.clone(),
-                    ) {
-                        Ok((confidence, _, rationale, decider)) => {
-                            judged_by_model = true;
-                            upheld.push(adj::Judgement {
-                                finding: finding.title.clone(),
-                                candidate: candidate_index,
-                                confidence,
-                                upheld: true,
-                                rationale,
-                                evidence: j.evidence.clone(),
-                                attributed_to,
-                                // The decider is the *effective* authority:
-                                // the model's verdict only wins when its
-                                // citations hold. When the engine's
-                                // evidence gate took the verdict back, the
-                                // record says so — otherwise the report
-                                // would credit the model with a decision
-                                // it did not make.
-                                decided_by: decider.to_string(),
-                            });
-                        }
-                        Err(mut rejected_finding) => {
-                            judged_by_model = true;
-                            rejected_finding.candidate = candidate_index;
-                            rejected.push(rejected_finding);
-                        }
-                    }
-                }
-                None => {
-                    // No usable judgement: the deterministic evidence gate
-                    // decides. A missing model must never mean "everything
-                    // passes".
-                    let (confidence, stands, reason) = adj::deterministic_verdict(finding);
-                    if stands {
-                        upheld.push(adj::Judgement {
-                            finding: finding.title.clone(),
-                            candidate: candidate_index,
-                            confidence,
-                            upheld: true,
-                            rationale: reason,
-                            evidence: vec![],
-                            attributed_to,
-                            decided_by: adj::ENGINE_GATE.to_string(),
-                        });
-                    } else {
-                        rejected.push(adj::RejectedFinding {
-                            title: finding.title.clone(),
-                            candidate: candidate_index,
-                            severity: finding.severity.clone(),
-                            original_confidence: finding.confidence.clone(),
-                            reason,
-                            prosecution: prosecution.position.clone(),
-                            defence: defence.position.clone(),
-                            attributed_to,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Apply the judge's verdicts to the register: a rejected finding
-        // leaves the vulnerability register and joins the rejected list
-        // (kept, not deleted — the operator is entitled to see what was
-        // claimed and why it did not survive).
+        // A gate that only ran on one execution path would leave every
+        // finding the other path produced unargued — which is the exact
+        // defect doctrine §13.5 exists to prevent. One implementation,
+        // two callers: `adjudication::run_exchange`.
         //
-        // The match is by **candidate index**, not by title. Two probes
-        // can legitimately produce findings with the same title, and
-        // matching on the title handed one finding's confidence to the
-        // other — the report then claimed a ruling the judge never made.
-        //
-        // The register is *taken* rather than drained: the loop needs to
-        // read the sub-agent ledger to attribute a finding, and that is
-        // an immutable borrow of the agent, which a live drain of
-        // `self.vulns` would forbid.
-        let register: Vec<crate::types::VulnFinding> = std::mem::take(&mut self.vulns);
-        let mut kept: Vec<crate::types::VulnFinding> = Vec::new();
-        for (candidate_index, mut finding) in register.into_iter().enumerate() {
-            match upheld.iter().find(|j| j.candidate == candidate_index) {
-                Some(j) => {
-                    finding.confidence = j.confidence.clone();
-                    kept.push(finding);
-                }
-                None => {
-                    // Not upheld — either explicitly rejected or the gate
-                    // refused it.
-                    if !rejected.iter().any(|r| r.candidate == candidate_index) {
-                        let (confidence, stands, reason) = adj::deterministic_verdict(&finding);
-                        if stands {
-                            let attributed = self.specialist_for(&finding);
-                            upheld.push(adj::Judgement {
-                                finding: finding.title.clone(),
-                                candidate: candidate_index,
-                                confidence: confidence.clone(),
-                                upheld: true,
-                                rationale: reason,
-                                evidence: vec![],
-                                attributed_to: attributed,
-                                decided_by: adj::ENGINE_GATE.to_string(),
-                            });
-                            finding.confidence = confidence;
-                            kept.push(finding);
-                            continue;
-                        }
-                        rejected.push(adj::RejectedFinding {
-                            title: finding.title.clone(),
-                            candidate: candidate_index,
-                            severity: finding.severity.clone(),
-                            original_confidence: finding.confidence.clone(),
-                            reason,
-                            prosecution: String::new(),
-                            defence: String::new(),
-                            attributed_to: self.specialist_for(&finding),
-                        });
-                    }
-                }
-            }
-        }
-        self.vulns = kept;
+        // The sub-agent ledger is cloned out of the agent because the
+        // exchange is asynchronous and borrows the attribution through a
+        // closure: a `&mut self` cannot be handed to it.
+        let subagents = self.subagents.clone();
+        let attribution = move |finding: &crate::types::VulnFinding| {
+            specialist_for_in(&subagents, finding)
+        };
+        let log = |msg: &str| self.shared.log(msg);
 
-        let summary = format!(
-            "{} finding(s) upheld, {} rejected",
-            upheld.len(),
-            rejected.len()
-        );
-        self.shared.log(format!("⚖️  Adjudication: {}", summary));
+        let outcome = adj::run_exchange(&self.client, true, &self.vulns, &attribution, &log).await;
 
-        self.adjudication = Some(crate::adjudication::Adjudication {
-            upheld,
-            rejected: rejected.clone(),
-            summary,
-            judged_by: if judged_by_model {
-                "model judge (prosecutor/defender/judge), with the engine's evidence gate as \
-                 the fallback authority"
-                    .to_string()
-            } else {
-                "the engine's deterministic evidence gate (no usable model judgement)"
-                    .to_string()
-            },
-        });
-        self.rejected_findings = rejected;
+        self.vulns = outcome.register;
+        self.adjudication = Some(outcome.adjudication);
+        self.rejected_findings = outcome.rejected;
     }
 
-    /// Ask one adjudication role for its argument.
-    ///
-    /// The role's reply is text from the model, not trusted content — but
-    /// it is also not *target* content, so it is not framed as untrusted
-    /// output. The **finding** inside the case file is the target-derived
-    /// text, and that is already framed.
-    ///
-    /// The exchange is charged to the ledger the caller passes in, not to
-    /// the main loop's ledger: the adjudication owns its budget so the
-    /// closing exchange cannot be starved by the assessment that preceded
-    /// it.
-    async fn ask_role(
-        &mut self,
-        system: &str,
-        user: &str,
-        finding: &crate::types::VulnFinding,
-        budget: &mut BudgetLedger,
-    ) -> Option<String> {
-        let outcome = self
-            .client
-            .chat_tracked(
-                system,
-                user,
-                SUBAGENT_TEMPERATURE,
-                SUBAGENT_MAX_TOKENS,
-                budget,
-            )
-            .await
-            .ok()?;
-        if !outcome.has_content() {
-            return None;
-        }
-        let _ = finding;
-        Some(outcome.text)
-    }
 
     async fn build_results(&self) -> Result<ReconResults> {
         let duration = (chrono::Local::now().timestamp() - self.state.started_at_ts) as u64;
@@ -3828,6 +4249,8 @@ impl RecursiveAgent {
             hypotheses: Vec::new(),
             ad: self.ad_res.clone(),
             privesc: self.privesc_res.clone(),
+            service_probes: self.probe_res.clone(),
+            nse: self.nse_res.clone(),
             // The coverage ledger, scope-enforcement evidence and egress
             // counters all live on the red-team results and are carried
             // into the run-level results from there.
@@ -3841,6 +4264,12 @@ impl RecursiveAgent {
             subagents: self.subagents.clone(),
             adjudication: self.adjudication.clone(),
             rejected_findings: self.rejected_findings.clone(),
+            // The engine's own gap list and the terminal reason. Both are
+            // what make the report honest about *why* the engagement
+            // stopped: a budget-truncated run must not read like a
+            // completed one.
+            coverage_gaps: self.state.coverage_gaps.clone(),
+            completion_reason: self.state.completion_reason.clone(),
         };
 
         // Attack hypothesis engine (doctrine §27.3 / §27.4). The hypotheses

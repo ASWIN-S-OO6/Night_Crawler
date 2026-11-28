@@ -14,6 +14,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How many observed surfaces the native protocol probes may touch in
+/// the fixed-phase pipeline.
+///
+/// The probes are one bounded read-only exchange per service, so the
+/// cost per surface is small — but an unbounded sweep of a host that
+/// presents forty ports would still be a long conversation with a
+/// target the operator did not ask us to interrogate forty times. The
+/// agent path has its own per-surface budget; this is the pipeline's
+/// equivalent.
+const PROBE_SURFACE_BUDGET: usize = 12;
+
 /// Fully autonomous scan options. Everything here is a *hint*; the AI
 /// decides the actual strategy at each phase when connected.
 #[derive(Clone)]
@@ -706,6 +717,140 @@ async fn run_scan_inner(
     );
 
     // ------------------------------------------------------------------
+    // Phase 6a: Observed-surface probes and NSE script families
+    // ------------------------------------------------------------------
+    //
+    // The fixed-phase pipeline is the operator's opt-out from the OODA
+    // agent, but it must not be a *narrower* assessment. The agent
+    // reaches every observed service through the surface model; this
+    // phase gives the pipeline the same reach.
+    //
+    // Two mechanisms, both read-only:
+    //
+    // * the **native protocol probes** speak the service's own protocol
+    //   in Rust — no external binary, no shell-out, one bounded
+    //   exchange per service;
+    // * the **NSE families** let nmap's own script database decide
+    //   which checks apply to the surface, after the engine's safety
+    //   deny-list has removed the intrusive, exploit, dos, broadcast
+    //   and auth (brute-force) categories.
+    //
+    // Both are bounded per surface, and both promote what they
+    // establish into the same findings register the rest of the
+    // pipeline writes to.
+    let mut service_probes: Option<ServiceProbeResults> = None;
+    let mut nse_results: Option<crate::modules::nse::NseRunResults> = None;
+    {
+        let surfaces = crate::surface::build_surfaces(&target.input, &port_results);
+        if surfaces.is_empty() {
+            shared.skipped("Surface Probes", "no service was fingerprinted");
+            shared.skipped("NSE Script Families", "no service was fingerprinted");
+        } else {
+            // ---- native protocol probes ------------------------------
+            shared.running("Surface Probes");
+            let mut probe_results = ServiceProbeResults::default();
+            let mut probe_count = 0usize;
+            for surface in &surfaces {
+                let Some(mode) = surface.class.probe_mode() else {
+                    continue;
+                };
+                if probe_count >= PROBE_SURFACE_BUDGET {
+                    break;
+                }
+                probe_count += 1;
+                let probe = modules::service_probe::probe(ip, surface.port, surface.class, mode).await;
+                for w in &probe.weaknesses {
+                    shared.finding(
+                        Severity::from_label(&w.severity),
+                        "probe",
+                        &format!("{} — {}", w.title, surface.host),
+                    );
+                }
+                probe_results.probes.push(probe);
+            }
+            if !probe_results
+                .tools_available
+                .iter()
+                .any(|t| t == "native-rust-protocol-probe")
+            {
+                probe_results
+                    .tools_available
+                    .push("native-rust-protocol-probe".into());
+            }
+            for f in probe_results.to_vuln_findings() {
+                if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                    continue;
+                }
+                vulns.push(f);
+            }
+            shared.done(
+                "Surface Probes",
+                &format!("{} service(s) probed natively", probe_results.probes.len()),
+            );
+            service_probes = Some(probe_results);
+
+            // ---- NSE script families ---------------------------------
+            shared.running("NSE Script Families");
+            if !modules::nse::nse_available() {
+                shared.skipped("NSE Script Families", "nmap is not installed");
+            } else {
+                let mut nse = crate::modules::nse::NseRunResults::default();
+                nse.tools_available
+                    .push(format!("nmap-nse ({})", modules::nse::nmap_version()));
+                let mut runs = 0usize;
+                for surface in &surfaces {
+                    if runs >= crate::modules::nse::NseBudget::default().max_surfaces {
+                        break;
+                    }
+                    let Some(category) =
+                        crate::modules::nse::NseCategory::for_class(surface.class)
+                    else {
+                        continue;
+                    };
+                    runs += 1;
+                    let req = crate::modules::nse::NseRequest {
+                        ip,
+                        host: target.input.clone(),
+                        port: surface.port,
+                        proto: surface.proto.clone(),
+                        category,
+                        budget: crate::modules::nse::NseBudget::default(),
+                    };
+                    let run = crate::modules::nse::run_nse(&req).await;
+                    let one = crate::modules::nse::NseRunResults {
+                        runs: vec![run.clone()],
+                        ..Default::default()
+                    };
+                    for f in one.to_vuln_findings() {
+                        if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                            continue;
+                        }
+                        shared.finding(f.severity.clone(), "nse", &f.title);
+                        vulns.push(f);
+                    }
+                    nse.runs.push(run);
+                }
+                if !nse.runs.is_empty() {
+                    shared.done(
+                        "NSE Script Families",
+                        &format!(
+                            "{} surface(s) scripted, {} script(s) refused by the safety policy",
+                            nse.runs.len(),
+                            nse.runs.iter().map(|r| r.scripts_denied.len()).sum::<usize>()
+                        ),
+                    );
+                } else {
+                    shared.done(
+                        "NSE Script Families",
+                        "no script family applies to the observed surfaces",
+                    );
+                }
+                nse_results = Some(nse);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Phase 6b: CVE mapping — NVD (the engine OpenVAS/Greenbone matches
     // against) + Google CSE exploit references
     // ------------------------------------------------------------------
@@ -984,6 +1129,8 @@ async fn run_scan_inner(
                 hypotheses: Vec::new(),
                 ad: None,
                 privesc: None,
+                service_probes: service_probes.clone(),
+                nse: nse_results.clone(),
                 coverage: Vec::new(),
                 scope_denials: Vec::new(),
                 egress_profile: String::new(),
@@ -992,6 +1139,8 @@ async fn run_scan_inner(
                 subagents: Vec::new(),
                 adjudication: None,
                 rejected_findings: Vec::new(),
+                coverage_gaps: Vec::new(),
+                completion_reason: String::new(),
             });
             let decision =
                 tokio::time::timeout(Duration::from_secs(300), agent::plan_modules(client, &snap)).await;
@@ -1855,7 +2004,7 @@ async fn run_scan_inner(
                 &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
                 &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, g.data(),
                 ai_plan.clone(), final_decisions.clone(), pivots.clone(),
-                &[], &[], &[], &ad_res, &privesc_res);
+                &[], &[], &[], &ad_res, &privesc_res, &service_probes, &nse_results);
             let mut snap = evidence_snapshot(&inter);
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert(
@@ -2005,7 +2154,7 @@ async fn run_scan_inner(
                                 &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
                                 &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, g.data(),
                                 ai_plan.clone(), final_decisions.clone(), pivots.clone(),
-                                &[], &[], &[], &ad_res, &privesc_res),
+                                &[], &[], &[], &ad_res, &privesc_res, &service_probes, &nse_results),
                             &working_domain,
                         );
                         let valid: Vec<String> = domains
@@ -2176,6 +2325,49 @@ async fn run_scan_inner(
     }
 
     // ------------------------------------------------------------------
+    // Phase 20a: Finding adjudication (doctrine §13.5)
+    //
+    // The fixed-phase pipeline is not a narrower assessment than the
+    // OODA agent, and the adversarial gate is a precondition for
+    // *reporting* a finding. A pipeline whose findings were never
+    // argued down produced a report that claimed more than the
+    // evidence supported — so both execution paths run the same
+    // exchange, and the report says which authority decided each
+    // candidate.
+    //
+    // The exchange never fails. With no provider, with the operator's
+    // AI turned off, with an exhausted budget or with a malformed
+    // reply, the engine's deterministic gate decides and the verdict
+    // records which authority did it.
+    //
+    // It runs **here** — after the register is de-duplicated and before
+    // the attack paths are built — because every downstream consumer
+    // reads the register. An attack path for a finding the judge threw
+    // out would put a rejected vulnerability back into the report
+    // through the side door.
+    // ------------------------------------------------------------------
+    let mut adjudication: Option<crate::adjudication::Adjudication> = None;
+    let mut rejected_findings: Vec<crate::adjudication::RejectedFinding> = Vec::new();
+    if !vulns.is_empty() {
+        // A client is always needed — the exchange falls back to the
+        // engine's evidence gate when the provider is absent, and it
+        // says so in the report.
+        let fallback = NvClient::new("", "", "");
+        let client = nv.as_ref().unwrap_or(&fallback);
+        // The fixed-phase pipeline has no specialist sub-agents, so
+        // nothing is attributed to one.
+        let attribution = |_f: &crate::types::VulnFinding| None::<String>;
+        let shared_log = shared.clone();
+        let log = move |msg: &str| shared_log.log(msg);
+        let outcome =
+            crate::adjudication::run_exchange(client, opts.enable_ai, &vulns, &attribution, &log)
+                .await;
+        vulns = outcome.register;
+        adjudication = Some(outcome.adjudication);
+        rejected_findings = outcome.rejected;
+    }
+
+    // ------------------------------------------------------------------
     // Phase 20 (NEW): Attack Path Generation
     // ------------------------------------------------------------------
     let mut attack_paths: Vec<AttackPath> = Vec::new();
@@ -2257,6 +2449,50 @@ async fn run_scan_inner(
         shared.done("Attack Path Generation", &format!("{} paths", attack_paths.len()));
     }
 
+    // ------------------------------------------------------------------
+    // Every defensible finding gets an existence-proof chain.
+    //
+    // The AI's paths are **kept**, not replaced: they are usually
+    // richer than the deterministic ones. A chain is synthesised only
+    // for the findings no existing chain covers — so a model that
+    // returned three chains for a register of eleven findings does not
+    // silently delete the other eight.
+    //
+    // `ensure_finding_chains` is the single authority for this rule; the
+    // live agent calls the same function, so the two execution modes
+    // cannot disagree about which findings have a chain.
+    //
+    // This is the fix for the empty attack-path section: a live
+    // engagement with four Critical findings produced zero paths,
+    // because the planner never chose the attack-path action and the
+    // report faithfully rendered nothing.
+    {
+        let mut defensible: Vec<crate::types::VulnFinding> = vulns
+            .iter()
+            .filter(|v| !crate::report_view::is_hardening_finding(v))
+            .cloned()
+            .collect();
+        // Severity order first, so the cap keeps the chains that matter.
+        defensible.sort_by_key(|v| v.remediation_priority.unwrap_or(u8::MAX));
+        let before = attack_paths.len();
+        let added = crate::agent::ensure_finding_chains(
+            &mut attack_paths,
+            &defensible,
+            &target,
+            &port_results,
+        );
+        if added > 0 {
+            shared.log(format!(
+                "existence-proof chains: {} finding(s) had no chain; {}/{} were \
+                 generated from the register",
+                added,
+                added,
+                defensible.len()
+            ));
+        }
+        let _ = before;
+    }
+
     // Exploitation recommendations are a doctrine deliverable too — derive
     // them from the collected evidence and the generated attack paths.
     let exploitation_recommendations = crate::agent::deterministic_exploitation_recs(
@@ -2277,11 +2513,30 @@ async fn run_scan_inner(
         &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, graph.clone(),
         ai_plan.clone(), final_decisions, pivots,
         &api_discovery_results.as_ref().map(|r| r.endpoints.clone()).unwrap_or_default(), &attack_paths, &exploitation_recommendations,
-        &ad_res, &privesc_res);
+        &ad_res, &privesc_res, &service_probes, &nse_results);
     results.graph = graph;
     results.attack_paths = attack_paths;
     results.exploitation_recommendations = exploitation_recommendations;
     results.redteam = redteam_results.clone();
+
+    // The red-team suite is the source of the engagement's coverage
+    // ledger and its egress accounting, but the report and the
+    // persistent assessment state read those from the **top level** of
+    // the results bundle.
+    //
+    // The fixed-phase path used to leave the top level empty while the
+    // suite held both, so the report rendered an empty egress table and
+    // no coverage ledger was written — for an engagement that had
+    // actually recorded 21 requests and 19 coverage entries. The OODA
+    // path has always mirrored these up; this makes the two paths
+    // agree.
+    results.coverage = redteam_results.coverage.clone();
+    results.scope_denials = redteam_results.scope_denials.clone();
+    results.egress_profile = redteam_results.egress_profile.clone();
+    results.egress_hosts = redteam_results.egress_hosts.clone();
+
+    results.adjudication = adjudication;
+    results.rejected_findings = rejected_findings;
 
     // ------------------------------------------------------------------
     // Phase 21: NightCrawler analysis & report (doctrine §9 format)
@@ -2601,6 +2856,8 @@ fn assemble_results(    cve_refs: &[DorkResult],
     exploitation_recommendations: &[ExploitationRecommendation],
     ad: &Option<AdResults>,
     privesc: &Option<PrivEscResults>,
+    service_probes: &Option<ServiceProbeResults>,
+    nse: &Option<crate::modules::nse::NseRunResults>,
 ) -> ReconResults {
     let cve_refs = cve_refs.to_vec();
     let cves = cves.to_vec();
@@ -2663,6 +2920,8 @@ fn assemble_results(    cve_refs: &[DorkResult],
         hypotheses: Vec::new(),
         ad: ad.clone(),
         privesc: privesc.clone(),
+        service_probes: service_probes.clone(),
+        nse: nse.clone(),
         coverage: Vec::new(),
         scope_denials: Vec::new(),
         egress_profile: String::new(),
@@ -2671,6 +2930,11 @@ fn assemble_results(    cve_refs: &[DorkResult],
         subagents: Vec::new(),
         adjudication: None,
         rejected_findings: Vec::new(),
+        // The fixed-phase pipeline has no OODA loop, so it has no agent
+        // gap list and no terminal decision to report. The fields stay
+        // empty rather than absent so the renderer can rely on them.
+        coverage_gaps: Vec::new(),
+        completion_reason: String::new(),
     }
 }
 

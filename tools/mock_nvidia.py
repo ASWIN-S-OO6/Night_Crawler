@@ -436,7 +436,14 @@ def parse_gap_actions(prompt):
         match = _SUGGESTED_ACTIONS_RE.search(body)
         if not match:
             continue
-        actions = re.findall(r'"([a-z0-9_]+)"', match.group("body"))
+        # The action names are not all bare identifiers. The observed-surface
+        # primitives are namespaced (`surface_probe:redis`, `nse_scan:smb`),
+        # so the pattern has to accept the same character set the planner
+        # vocabulary does — otherwise the mock silently cannot select the
+        # primitives the engine just asked for.
+        actions = re.findall(
+            r'"([A-Za-z0-9_][A-Za-z0-9_:\-\.]*)"', match.group("body")
+        )
         if not actions:
             continue
         severity = "medium"
@@ -520,12 +527,28 @@ def next_action(prompt=""):
     # that primitive: it is the specific work the engine asked for, and
     # choosing anything else would leave the gap open and trigger another
     # rejection.
-    if rejected:
+    #
+    # `MOCK_GAP_FIRST` makes this the default even on an unrejected round.
+    # Doctrine §7 says to *address the specific identified gap* and never
+    # to run a generic "scan everything" — so a model that picks the
+    # primitive the engine named is the doctrine-faithful behaviour, and
+    # the rotation is the artificial one. The knob exists so a live proof
+    # can exercise the gap-directed path without changing what the
+    # harness's other scenarios do.
+    prefer_gap = rejected or os.environ.get("MOCK_GAP_FIRST", "").strip().lower() in (
+        "1", "on", "yes", "true",
+    )
+    if prefer_gap:
         for action in parse_gap_actions(prompt):
+            # `finish` never closes a gap — it is the *absence* of gaps that
+            # makes it legitimate. Offering it as a gap-closer would be the
+            # engine asking for the one action that cannot answer it.
+            if action == "finish":
+                continue
             if action in available and action not in completed and action not in deferred:
                 return action, (
-                    "The previous direction was rejected; close the open coverage "
-                    "gap with '%s'." % action
+                    "The engine named an open coverage gap and the primitive that closes it; "
+                    "that is '%s'." % action
                 )
 
     # Pick the first rotation entry the engine can actually run and has

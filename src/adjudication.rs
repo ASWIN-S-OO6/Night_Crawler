@@ -605,6 +605,446 @@ pub fn severity_is_at_least(sev: &Severity, min: Severity) -> bool {
     sev.rank() <= min.rank()
 }
 
+// ---------------------------------------------------------------------------
+// The exchange
+// ---------------------------------------------------------------------------
+
+/// How many candidates the model exchange can argue.
+///
+/// Twenty candidates is three turns each (prosecutor, defender, judge).
+/// Beyond that the tail is decided by the engine's evidence gate, and the
+/// report says so.
+pub const MAX_CANDIDATES: usize = 20;
+
+/// How close to the end of the ledger the exchange stops opening new
+/// candidates.
+///
+/// The margin exists so the last candidate inside the allowance is not
+/// stranded: the check runs *before* each candidate, so a candidate that
+/// would start inside the last three turns would find its judge turn
+/// cut off.
+pub const BUDGET_MARGIN: usize = 6;
+
+/// The adjudication's **own** turn budget.
+///
+/// The closing exchange used to draw from the main loop's ledger. That was
+/// wrong in a specific and predictable way: the engagements that produced
+/// the most findings were exactly the ones whose adjudication got
+/// truncated, because the main loop had already spent the turns that the
+/// closing ceremony needed. The gate degraded to its deterministic fallback
+/// on precisely the runs that needed it most.
+///
+/// Doctrine §13.5 makes the adversarial gate a precondition for *reporting*
+/// a finding. It therefore gets its own ledger: the main loop cannot spend
+/// it, and it cannot leave a finding unargued.
+///
+/// The cap is twenty candidates' worth of exchanges (three turns each)
+/// plus the wrap-up margin, so the last candidate in the allowance is not
+/// stranded by the margin check.
+pub const MAX_TURNS: usize = MAX_CANDIDATES * 3 + BUDGET_MARGIN;
+
+/// The adjudication's prompt-token cap.
+pub const MAX_PROMPT_TOKENS: u64 = 400_000;
+
+/// The adjudication's completion-token cap.
+pub const MAX_COMPLETION_TOKENS: u64 = 120_000;
+
+/// The temperature the three roles argue at.
+const ROLE_TEMPERATURE: f32 = 0.3;
+
+/// The per-role completion cap.
+const ROLE_MAX_TOKENS: u32 = 1024;
+
+/// The outcome of the adjudication exchange.
+pub struct AdjudicationOutcome {
+    /// The surviving register, with each finding's confidence adjusted.
+    pub register: Vec<VulnFinding>,
+    /// The verdicts.
+    pub adjudication: Adjudication,
+    /// The candidates that did not survive — kept, not deleted.
+    pub rejected: Vec<RejectedFinding>,
+}
+
+/// How a finding is attributed to the specialist that established it.
+///
+/// The OODA path can attribute a finding to a sub-agent that established
+/// it; the fixed-phase pipeline has no sub-agents, so it always returns
+/// `None`.
+///
+/// The `Sync` bound is not cosmetic: the exchange is awaited inside a
+/// `tokio::spawn`ed task in the TUI, so every value that lives across an
+/// await has to be `Send`. A bare trait object is not.
+pub type Attribution<'a> = &'a (dyn Fn(&VulnFinding) -> Option<String> + Sync);
+
+/// Run the prosecutor → defender → judge exchange over a register.
+///
+/// **Both** execution paths run this. The fixed-phase pipeline is not a
+/// narrower assessment than the OODA agent, and a gate that only ran on
+/// one of them would leave every finding the other path produced
+/// unargued — which is the exact defect doctrine §13.5 exists to prevent.
+///
+/// The exchange never fails. With no provider, with the operator's AI
+/// turned off, with an exhausted budget or with a malformed reply, the
+/// engine's deterministic gate decides and the verdict records which
+/// authority did it.
+///
+/// `model_enabled` says whether the operator allowed the model to be
+/// consulted for this engagement at all. It is separate from
+/// `client.is_configured()` because "no provider configured" and "the
+/// operator turned the model off" are different facts, and the report
+/// must not conflate them.
+pub async fn run_exchange(
+    client: &crate::ai::NvClient,
+    model_enabled: bool,
+    candidates: &[VulnFinding],
+    attribution: Attribution<'_>,
+    log: &(dyn Fn(&str) + Sync),
+) -> AdjudicationOutcome {
+    let mut upheld: Vec<Judgement> = Vec::new();
+    let mut rejected: Vec<RejectedFinding> = Vec::new();
+    let mut judged_by_model = false;
+
+    if candidates.is_empty() {
+        log("⚖️  Adjudication: no candidate findings — nothing to adjudicate");
+        return AdjudicationOutcome {
+            register: Vec::new(),
+            adjudication: Adjudication {
+                upheld: Vec::new(),
+                rejected: Vec::new(),
+                summary: "0 finding(s) upheld, 0 rejected".to_string(),
+                judged_by:
+                    "the engine's deterministic evidence gate (no usable model judgement)".to_string(),
+            },
+            rejected: Vec::new(),
+        };
+    }
+
+    log(&format!(
+        "⚖️  Adjudication: reviewing {} candidate finding(s) (prosecutor → defender → judge)",
+        candidates.len()
+    ));
+
+    // The adjudication has its own ledger. The main loop cannot spend it,
+    // so the closing exchange is not truncated by an assessment that
+    // happened to find a lot.
+    let mut budget = crate::ai::BudgetLedger::new(
+        MAX_TURNS,
+        MAX_PROMPT_TOKENS,
+        MAX_COMPLETION_TOKENS,
+    );
+
+    // Adjudicate the most severe candidates first.
+    //
+    // If the budget does run out, the candidates that fall to the
+    // deterministic gate should be the *least* severe ones — the
+    // operator's money and the model's attention go to the findings that
+    // matter most. The candidate's **register index** travels with it,
+    // because the index — not the title — is the identity the verdict is
+    // filed under.
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by_key(|&i| (candidates[i].severity.rank(), i));
+
+    for candidate_index in order {
+        let finding = &candidates[candidate_index];
+        let nonce = crate::doctrine::untrusted_nonce();
+        let case = case_file(&nonce, finding);
+
+        // The model exchange is budgeted.
+        //
+        // Three turns per candidate is a lot of a sixty-turn ledger, so
+        // once the budget enters its wrap-up margin the exchange stops
+        // and the engine's deterministic gate decides the remaining
+        // candidates on its own. Every candidate still gets a verdict —
+        // none is left unreviewed — but the report says which authority
+        // decided it.
+        let model_available =
+            model_enabled && client.is_configured() && !budget.should_wrap_up(BUDGET_MARGIN);
+        let unavailable_reason = if !model_enabled {
+            "the operator turned the model off for this engagement"
+        } else if !client.is_configured() {
+            "no NVIDIA provider was configured for this engagement"
+        } else {
+            "the adjudication's model budget was spent"
+        };
+        if !model_available {
+            // Say *why* the model is not deciding. "Budget exhausted",
+            // "no provider configured" and "the operator turned the model
+            // off" are different facts about the engagement, and the
+            // report's "Decided by" column depends on the operator being
+            // able to tell them apart.
+            if model_enabled && client.is_configured() {
+                log(
+                    "⚖️  Adjudication: model budget exhausted — the remaining candidates are \
+                     decided by the engine's evidence gate",
+                );
+            } else if model_enabled {
+                log(
+                    "⚖️  Adjudication: no NVIDIA provider is configured — every candidate is \
+                     decided by the engine's evidence gate",
+                );
+            } else {
+                log(
+                    "⚖️  Adjudication: the operator turned the model off — every candidate is \
+                     decided by the engine's evidence gate",
+                );
+            }
+        }
+
+        // ---- Prosecutor ------------------------------------------------
+        let prosecution = if !model_available {
+            Argument {
+                role: "prosecutor".into(),
+                position: format!(
+                    "{}; the engine's evidence gate decides",
+                    unavailable_reason
+                ),
+                evidence: vec![],
+                verdict: "UNCERTAIN".into(),
+            }
+        } else {
+            ask_role(
+                client,
+                &prosecutor_system_prompt(),
+                &format!(
+                    "{}\n\nMake the case that this candidate IS a vulnerability.",
+                    case
+                ),
+                &mut budget,
+            )
+            .await
+            .and_then(|text| parse_argument("prosecutor", &text))
+            .unwrap_or_else(|| Argument {
+                role: "prosecutor".into(),
+                position: "the prosecutor produced no usable argument, so the engine's \
+                           evidence gate decides"
+                    .into(),
+                evidence: vec![],
+                verdict: "UNCERTAIN".into(),
+            })
+        };
+
+        // ---- Defender --------------------------------------------------
+        let defence = if !model_available {
+            Argument {
+                role: "defender".into(),
+                position: format!(
+                    "{}; the engine's evidence gate decides",
+                    unavailable_reason
+                ),
+                evidence: vec![],
+                verdict: "UNCERTAIN".into(),
+            }
+        } else {
+            ask_role(
+                client,
+                &defender_system_prompt(),
+                &format!("{}\n\nMake the case that this candidate is NOT a vulnerability.", case),
+                &mut budget,
+            )
+            .await
+            .and_then(|text| parse_argument("defender", &text))
+            .unwrap_or_else(|| Argument {
+                role: "defender".into(),
+                position: "the defender produced no usable argument, so the engine's \
+                           evidence gate decides"
+                    .into(),
+                evidence: vec![],
+                verdict: "UNCERTAIN".into(),
+            })
+        };
+
+        // ---- Judge -----------------------------------------------------
+        let judgement = if !model_available {
+            None
+        } else {
+            ask_role(
+                client,
+                &judge_system_prompt(),
+                &format!(
+                    "{}\n\nPROSECUTION:\n{}\n\nDEFENCE:\n{}\n\nDecide.",
+                    case, prosecution.position, defence.position
+                ),
+                &mut budget,
+            )
+            .await
+            .and_then(|text| parse_judgement(finding, &text))
+        };
+
+        // Which specialist established this finding, if any.
+        let attributed_to = attribution(finding);
+
+        match judgement {
+            Some(mut j) => {
+                j.attributed_to = attributed_to.clone();
+                match apply_judgement(
+                    finding,
+                    &j,
+                    &prosecution,
+                    &defence,
+                    attributed_to.clone(),
+                ) {
+                    Ok((confidence, _, rationale, decider)) => {
+                        judged_by_model = true;
+                        upheld.push(Judgement {
+                            finding: finding.title.clone(),
+                            candidate: candidate_index,
+                            confidence,
+                            upheld: true,
+                            rationale,
+                            evidence: j.evidence.clone(),
+                            attributed_to,
+                            // The decider is the *effective* authority:
+                            // the model's verdict only wins when its
+                            // citations hold. When the engine's evidence
+                            // gate took the verdict back, the record says
+                            // so — otherwise the report would credit the
+                            // model with a decision it did not make.
+                            decided_by: decider.to_string(),
+                        });
+                    }
+                    Err(mut rejected_finding) => {
+                        judged_by_model = true;
+                        rejected_finding.candidate = candidate_index;
+                        rejected.push(rejected_finding);
+                    }
+                }
+            }
+            None => {
+                // No usable judgement: the deterministic evidence gate
+                // decides. A missing model must never mean "everything
+                // passes".
+                let (confidence, stands, reason) = deterministic_verdict(finding);
+                if stands {
+                    upheld.push(Judgement {
+                        finding: finding.title.clone(),
+                        candidate: candidate_index,
+                        confidence,
+                        upheld: true,
+                        rationale: reason,
+                        evidence: vec![],
+                        attributed_to,
+                        decided_by: ENGINE_GATE.to_string(),
+                    });
+                } else {
+                    rejected.push(RejectedFinding {
+                        title: finding.title.clone(),
+                        candidate: candidate_index,
+                        severity: finding.severity.clone(),
+                        original_confidence: finding.confidence.clone(),
+                        reason,
+                        prosecution: prosecution.position.clone(),
+                        defence: defence.position.clone(),
+                        attributed_to,
+                    });
+                }
+            }
+        }
+    }
+
+    // Apply the judge's verdicts to the register: a rejected finding
+    // leaves the vulnerability register and joins the rejected list (kept,
+    // not deleted — the operator is entitled to see what was claimed and
+    // why it did not survive).
+    //
+    // The match is by **candidate index**, not by title. Two probes can
+    // legitimately produce findings with the same title, and matching on
+    // the title handed one finding's confidence to the other — the report
+    // then claimed a ruling the judge never made.
+    let mut kept: Vec<VulnFinding> = Vec::new();
+    for (candidate_index, mut finding) in candidates.iter().cloned().enumerate() {
+        match upheld.iter().find(|j| j.candidate == candidate_index) {
+            Some(j) => {
+                finding.confidence = j.confidence.clone();
+                kept.push(finding);
+            }
+            None => {
+                // Not upheld — either explicitly rejected or the gate
+                // refused it.
+                if !rejected.iter().any(|r| r.candidate == candidate_index) {
+                    let (confidence, stands, reason) = deterministic_verdict(&finding);
+                    if stands {
+                        let attributed = attribution(&finding);
+                        upheld.push(Judgement {
+                            finding: finding.title.clone(),
+                            candidate: candidate_index,
+                            confidence: confidence.clone(),
+                            upheld: true,
+                            rationale: reason,
+                            evidence: vec![],
+                            attributed_to: attributed,
+                            decided_by: ENGINE_GATE.to_string(),
+                        });
+                        finding.confidence = confidence;
+                        kept.push(finding);
+                        continue;
+                    }
+                    rejected.push(RejectedFinding {
+                        title: finding.title.clone(),
+                        candidate: candidate_index,
+                        severity: finding.severity.clone(),
+                        original_confidence: finding.confidence.clone(),
+                        reason,
+                        prosecution: String::new(),
+                        defence: String::new(),
+                        attributed_to: attribution(&finding),
+                    });
+                }
+            }
+        }
+    }
+
+    let summary = format!(
+        "{} finding(s) upheld, {} rejected",
+        upheld.len(),
+        rejected.len()
+    );
+    log(&format!("⚖️  Adjudication: {}", summary));
+
+    AdjudicationOutcome {
+        register: kept,
+        adjudication: Adjudication {
+            upheld,
+            rejected: rejected.clone(),
+            summary,
+            judged_by: if judged_by_model {
+                "model judge (prosecutor/defender/judge), with the engine's evidence gate as \
+                 the fallback authority"
+                    .to_string()
+            } else {
+                "the engine's deterministic evidence gate (no usable model judgement)".to_string()
+            },
+        },
+        rejected,
+    }
+}
+
+/// Ask one adjudication role for its argument.
+///
+/// The role's reply is text from the model, not trusted content — but it
+/// is also not *target* content, so it is not framed as untrusted output.
+/// The **finding** inside the case file is the target-derived text, and
+/// that is already framed.
+async fn ask_role(
+    client: &crate::ai::NvClient,
+    system: &str,
+    user: &str,
+    budget: &mut crate::ai::BudgetLedger,
+) -> Option<String> {
+    // No provider — there is no role for the model to play. The
+    // adjudication's engine gate decides instead, and says so.
+    if !client.is_configured() {
+        return None;
+    }
+    let outcome = client
+        .chat_tracked(system, user, ROLE_TEMPERATURE, ROLE_MAX_TOKENS, budget)
+        .await
+        .ok()?;
+    if !outcome.has_content() {
+        return None;
+    }
+    Some(outcome.text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -748,6 +748,182 @@ pub(crate) fn normalise_step_kind(kind: &str) -> String {
 ///   comparison against a baseline;
 /// - `corroborate` — confirm the same conclusion through an independent
 ///   mechanism (doctrine §4's self-check).
+/// Build the existence-proof chain for a **single** finding.
+///
+/// This is the per-finding chain the report's *Existence-Proof Chains*
+/// section is made of. It is deliberately separated from
+/// [`deterministic_attack_paths`] because that function's Path A only
+/// covers the Critical/High findings — the ones that drive the
+/// engagement's priorities — while the report promises an operator a
+/// chain for *every* defensible finding. A Medium finding with no chain
+/// is a finding the operator cannot act on.
+///
+/// The chain proves the condition exists; it does not exploit it. Every
+/// step carries a `kind`:
+/// `expose` → `validate` → `corroborate` → verdict.
+pub fn existence_proof_chain(
+    v: &crate::types::VulnFinding,
+    target: &crate::types::TargetInfo,
+    ports: &[crate::types::PortResult],
+) -> AttackPath {
+    let ip = target
+        .ip
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| target.input.clone());
+    let open_ports: Vec<u16> = ports.iter().filter(|p| p.open).map(|p| p.port).collect();
+    let port_list = open_ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let port_arg = if port_list.is_empty() {
+        "1-65535".to_string()
+    } else {
+        port_list.clone()
+    };
+    let cve = v.cve.clone().unwrap_or_else(|| v.title.clone());
+
+    AttackPath {
+        name: format!("Prove {} is present on {}", cve, v.affected),
+        description: format!(
+            "Existence proof for the {} finding on {}. The path establishes whether the condition is real; it does not exploit it.",
+            v.title, v.affected
+        ),
+        steps: vec![
+            AttackStep {
+                order: 1,
+                title: "Establish the service is reachable".to_string(),
+                description: format!(
+                    "Confirm the affected service on {} answers on the recorded port. Reachability is the precondition for every later proof.",
+                    v.affected
+                ),
+                tool: Some("nmap".to_string()),
+                command: Some(format!("nmap -Pn -sV -p {} {}", port_arg, ip)),
+                expected_result:
+                    "The service answers and its banner matches the version the finding names."
+                        .to_string(),
+                evidence: vec![v.evidence.clone()],
+                kind: "expose".to_string(),
+                severity: v.severity.clone(),
+            },
+            AttackStep {
+                order: 2,
+                title: "Reproduce the vulnerable behaviour against a baseline".to_string(),
+                description: format!(
+                    "Send one benign, read-only request and compare its response with the unmodified baseline request. A difference attributable to the {} condition establishes existence; no difference means the finding is NOT reproduced.",
+                    cve
+                ),
+                tool: Some("curl".to_string()),
+                command: Some(format!(
+                    "curl -sS -D - -o /dev/null '{}'   # then repeat with the affected parameter/vector and diff the two responses",
+                    v.affected
+                )),
+                expected_result:
+                    "A measured response difference tied to the affected component — the proof that the condition exists. A clean comparison is a valid negative result."
+                        .to_string(),
+                evidence: vec![v.evidence.clone()],
+                kind: "validate".to_string(),
+                severity: v.severity.clone(),
+            },
+            AttackStep {
+                order: 3,
+                title: "Corroborate through an independent mechanism".to_string(),
+                description:
+                    "Confirm the same conclusion through a different check (a second vector, a different tool, or the vendor advisory's own detection signature). Doctrine §4: a conclusion reached only by one route is not yet a conclusion."
+                        .to_string(),
+                tool: Some("nmap".to_string()),
+                command: Some(format!(
+                    "nmap -Pn --script {} -p {} {}",
+                    cve, port_arg, ip
+                )),
+                expected_result:
+                    "The independent check agrees with the differential result; disagreement downgrades the finding to LIKELY."
+                        .to_string(),
+                evidence: vec![cve.clone()],
+                kind: "corroborate".to_string(),
+                severity: v.severity.clone(),
+            },
+            AttackStep {
+                order: 4,
+                title: "Record the verdict and the remediation".to_string(),
+                description: v.next_steps.first().cloned().unwrap_or_else(|| {
+                    "Patch or upgrade the affected component and re-verify.".to_string()
+                }),
+                tool: None,
+                command: None,
+                expected_result:
+                    "A written verdict: CONFIRMED (behaviour reproduced), LIKELY (one route only), or REFUTED (clean comparison)."
+                        .to_string(),
+                evidence: vec![],
+                kind: "corroborate".to_string(),
+                severity: v.severity.clone(),
+            },
+        ],
+        severity: v.severity.clone(),
+        confidence: v.confidence.clone(),
+        prerequisites: vec![format!("Network reachability to {}", v.affected)],
+        impact: format!(
+            "If proven real: {} via {} on {}.",
+            v.description, cve, v.affected
+        ),
+    }
+}
+
+/// True when an existing chain already covers a finding.
+///
+/// The test is deliberately generous in both directions: a chain that
+/// cites the finding's evidence, or whose own name/description names the
+/// finding, counts. The point is to avoid *duplicating* a chain the
+/// model already produced — not to second-guess whether it was the right
+/// chain.
+pub fn chain_covers_finding(path: &AttackPath, v: &crate::types::VulnFinding) -> bool {
+    let title = v.title.to_ascii_lowercase();
+    if title.is_empty() {
+        return false;
+    }
+    let hay = format!("{} {}", path.name, path.description).to_ascii_lowercase();
+    if hay.contains(&title) {
+        return true;
+    }
+    let evidence = v.evidence.to_ascii_lowercase();
+    path.steps.iter().any(|s| {
+        s.evidence.iter().any(|e| {
+            let e = e.to_ascii_lowercase();
+            e.contains(&title) || (!evidence.is_empty() && evidence.contains(&e))
+        })
+    })
+}
+
+/// Guarantee that every defensible finding has an existence-proof chain.
+///
+/// This is the **single authority** for the rule "a finding is always
+/// presented with the chain that proves it exists". Both the live agent
+/// and the fixed-phase pipeline call it, so the two can never disagree
+/// about which findings have a chain.
+///
+/// It is additive: chains the model produced are kept — they are usually
+/// richer than the deterministic ones — and a chain is synthesised only
+/// for the findings no existing chain covers.
+///
+/// Returns the number of chains that were added.
+pub fn ensure_finding_chains(
+    paths: &mut Vec<AttackPath>,
+    vulns: &[crate::types::VulnFinding],
+    target: &crate::types::TargetInfo,
+    ports: &[crate::types::PortResult],
+) -> usize {
+    let mut added = 0usize;
+    for v in vulns {
+        if paths.iter().any(|p| chain_covers_finding(p, v)) {
+            continue;
+        }
+        paths.push(existence_proof_chain(v, target, ports));
+        added += 1;
+    }
+    added
+}
+
+/// Build attack paths from raw scan evidence without the AI.
 pub fn deterministic_attack_paths(
     target: &crate::types::TargetInfo,
     ports: &[crate::types::PortResult],
@@ -768,103 +944,26 @@ pub fn deterministic_attack_paths(
         .join(",");
 
     // ---- Path A: prove a confirmed high/critical vulnerability ---------
-    if let Some(v) = vulns
+    //
+    // One chain **per** finding, not one chain for the whole register.
+    //
+    // The operator reads the report to answer "what would an attacker do
+    // with *this* finding?". A single chain that happens to name the
+    // highest-priority vulnerability answers that question for one finding
+    // and leaves the other three invisible. The chains are existence
+    // proofs, not exploitation: each one establishes that the condition is
+    // real, and says so.
+    //
+    // The cap keeps the section readable. Severity order means the cap
+    // drops the least consequential chains first.
+    const MAX_FINDING_PATHS: usize = 8;
+    let mut ranked: Vec<&crate::types::VulnFinding> = vulns
         .iter()
         .filter(|v| matches!(v.severity, Severity::Critical | Severity::High))
-        .max_by_key(|v| v.remediation_priority.unwrap_or(0))
-    {
-        let cve = v.cve.clone().unwrap_or_else(|| v.title.clone());
-        let title = format!("Prove {} is present on {}", cve, v.affected);
-        paths.push(AttackPath {
-            name: title.clone(),
-            description: format!(
-                "Existence proof for the {} finding on {}. The path establishes whether the condition is real; it does not exploit it.",
-                v.title, v.affected
-            ),
-            steps: vec![
-                AttackStep {
-                    order: 1,
-                    title: "Establish the service is reachable".to_string(),
-                    description: format!(
-                        "Confirm the affected service on {} answers on the recorded port. Reachability is the precondition for every later proof.",
-                        v.affected
-                    ),
-                    tool: Some("nmap".to_string()),
-                    command: Some(format!(
-                        "nmap -Pn -sV -p {} {}",
-                        if port_list.is_empty() { "1-65535".to_string() } else { port_list.clone() },
-                        ip
-                    )),
-                    expected_result:
-                        "The service answers and its banner matches the version the finding names."
-                            .to_string(),
-                    evidence: vec![v.evidence.clone()],
-                    kind: "expose".to_string(),
-                    severity: v.severity.clone(),
-                },
-                AttackStep {
-                    order: 2,
-                    title: "Reproduce the vulnerable behaviour against a baseline".to_string(),
-                    description: format!(
-                        "Send one benign, read-only request and compare its response with the unmodified baseline request. A difference attributable to the {} condition establishes existence; no difference means the finding is NOT reproduced.",
-                        cve
-                    ),
-                    tool: Some("curl".to_string()),
-                    command: Some(format!(
-                        "curl -sS -D - -o /dev/null '{}'   # then repeat with the affected parameter/vector and diff the two responses",
-                        v.affected
-                    )),
-                    expected_result:
-                        "A measured response difference tied to the affected component — the proof that the condition exists. A clean comparison is a valid negative result."
-                            .to_string(),
-                    evidence: vec![v.evidence.clone()],
-                    kind: "validate".to_string(),
-                    severity: v.severity.clone(),
-                },
-                AttackStep {
-                    order: 3,
-                    title: "Corroborate through an independent mechanism".to_string(),
-                    description:
-                        "Confirm the same conclusion through a different check (a second vector, a different tool, or the vendor advisory's own detection signature). Doctrine §4: a conclusion reached only by one route is not yet a conclusion."
-                            .to_string(),
-                    tool: Some("nmap".to_string()),
-                    command: Some(format!(
-                        "nmap -Pn --script {} -p {} {}",
-                        cve,
-                        if port_list.is_empty() { "1-65535".to_string() } else { port_list.clone() },
-                        ip
-                    )),
-                    expected_result:
-                        "The independent check agrees with the differential result; disagreement downgrades the finding to LIKELY."
-                            .to_string(),
-                    evidence: vec![cve.clone()],
-                    kind: "corroborate".to_string(),
-                    severity: v.severity.clone(),
-                },
-                AttackStep {
-                    order: 4,
-                    title: "Record the verdict and the remediation".to_string(),
-                    description: v.next_steps.first().cloned().unwrap_or_else(|| {
-                        "Patch or upgrade the affected component and re-verify.".to_string()
-                    }),
-                    tool: None,
-                    command: None,
-                    expected_result:
-                        "A written verdict: CONFIRMED (behaviour reproduced), LIKELY (one route only), or REFUTED (clean comparison)."
-                            .to_string(),
-                    evidence: vec![],
-                    kind: "corroborate".to_string(),
-                    severity: v.severity.clone(),
-                },
-            ],
-            severity: v.severity.clone(),
-            confidence: v.confidence.clone(),
-            prerequisites: vec![format!("Network reachability to {}", v.affected)],
-            impact: format!(
-                "If proven real: {} via {} on {}.",
-                v.description, cve, v.affected
-            ),
-        });
+        .collect();
+    ranked.sort_by_key(|v| v.remediation_priority.unwrap_or(u8::MAX));
+    for v in ranked.into_iter().take(MAX_FINDING_PATHS) {
+        paths.push(existence_proof_chain(v, target, ports));
     }
 
     // ---- Path B: exposed remote-access service -> prove the exposure ---

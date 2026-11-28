@@ -29,6 +29,20 @@ impl Severity {
             Severity::Info => 4,
         }
     }
+    /// Parse a severity label.
+    ///
+    /// The parser is **total**: an unrecognised label becomes `Medium`,
+    /// because an unknown severity must never be silently promoted to
+    /// `Critical` or demoted to `Info`.
+    pub fn from_label(label: &str) -> Severity {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "critical" | "crit" => Severity::Critical,
+            "high" => Severity::High,
+            "medium" | "med" | "moderate" => Severity::Medium,
+            "low" => Severity::Low,
+            _ => Severity::Medium,
+        }
+    }
 }
 
 /// One ZAP-style web alert.
@@ -584,6 +598,102 @@ pub struct PrivEscFinding {
     pub cwe: Option<String>,
 }
 
+/// A weakness established by a native service probe.
+///
+/// The `id` is the **stable machine identifier** — the same contract the
+/// Active Directory and local privilege-escalation modules use. The
+/// report classifies a finding by its identifier, so a reworded title
+/// cannot change what the finding is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeWeakness {
+    /// The stable family identifier (`redis.unauthenticated`).
+    pub id: String,
+    /// The finding title.
+    pub title: String,
+    /// `critical` | `high` | `medium` | `low`.
+    pub severity: String,
+    /// What the probe established.
+    pub detail: String,
+    /// The bytes or response that established it.
+    pub evidence: String,
+}
+
+/// The result of one native service probe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceProbe {
+    /// The service class that was probed.
+    pub class: String,
+    /// The port that was probed.
+    pub port: u16,
+    /// The probe mode that ran.
+    pub mode: String,
+    /// The banner the service presented, when it presented one.
+    pub banner: String,
+    /// Factual observations — what the service said about itself.
+    pub observations: Vec<String>,
+    /// The weaknesses the probe established.
+    pub weaknesses: Vec<ProbeWeakness>,
+    /// The evidence string for the probe as a whole.
+    pub evidence: String,
+    /// Caveats — what the probe could not establish.
+    pub notes: Vec<String>,
+}
+
+/// The result of a run of native service probes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceProbeResults {
+    /// The probes that ran.
+    pub probes: Vec<ServiceProbe>,
+    /// The mechanisms the probes used.
+    pub tools_available: Vec<String>,
+    /// Notes about the run as a whole.
+    pub notes: Vec<String>,
+}
+
+impl ServiceProbeResults {
+    /// Convert the established weaknesses into register entries.
+    ///
+    /// A probe weakness is a **confirmed configuration fact**: the service
+    /// answered an unauthenticated request, or it advertised a protocol
+    /// weakness, or it accepted an anonymous login. The description states
+    /// exactly what was observed and leaves the exploitation to the
+    /// operator.
+    pub fn to_vuln_findings(&self) -> Vec<VulnFinding> {
+        let mut out = Vec::new();
+        for p in &self.probes {
+            for w in &p.weaknesses {
+                out.push(VulnFinding {
+                    title: w.title.clone(),
+                    severity: Severity::from_label(&w.severity),
+                    confidence: "CONFIRMED".to_string(),
+                    cve: None,
+                    affected: format!("{}:{}", p.class, p.port),
+                    evidence: w.evidence.clone(),
+                    description: format!(
+                        "{}. Established by a live, read-only probe of {} on port {}; \
+                         no credentials were attempted beyond the anonymous access the \
+                         protocol itself offers, and no data was written.",
+                        w.detail, p.class, p.port
+                    ),
+                    reference: None,
+                    exploit_available: None,
+                    exploit_sources: Vec::new(),
+                    remediation_priority: Some(remediation_priority(&Severity::from_label(
+                        &w.severity,
+                    ))),
+                    next_steps: vec![format!(
+                        "Restrict {} to trusted networks, require authentication, and disable \
+                         the exposed functionality. See the exploitation guidance for this \
+                         finding family.",
+                        p.class
+                    )],
+                });
+            }
+        }
+        out
+    }
+}
+
 /// The result of a local privilege-escalation surface enumeration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrivEscResults {
@@ -712,7 +822,7 @@ pub fn ad_finding_title(p: &AdEscalationPath) -> String {
 }
 
 /// The remediation priority for a severity, on the 1 (highest) to 10 scale.
-fn remediation_priority(sev: &Severity) -> u8 {
+pub fn remediation_priority(sev: &Severity) -> u8 {
     match sev {
         Severity::Critical => 1,
         Severity::High => 2,
@@ -903,6 +1013,14 @@ pub struct PivotData {
     pub dorks: Vec<DorkResult>,
 }
 
+/// The egress profile an archived bundle gets when it carries none.
+///
+/// `balanced` is the engine's default, so an archive written before the
+/// profile was recorded is described by the behaviour it actually had.
+fn default_egress_profile() -> String {
+    "balanced".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconResults {
     pub meta: Meta,
@@ -937,19 +1055,29 @@ pub struct ReconResults {
     pub redteam: RedTeamResults,
     /// Attack hypotheses derived from the observed evidence and closed out
     /// against the red-team operation results (doctrine §27.3 / §27.4).
+    #[serde(default)]
     pub hypotheses: Vec<AttackHypothesis>,
     /// Coverage ledger — what was actually examined, per surface and risk
     /// class (ARTEX `coverage_ledger.go`). An *absent* finding must never
     /// be read as a clean target: this records which surfaces were actually
     /// probed against which risk classes, and which gaps remain.
+    ///
+    /// The default is what lets an archived engagement be re-rendered: a
+    /// bundle written before the ledger existed has no coverage field, and
+    /// the renderer must still be able to rebuild the deliverable from it
+    /// rather than refusing the archive.
+    #[serde(default)]
     pub coverage: Vec<crate::coverage::CoverageEntry>,
     /// Scope-enforcement evidence: requests refused because their
     /// destination (or a redirect target) fell outside the authorised
     /// perimeter.
+    #[serde(default)]
     pub scope_denials: Vec<String>,
     /// The egress noise profile in force for this engagement.
+    #[serde(default = "default_egress_profile")]
     pub egress_profile: String,
     /// Per-host request counters from the egress governor.
+    #[serde(default)]
     pub egress_hosts: Vec<(String, u64)>,
     /// The persistent plan the planner wrote — ARTEX's `TodoStore`.
     ///
@@ -992,6 +1120,42 @@ pub struct ReconResults {
     /// The local privilege-escalation surface enumeration (LinPEAS-style).
     #[serde(default)]
     pub privesc: Option<PrivEscResults>,
+    /// The native service probes — the read-only protocol conversations the
+    /// engine held with the services it observed.
+    ///
+    /// A probe is the engine's *own* conversation with a service: it speaks
+    /// the protocol and reads what the service says. That is what makes it
+    /// different from a banner grab, and it is how a Redis that accepts
+    /// unauthenticated `INFO` becomes a confirmed finding rather than a
+    /// port number in a table.
+    #[serde(default)]
+    pub service_probes: Option<ServiceProbeResults>,
+    /// The Nmap NSE script runs — the families the planner chose per
+    /// observed surface, the scripts that ran, and the scripts the engine
+    /// refused to run.
+    #[serde(default)]
+    pub nse: Option<crate::modules::nse::NseRunResults>,
+    /// The engine's own coverage gaps — the surfaces and risk classes the
+    /// engagement did **not** examine.
+    ///
+    /// This is the agent's own gap list, not the red-team coverage ledger:
+    /// it says which primitives never ran (an NSE family that was never
+    /// dispatched, a local privilege surface that was never enumerated),
+    /// and it is what makes doctrine §15's *"an absent finding is never a
+    /// clean surface"* legible to the operator. A budget-truncated
+    /// engagement carries the gaps it never closed, so the report cannot
+    /// present an unexamined surface as clean.
+    #[serde(default)]
+    pub coverage_gaps: Vec<crate::modules::recursive_agent::CoverageGap>,
+    /// Why the engagement stopped — the terminal decision, in the engine's
+    /// own words.
+    ///
+    /// Doctrine §7: an engagement that ends without saying why it ended is
+    /// an engagement whose coverage cannot be reasoned about. The reason
+    /// is also what separates *"the assessment is complete"* from *"the
+    /// budget ran out with high-severity gaps still open"*.
+    #[serde(default)]
+    pub completion_reason: String,
 }
 
 /// How the engagement's action sequence was actually driven.
@@ -1386,12 +1550,16 @@ pub struct RedTeamResults {
     pub duration_secs: u64,
     /// Coverage ledger entries produced by the suites: which surface was
     /// examined against which risk class, and the outcome.
+    #[serde(default)]
     pub coverage: Vec<crate::coverage::CoverageEntry>,
     /// Requests refused by the scope gate during this run.
+    #[serde(default)]
     pub scope_denials: Vec<String>,
     /// The egress noise profile in force.
+    #[serde(default = "default_egress_profile")]
     pub egress_profile: String,
     /// Per-host request counters (`scheme://host:port` -> requests sent).
+    #[serde(default)]
     pub egress_hosts: Vec<(String, u64)>,
 }
 

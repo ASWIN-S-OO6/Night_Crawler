@@ -54,6 +54,18 @@ import urllib.parse
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
 
+# The NSE positive control.
+#
+# The nmap script `http-vuln-cve2015-1635` reports VULNERABLE when the
+# server answers an over-long `Range` request with HTTP 416, a body that
+# contains "Requested Range Not Satisfiable", and a `Server` header that
+# names Microsoft. The engine's NSE verdict → finding promotion needs a
+# script that actually says "VULNERABLE" to be exercised end to end, and
+# the main fixture is deliberately clean. This mode is that control: it
+# is started on demand, never by the end-to-end harness, so the harness's
+# expected findings do not move.
+NSE_MODE = len(sys.argv) > 2 and sys.argv[2] == "nse-vulnerable"
+
 # The number of requests the fixture actually received. The harness reads it
 # back to prove the engine's egress accounting matches the wire.
 STATE = {"requests": 0}
@@ -104,6 +116,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # noqa: A003 - stdlib signature
         pass
 
+    def version_string(self):
+        # The NSE control has to look like the stack the script probes
+        # for, because the script's verdict depends on the server banner.
+        if NSE_MODE:
+            return "Microsoft-IIS/10.0"
+        return self.server_version
+
     # -- helpers ---------------------------------------------------------
     def _send(self, status, ctype, body, extra=None):
         if isinstance(body, str):
@@ -111,6 +130,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         head = "HTTP/1.1 %d %s\r\n" % (status, self.reason(status))
         head += "Content-Type: %s\r\n" % ctype
         head += "Content-Length: %d\r\n" % len(body)
+        # The NSE control needs a server banner: the script's verdict
+        # depends on the `Server` header naming Microsoft. The normal
+        # fixture is left byte-identical so the harness's expected
+        # behaviour does not move.
+        if NSE_MODE:
+            head += "Server: %s\r\n" % self.version_string()
         head += "Connection: close\r\n"
         if extra:
             head += extra + "\r\n"
@@ -127,6 +152,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             302: "Found",
             401: "Unauthorized",
             404: "Not Found",
+            416: "Requested Range Not Satisfiable",
             500: "Internal Server Error",
         }.get(status, "OK")
 
@@ -143,6 +169,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with LOCK:
             STATE["requests"] += 1
         path, query = self._query()
+
+        # The NSE positive control answers every request the way the
+        # vulnerable stack does, so the nmap script reaches its VULNERABLE
+        # verdict and the engine's promotion path is exercised for real.
+        if NSE_MODE:
+            return self._send(
+                416,
+                "text/html; charset=utf-8",
+                "<html><body><h1>416 Requested Range Not Satisfiable</h1></body></html>",
+            )
 
         if path == "/":
             return self._send(200, "text/html; charset=utf-8", INDEX)

@@ -716,6 +716,8 @@ mod tests {
             hypotheses: vec![],
             ad: None,
             privesc: None,
+            service_probes: None,
+            nse: None,
             coverage: Vec::new(),
             scope_denials: Vec::new(),
             egress_profile: String::new(),
@@ -724,6 +726,8 @@ mod tests {
             subagents: Vec::new(),
             adjudication: None,
             rejected_findings: Vec::new(),
+            coverage_gaps: Vec::new(),
+            completion_reason: String::new(),
         }
     }
 

@@ -135,6 +135,18 @@ def spawn(args, env, log_path):
 
 
 def start_fixture(log_path):
+    # The fixture must be **this** harness's fixture. A fixture left
+    # running from an earlier session would answer the engagement, the
+    # harness would report its request counter, and every scenario would
+    # "pass" against a target the harness never started. Fail loudly
+    # instead.
+    if not port_free(TARGET_PORT):
+        raise SystemExit(
+            "port %d is already in use — a stale fixture or another service is "
+            "holding it. The harness would silently run against that process "
+            "instead of its own fixture. Free the port and retry."
+            % TARGET_PORT
+        )
     proc = spawn([sys.executable, FIXTURE, str(TARGET_PORT)], os.environ.copy(), log_path)
     if not wait_port(TARGET_PORT, True):
         stop(proc)
@@ -152,12 +164,27 @@ def start_mock(env_extra, log_path):
     between scenarios — and the port has to be *actually* free before the
     next one binds. A mock that failed to bind leaves the previous one
     serving, which silently turns a guard scenario into a clean run.
+
+    The same hazard exists across *sessions*: a mock left running by an
+    earlier live run holds the port, the new mock dies with "Address
+    already in use", and the harness — seeing the port open — proceeds
+    against the stranger's mock. That mock has the wrong environment, so
+    the scenario quietly proves nothing. The port is therefore checked
+    **before** the spawn, and the child's liveness is checked after it.
     """
+    if not port_free(AI_PORT):
+        raise SystemExit(
+            "port %d is already in use — a stale mock or another service is "
+            "holding it. The harness would silently run the scenario against "
+            "that process instead of its own mock, and the scenario would "
+            "prove nothing. Stop the process and retry." % AI_PORT
+        )
     env = os.environ.copy()
     env.update(env_extra)
     # The scenario must not inherit a knob from the shell.
     for knob in ("MOCK_FIXED_ACTION", "MOCK_RECOVER_ACTION", "MOCK_EMPTY_ROUND",
-                 "MOCK_REPEAT_ACTION", "MOCK_MALFORMED_FIRST", "MOCK_SUBAGENT"):
+                 "MOCK_REPEAT_ACTION", "MOCK_MALFORMED_FIRST", "MOCK_SUBAGENT",
+                 "MOCK_GAP_FIRST"):
         env.pop(knob, None)
     env.update(env_extra)
     proc = spawn([sys.executable, MOCK, str(AI_PORT)], env, log_path)
@@ -165,6 +192,13 @@ def start_mock(env_extra, log_path):
         stop(proc)
         with io.open(log_path, encoding="utf-8", errors="replace") as fh:
             raise SystemExit("the mock did not come up:\n" + fh.read())
+    # The port is open, but the child that opened it must be this one.
+    if proc.poll() is not None:
+        with io.open(log_path, encoding="utf-8", errors="replace") as fh:
+            raise SystemExit(
+                "the mock exited immediately (rc=%s):\n%s"
+                % (proc.returncode, fh.read())
+            )
     return proc
 
 

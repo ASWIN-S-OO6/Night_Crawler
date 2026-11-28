@@ -419,6 +419,24 @@ impl NvClient {
         }
     }
 
+    /// Whether this client can actually reach a provider.
+    ///
+    /// The agent holds a *dummy* client (`base_url = ""`) when no
+    /// provider was configured, so that the type stays uniform. A dummy
+    /// client is not a failed provider — it is **no** provider. Left
+    /// unchecked, a request to it failed inside `reqwest`'s builder with
+    /// the opaque message *"builder error"*, which the agent then
+    /// retried four times with 4/10/20-second backoffs. That turned
+    /// *"there is no AI configured"* into a misleading network failure
+    /// and, in the adjudication, cost roughly 34 seconds per role per
+    /// candidate — twenty-four minutes of sleeping before the engine's
+    /// deterministic gate could decide anything.
+    ///
+    /// The guard turns that silence into an honest statement.
+    pub fn is_configured(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.key.trim().is_empty()
+    }
+
     /// Build the chat request body.
     ///
     /// The `chat_template_kwargs` block is what keeps a reasoning model from
@@ -541,6 +559,11 @@ impl NvClient {
     /// the given model. Reasoning models need token headroom, so this uses
     /// a generous budget.
     pub async fn ping(&self, model: &str) -> Result<()> {
+        if !self.is_configured() {
+            return Err(anyhow!(
+                "no NVIDIA provider is configured (base_url or api_key is empty)"
+            ));
+        }
         let url = format!("{}/chat/completions", self.base_url);
         let mut body = json!({
             "model": model,
@@ -656,6 +679,20 @@ impl NvClient {
         max_tokens: u32,
         timeout: Duration,
     ) -> Result<ChatOutcome> {
+        // The single choke point for "there is no provider".
+        //
+        // Every caller — the planner, the specialists, the attack-path
+        // generator and the three adjudication roles — reaches the model
+        // through this function. Guarding here means an unconfigured
+        // provider fails *immediately* and *honestly*, instead of
+        // producing reqwest's opaque "builder error" (an empty base URL
+        // is not a URL) four times over with 4/10/20-second backoffs
+        // between attempts.
+        if !self.is_configured() {
+            return Err(anyhow!(
+                "no NVIDIA provider is configured (base_url or api_key is empty)"
+            ));
+        }
         let body = self.request_body(system, user, temperature, max_tokens);
         let url = format!("{}/chat/completions", self.base_url);
         const MAX_ATTEMPTS: u32 = 4;

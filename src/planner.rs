@@ -1156,6 +1156,22 @@ fn is_ident_byte(b: u8) -> bool {
 /// primitive does, not as a numbered menu to pick from: the planner's
 /// output is a direction, and the engine binds it afterwards.
 pub fn catalogue_for_prompt(available: &[String]) -> String {
+    catalogue_for_prompt_with_descriptions(available, &std::collections::BTreeMap::new())
+}
+
+/// Render the action catalogue for the planner prompt, with per-action
+/// descriptions for the primitives the static catalogue does not describe.
+///
+/// The engine-derived primitives — the observed-surface routes — are the
+/// ones the model has never seen before, so a generic *"An executable
+/// primitive of this engine"* tells it nothing about what the action
+/// would actually do. The route's own title and rationale are the
+/// description: they say what the route investigates and why it matters,
+/// which is exactly what the model needs to choose it.
+pub fn catalogue_for_prompt_with_descriptions(
+    available: &[String],
+    descriptions: &std::collections::BTreeMap<String, String>,
+) -> String {
     let mut s = String::new();
     for spec in ACTION_CATALOGUE {
         if !available.iter().any(|a| a == spec.name) {
@@ -1186,10 +1202,13 @@ pub fn catalogue_for_prompt(available: &[String]) -> String {
         if a.starts_with("pivot_domain:") || action_spec(a).is_some() {
             continue;
         }
-        s.push_str(&format!(
-            "  - {} [engine]: An executable primitive of this engine.\n",
-            a
-        ));
+        match descriptions.get(a) {
+            Some(desc) => s.push_str(&format!("  - {} [engine]: {}\n", a, desc)),
+            None => s.push_str(&format!(
+                "  - {} [engine]: An executable primitive of this engine.\n",
+                a
+            )),
+        }
     }
     if s.is_empty() {
         s.push_str("  (no primitive is executable in this round — judge the goal)\n");
@@ -1266,6 +1285,10 @@ fn best_catalogue_match(
 
 /// Bind a free-form direction onto an executable action.
 ///
+/// This is the two-layer form of the binding, kept for callers that have no
+/// observed surface in hand. [`bind_intent_with_surfaces`] adds the
+/// evidence-driven third layer and is what the live agent uses.
+///
 /// The binding is deliberately layered, strongest signal first:
 ///
 /// 1. the action the model named, when it is executable now;
@@ -1289,6 +1312,47 @@ pub fn bind_intent(
     summary: &str,
     named: Option<&str>,
     available: &[String],
+) -> IntentBinding {
+    bind_intent_with_surfaces(summary, named, available, &[])
+}
+
+/// Bind a free-form direction onto an executable action, with the observed
+/// attack surface in hand.
+///
+/// This is the same layered binding as [`bind_intent`] plus a **third**
+/// layer that consults what the scan actually saw:
+///
+/// 1. the action the model named, when it is executable now;
+/// 2. the catalogue entry whose keywords the direction uses most;
+/// 3. the observed surface the direction is talking about — the engine
+///    resolves the prose to a service class, finds the instance of that
+///    class in the scan's own results, and picks the route that class
+///    offers;
+/// 4. nothing, in which case the direction is recorded as an unbound
+///    intent and the engine falls back to its own evidence-driven choice.
+///
+/// The third layer is what removes the last ceiling. Without it, a
+/// direction that names a service the catalogue has no keyword for —
+/// *"look at the exposed cache"*, *"investigate the container runtime"* —
+/// could not be bound at all: the keyword scorer found nothing, the
+/// direction was discarded, and the deterministic planner took over. The
+/// model was still the intent generator, but the engine could not honour
+/// the intent it expressed.
+///
+/// The layer is evidence-driven by construction: it can only bind to a
+/// class the engagement **actually observed**. A direction that names a
+/// service the target does not run does not bind — it is refused, which
+/// is the honest answer, because there is nothing there to investigate.
+///
+/// The second layer is consulted before the third, so an explicit
+/// *technique* request ("run the SQL-injection suite against /search")
+/// still wins over the surface the request happens to mention. The third
+/// layer is the fallback for the directions the catalogue never imagined.
+pub fn bind_intent_with_surfaces(
+    summary: &str,
+    named: Option<&str>,
+    available: &[String],
+    surfaces: &[crate::surface::Surface],
 ) -> IntentBinding {
     // 1. The named action.
     if let Some(name) = named.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1322,17 +1386,92 @@ pub fn bind_intent(
     //    one hit, and the generic word used to win on catalogue order
     //    alone. Catalogue order remains the final tie-break.
     let haystack = summary.to_ascii_lowercase();
-    match best_catalogue_match(&haystack, |spec| {
+    if let Some((spec, hits, weight)) = best_catalogue_match(&haystack, |spec| {
         available.iter().any(|a| a == spec.name)
     }) {
-        Some((spec, hits, weight)) => IntentBinding::Bound {
+        return IntentBinding::Bound {
             action: spec.name.to_string(),
             why: format!(
                 "the direction matches the {} route ({} keyword hit(s), specificity {})",
                 spec.name, hits, weight
             ),
-        },
-        None => IntentBinding::Unbound,
+        };
+    }
+
+    // 3. The observed-surface layer.
+    //
+    //    Resolve the direction's prose to a service class, find the
+    //    instance of it in the scan's own results, and bind to that
+    //    surface's highest-severity executable route.
+    if let Some((action, why)) = bind_to_observed_surface(summary, available, surfaces) {
+        return IntentBinding::Bound { action, why };
+    }
+
+    IntentBinding::Unbound
+}
+
+/// Bind a direction to a route on an observed surface.
+///
+/// The resolution is deliberately conservative in two directions:
+///
+/// * it only considers classes the engagement **actually observed** — a
+///   direction naming a service the target does not run finds nothing and
+///   is refused rather than dispatched against a port that is not there;
+/// * it only considers routes whose action is **executable now**, so a
+///   bind never produces an action the dispatcher cannot run.
+///
+/// When several routes on the same surface are open, the highest-severity
+/// one wins — the surface's own route table encodes which question is
+/// worth asking first.
+pub fn bind_to_observed_surface(
+    summary: &str,
+    available: &[String],
+    surfaces: &[crate::surface::Surface],
+) -> Option<(String, String)> {
+    if surfaces.is_empty() {
+        return None;
+    }
+    let class = crate::surface::ServiceClass::guess_from_text(summary)?;
+    let surface = surfaces.iter().find(|s| s.class == class)?;
+
+    let mut candidates: Vec<&crate::surface::Route> = surface
+        .routes
+        .iter()
+        .filter(|r| available.iter().any(|a| a == &r.action_name()))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        severity_rank(b.severity)
+            .cmp(&severity_rank(a.severity))
+            .then_with(|| a.id.cmp(b.id))
+    });
+    let route = candidates.first()?;
+
+    Some((
+        route.action_name(),
+        format!(
+            "the direction names the {} surface observed on {}:{}/{}; the {} route applies \
+             ({})",
+            surface.class.label(),
+            surface.host,
+            surface.port,
+            surface.proto,
+            route.id,
+            route.rationale
+        ),
+    ))
+}
+
+/// Rank a severity label for route ordering.
+fn severity_rank(label: &str) -> u8 {
+    match label.to_ascii_lowercase().as_str() {
+        "critical" => 5,
+        "high" => 4,
+        "medium" => 3,
+        "low" => 2,
+        _ => 1,
     }
 }
 
