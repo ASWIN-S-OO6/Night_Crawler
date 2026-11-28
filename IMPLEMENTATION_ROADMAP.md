@@ -58,11 +58,11 @@ The release test suite was observed with `cargo test --profile test-release`:
 
 | Test group | Count |
 |---|---:|
-| Library unit tests | 337 |
-| Integration tests | 33 |
+| Library unit tests | 389 |
+| Integration tests | 43 |
 | Binary tests | 0 |
 | Documentation tests | 0 |
-| **Total** | **370** |
+| **Total** | **432** |
 
 Integration-test breakdown:
 
@@ -70,9 +70,10 @@ Integration-test breakdown:
 |---|---:|
 | `tests/axfr.rs` | 2 |
 | `tests/codecs.rs` | 4 |
+| `tests/dashboard_js.rs` | 10 |
 | `tests/identity_integration.rs` | 6 |
 | `tests/redteam_integration.rs` | 21 |
-| **Total** | **33** |
+| **Total** | **43** |
 
 > **Use `--profile test-release`, not `--release`.** The release profile's fat
 > LTO is applied to the test harness as well, and on a small host (4 GB) the

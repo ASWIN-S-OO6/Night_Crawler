@@ -83,9 +83,14 @@ With no explicit `--module`, the fixed pipeline selects the full red-team operat
 | `src/report.rs` | Standard report artifacts and assessment persistence trigger |
 | `src/report_view.rs` | The single authority on what is a finding: defensible set, hardening notes, proof basis, exploitation guidance |
 | `src/report_html.rs` | Self-contained graphical report generation |
+| `src/report_dashboard.rs` | Interactive dashboard: canonical finding list, shared filter state, cross-filter script, section navigation and per-section readings |
+| `src/surface.rs` | Observed-surface model: service classification, per-service routes, attacker-value ordering |
 | `src/types.rs` | Shared assessment data structures, results-schema version, findings de-duplication |
 | `src/config.rs` | Application, provider, dorking, and scan configuration |
 | `src/util.rs` | Target parsing, registrable-domain logic, safe path names, timestamps |
+| `tests/dashboard_js.rs` | Runtime proof: the shipped dashboard script executed against the rendered report in a real JS engine |
+| `tests/support/dashboard_dom_shim.js` | Minimal DOM for that proof — parses the real HTML, implements only the APIs the dashboard uses |
+| `tests/support/chart_dom.js` | Stand-in for the D3 render step; its contract is asserted against the renderer's source |
 
 ## Fixed Pipeline
 
@@ -248,6 +253,28 @@ that doctrine §13.6 says are not standalone findings) and the
 section of the HTML — the findings table, the risk score, the remediation
 tracker, the ATT&CK map and the executive summary — renders the defensible
 set and nothing else.
+
+The dashboard in `src/report_dashboard.rs` follows the same rule. It owns
+**one** canonical finding list, derived from `report_view::defensible_findings()`,
+and **one** filter state. The findings table's own toolbar writes into that
+state rather than filtering independently, so the reader never has to
+reconcile two filters over one table. Every other view — the heatmap, the
+timeline, the network topology and the attack-path cards — carries
+`data-fid` / `data-fids` and is filtered by the same predicate. The sidebar
+is derived from the document that was actually produced, and each section
+carries a "what this means" reading computed from the engagement's own
+evidence.
+
+The dashboard's behaviour is **executed**, not merely inspected.
+`tests/dashboard_js.rs` renders the real report, parses the real HTML,
+installs the payload the page ships, and evaluates the shipped
+`report_dashboard::DASHBOARD_JS` in Boa — a pure-Rust JavaScript engine
+that is a `[dev-dependencies]` entry, so it is never compiled into the
+shipped binary. `tests/support/dashboard_dom_shim.js` is the DOM (it
+parses the real HTML and implements only the APIs the dashboard uses, with
+browser semantics); `tests/support/chart_dom.js` stands in for the D3
+render step, and a test asserts that stand-in against the renderer's own
+source so it cannot silently go stale.
 
 Each finding carries an explicit **proof basis** (`executed-live`,
 `static-analysis-unexecuted`, `unverified`) and an **exploitation

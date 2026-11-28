@@ -75,6 +75,13 @@ installed. The shipped binary links against the **system** glibc only
 (`ldd target/release/night-crawler` shows `libc.so.6`, `libgcc_s.so.1`,
 `libm.so.6`) — no bundled libc, no musl.
 
+The **test** suite additionally pulls in [Boa](https://github.com/boa-dev/boa),
+a pure-Rust JavaScript engine, as a `[dev-dependencies]` entry — used to
+prove the HTML report's dashboard behaviour by executing it. It is pure
+Rust, needs no system package and no root, and it is **never** compiled
+into the shipped binary: the release build links the same three system
+libraries it always did.
+
 - **First run**: provider key → model → target → engine & modules. The key and
   the selected model are **saved** to `~/.config/nightcrawler/provider.toml`.
 - **Every later launch**: the model picker opens with your saved key. Press
@@ -399,6 +406,12 @@ Night Crawler/
 │   │                         what is a finding, the proof basis, and the
 │   │                         exploitation-guidance builders.
 │   ├── report_html.rs        The self-contained HTML dashboard generator.
+│   ├── report_dashboard.rs   The interactive dashboard: one canonical finding
+│   │                         list, one shared filter state, the cross-filter
+│   │                         script, section navigation and per-section
+│   │                         readings.
+│   ├── surface.rs            The observed-surface model: service classification,
+│   │                         per-service routes, attacker-value ordering.
 │   ├── ui.rs / ui_setup.rs   The ratatui console and the onboarding wizard.
 │   ├── tui/                  The interactive full-terminal operator console.
 │   ├── assets/               Embedded wordlists + the inline D3.js/Chart.js used
@@ -425,6 +438,18 @@ Night Crawler/
 │   │                           supposed to hold it.
 │   ├── codecs.rs               SNMP BER walk, NBNS, wrong-community.
 │   ├── axfr.rs                 AXFR success + refused.
+│   ├── dashboard_js.rs         The dashboard's runtime proof: the shipped
+│   │                           cross-filter script is executed against the
+│   │                           rendered HTML in a real JS engine (Boa, a
+│   │                           dev-dependency only), and the DOM that results
+│   │                           is asserted on.
+│   ├── support/
+│   │   ├── dashboard_dom_shim.js  A minimal DOM for that proof — it parses the
+│   │   │                           real HTML and implements only the APIs the
+│   │   │                           dashboard uses, with browser semantics.
+│   │   └── chart_dom.js           The stand-in for the D3 render step; its
+│   │                               contract is asserted against the
+│   │                               renderer's own source.
 │   └── e2e_wizard.py           Full pty-driven lifecycle E2E (wizard → scan →
 │                              saved provider → second run).
 └── tools/
@@ -489,7 +514,7 @@ Night Crawler/
 ## Testing
 
 ```bash
-cargo test --profile test-release         # 337 unit + 33 integration tests
+cargo test --profile test-release         # 389 unit + 43 integration tests
 python3 tools/e2e_harness.py              # the five doctrine scenarios, end to end
 python3 tools/tui_model_selection_check.py   # TUI: model selection must advance
 python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tabs
@@ -502,6 +527,27 @@ python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tab
 > compile "fails" with a bare `SIGKILL` and no diagnostic. The
 > `test-release` profile keeps release optimisation and drops fat LTO; the
 > shipped binary is still built with `cargo build --release`.
+
+### The dashboard's runtime proof
+
+The HTML report's cross-filtering — click a severity chip and every other
+view narrows to the same findings — is **executed**, not merely inspected.
+`tests/dashboard_js.rs` renders the real report, parses the real HTML,
+installs the payload the page ships, and evaluates the **shipped**
+`report_dashboard::DASHBOARD_JS` in Boa, a pure-Rust JavaScript engine.
+It then drives the dashboard's own entry points and asserts on the DOM
+that results:
+
+```bash
+cargo test --profile test-release --test dashboard_js
+```
+
+The engine is a `[dev-dependencies]` entry, so it is never compiled into
+the shipped binary — the release build still links the same three system
+libraries, and the report still runs entirely offline in a browser. The
+four D3-built views are stood in for by `tests/support/chart_dom.js`, whose
+contract is asserted against the renderer's own source so it cannot
+silently go stale.
 
 ### The identity subsystem
 

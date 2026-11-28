@@ -1348,6 +1348,61 @@ scenarios that require it. The verifier owns the properties of the
 > actually free, because a mock that failed to bind leaves the previous one
 > serving and silently turns a guard scenario into a clean run.
 
+## 20.10 The Dashboard Is Proven At Runtime, Not Structurally
+
+> **A filter that is wired to the right elements but computes the wrong set
+> still passes every static assertion.**
+
+The report's cross-filtering is the operator's main instrument: click a
+severity chip and every other view narrows to the same set of findings.
+Until now that claim could only be checked **structurally** — the
+`data-fid` / `data-fids` attributes were present, the payload was
+consistent, the script parsed. Whether clicking the chip actually hid the
+other findings' rows was unproven, and no static check can prove it: a
+filter bound to the wrong elements computes the wrong set and looks perfect
+to a parser.
+
+So the behaviour is now executed. The test renders the **real** report with
+`report_html::build_html()`, parses the **actual rendered HTML**, installs
+the payload **the page itself ships**, and evaluates the **shipped**
+`report_dashboard::DASHBOARD_JS` — the exact bytes that go into every
+report — in a real JavaScript engine. It then drives the dashboard's own
+public entry points (`ncToggleSev`, `ncSelectFindings`, `ncToggleSection`,
+`ncSetAllSections`, `ncClearFilters`, `filterFindings`) and asserts on what
+the DOM looks like afterwards:
+
+| Guarantee | What is asserted |
+|-----------|------------------|
+| The severity filter **removes** the non-matching rows and **dims** the non-matching heatmap cells, timeline events and topology nodes | the exact `display` value and the exact class |
+| The chip counts recompute against the *other* dimensions | the count a second click would leave behind |
+| Selecting a finding narrows **every** view to it and clears on a second click | the selection state and each view's dim/off state |
+| The findings table's own toolbar writes into the **shared** state | the state, not the table's private filter |
+| Collapsing a section marks its navigation link; collapsing all marks all | the `collapsed` class on both |
+| Clearing the filters restores the unfiltered report | every view, the counts and the status line |
+
+Two rules keep the proof honest:
+
+- **The engine is test-only.** Boa is a `[dev-dependencies]` entry, so it is
+  never compiled into the shipped binary: the release build links the same
+  three system libraries it always did, and the report still runs entirely
+  offline in the operator's browser.
+- **The stand-in is tied to the renderer.** Four views — the heatmap, the
+  timeline, the topology and the attack-path cards — are built by D3 *in
+  the browser* from payloads the page ships, so a test that only parsed the
+  HTML would never see them. `tests/support/chart_dom.js` stands in for
+  that render step: it reads the page's own payloads and creates the same
+  elements the report's D3 code creates. A test asserts that contract
+  against the renderer's **source**, so a change to the report's chart code
+  fails the suite loudly instead of silently testing a stale stand-in.
+
+> **Engine implementation.** `tests/dashboard_js.rs` drives the shipped
+> script against the rendered report; `tests/support/dashboard_dom_shim.js`
+> is the DOM (it parses the real HTML and implements only the APIs the
+> dashboard actually uses, with browser semantics); `tests/support/chart_dom.js`
+> is the D3 stand-in. The suite was checked against two deliberate
+> regressions — removing the row hiding and removing the heatmap dim — and
+> each one failed exactly the assertions that claim it.
+
 ---
 
 # 21. IDENTITY AND LOCAL PRIVILEGE — READ IT, DON'T ASSUME IT

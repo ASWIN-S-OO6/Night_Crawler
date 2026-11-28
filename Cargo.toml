@@ -60,3 +60,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-pki-types = "1"
 x509-parser = "0.16"
 serde_yaml = "0.9"
+
+[dev-dependencies]
+# A pure-Rust JavaScript engine, used by `tests/dashboard_js.rs` to drive the
+# shipped dashboard script at runtime. It is a **test-only** dependency: it is
+# not compiled into the binary, and it needs no system package, no browser and
+# no root, so the report's interactive behaviour is proven on any host that can
+# build the project.
+boa_engine = "0.22"

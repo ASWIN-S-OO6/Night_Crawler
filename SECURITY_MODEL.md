@@ -162,6 +162,25 @@ renderer is constrained the same way the engine is.
   *engine evidence gate*, never *model judge* — the model's citations are
   kept and shown, but as overruled.
 
+### Dashboard Filter Consistency
+
+The report dashboard is the operator's main instrument, and a filter that
+disagrees with itself is worse than no filter.
+
+- `src/report_dashboard.rs` owns **one** canonical finding list, derived
+  from `report_view::defensible_findings()`, and **one** filter state.
+- The findings table's own toolbar writes into that shared state rather
+  than filtering the table independently, so there is never a second
+  predicate to reconcile with the first.
+- Every other view carries `data-fid` / `data-fids` and is filtered by the
+  same predicate, so a view cannot show a finding the table has excluded.
+- The sidebar is derived from the document that was actually produced: a
+  section without a navigation entry, or a navigation entry without a
+  section, cannot occur.
+- The behaviour is **executed** in the test suite (`tests/dashboard_js.rs`)
+  rather than only inspected, so a filter that computes the wrong set
+  fails the build instead of shipping.
+
 ### Filename Sanitization
 
 - `src/util.rs::safe_dir_name()` is used for report and assessment directory names.

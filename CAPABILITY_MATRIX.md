@@ -113,6 +113,8 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | Single finding-authority view model | `src/report_view.rs` | Implemented | Defensible findings, hardening notes, proof basis, exploitation guidance |
 | Interactive finding drill-down | `src/report_html.rs` | Implemented | Modal with Evidence, Reproduction, How to exploit, Remediation, ATT&CK, Adjudication |
 | Exploitation-guidance safety rail | `src/report_view.rs` | Implemented | Every guidance block states it was NOT executed against the target |
+| Cross-filtering report dashboard | `src/report_dashboard.rs` | Implemented | One shared filter state across the findings table, heatmap, timeline, topology and attack-path views; collapsible sections with scroll-spy navigation and per-section readings |
+| Dashboard runtime proof | `tests/dashboard_js.rs` | Implemented | The shipped dashboard script is executed against the rendered HTML in a real JS engine (Boa, dev-dependency only); the engine is never compiled into the shipped binary |
 | Archived-engagement re-render | `src/main.rs`, `src/report.rs` | Implemented | `--render-from` rebuilds the artefact set without contacting the target |
 | Persistent scope document | `src/assessment.rs` | Implemented | `scope.md` |
 | Persistent engagement state | `src/assessment.rs` | Implemented | `state.md` |
