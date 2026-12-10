@@ -19,6 +19,7 @@ pub mod report;
 pub mod report_dashboard;
 pub mod report_html;
 pub mod report_view;
+pub mod scenario;
 pub mod scope;
 pub mod state;
 pub mod subagent;

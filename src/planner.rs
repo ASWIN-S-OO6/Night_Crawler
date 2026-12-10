@@ -992,6 +992,27 @@ pub const ACTION_CATALOGUE: &[ActionSpec] = &[
         keywords: &["deeper", "deeper path", "extend", "extend directories", "more paths", "second wordlist"],
     },
     ActionSpec {
+        name: "real_ip_behind_cdn",
+        family: "edge",
+        description: "Hunt for the origin behind a CDN/WAF edge: read the target's own DNS, certificate and subdomain evidence for names that resolve away from the edge, and record every candidate address with the evidence that produced it.",
+        keywords: &[
+            "real ip", "real_ip", "realip", "actual ip", "source ip", "origin",
+            "origin ip", "origin server", "origin address", "cdn origin",
+            "behind the cdn", "cdn", "cloudflare", "akamai", "fastly",
+            "cloudfront", "azure cdn", "edge origin", "origin hunt",
+        ],
+    },
+    ActionSpec {
+        name: "cloudflare_bypass",
+        family: "edge",
+        description: "Look for a route to the application that does not go through the edge: probe the target host and the origin candidates on their alternate ports (8080, 8443, 443) and report any route that answers without the edge's headers.",
+        keywords: &[
+            "bypass", "bypass the cdn", "bypass the edge", "alternate port",
+            "alternate ports", "direct to the origin", "unfiltered",
+            "origin port", "around the edge", "behind the proxy",
+        ],
+    },
+    ActionSpec {
         name: "finish",
         family: "finish",
         description: "Stop opening new routes, land what has been verified, and write the report.",
@@ -999,9 +1020,34 @@ pub const ACTION_CATALOGUE: &[ActionSpec] = &[
     },
 ];
 
+/// Legacy names for a primitive, mapped to the canonical one.
+///
+/// The engine has always dispatched the origin hunt under two names
+/// (`real_ip_behind_cdn` and the older `real_ip_detection`), and the
+/// doctrine has always listed both. Only the canonical one is *offered* to
+/// the planner, so a model that named the older one would be told the
+/// action was unavailable and be re-prompted — a false refusal for a
+/// primitive the engine runs happily.
+///
+/// The alias is resolved at binding time, so the action that reaches the
+/// ledger is the canonical name and the §7 no-repeat check cannot be
+/// defeated by spelling the same work two ways.
+pub const ACTION_ALIASES: &[(&str, &str)] = &[("real_ip_detection", "real_ip_behind_cdn")];
+
+/// Resolve a possibly-legacy action name to the canonical one.
+pub fn canonical_action_name(name: &str) -> &str {
+    ACTION_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map(|(_, canonical)| *canonical)
+        .unwrap_or(name)
+}
+
 /// The catalogue entry for an action name.
 pub fn action_spec(name: &str) -> Option<&'static ActionSpec> {
-    ACTION_CATALOGUE.iter().find(|a| a.name == name)
+    ACTION_CATALOGUE
+        .iter()
+        .find(|a| a.name == name || a.name == canonical_action_name(name))
 }
 
 /// The route family of an action.
@@ -1092,6 +1138,105 @@ pub fn named_action_in_text(text: &str) -> Option<&'static str> {
         }
     }
     best
+}
+
+/// Parse a per-surface primitive name at the start of `text`.
+///
+/// The shape is deliberately narrow so a prose sentence cannot be
+/// mistaken for a primitive reference:
+///
+/// ```text
+/// surface_probe:<mode>[@<port>]
+/// nse_scan:<mode>[@<port>]
+/// ```
+///
+/// `<mode>` is an identifier-shaped token and `<port>` is digits. Nothing
+/// else is accepted.
+fn surface_action_at(text: &str) -> Option<String> {
+    for prefix in ["surface_probe:", "nse_scan:"] {
+        let Some(rest) = text.strip_prefix(prefix) else {
+            continue;
+        };
+        let mode: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+            .collect();
+        if mode.is_empty() {
+            continue;
+        }
+        let mut name = format!("{}{}", prefix, mode);
+        let after = &rest[mode.len()..];
+        if let Some(tail) = after.strip_prefix('@') {
+            let port: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !port.is_empty() {
+                name.push('@');
+                name.push_str(&port);
+            }
+        }
+        return Some(name);
+    }
+    None
+}
+
+/// Recognise an engine-derived per-surface primitive in free text.
+///
+/// The per-surface primitives (`surface_probe:redis@6379`,
+/// `nse_scan:smb@445`) are **minted from the observed surface**, so no
+/// static catalogue can list them — there is no `ACTION_CATALOGUE` entry
+/// for "the redis listener on 6379" because that entry does not exist
+/// until the scan finds it.
+///
+/// The planner is shown exactly these names in its prompt (the
+/// observed-surface block prints each route's action name), so it will use
+/// them. When it does, the engine must recognise them: a step that says
+/// *"run `surface_probe:redis@6379`"* is naming a primitive, not using an
+/// identifier-shaped English word.
+pub fn named_surface_action_in_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+
+    // Leading position first: a step that opens with the primitive is
+    // naming it outright.
+    if let Some(a) = surface_action_at(trimmed) {
+        return Some(a);
+    }
+
+    // Then anywhere in the text, at a word boundary.
+    for prefix in ["surface_probe:", "nse_scan:"] {
+        let mut from = 0usize;
+        while let Some(rel) = trimmed[from..].find(prefix) {
+            let at = from + rel;
+            let boundary = at == 0
+                || !trimmed[..at]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                    .unwrap_or(false);
+            if boundary {
+                if let Some(a) = surface_action_at(&trimmed[at..]) {
+                    return Some(a);
+                }
+            }
+            from = at + prefix.len();
+        }
+    }
+    None
+}
+
+/// Find the primitive a piece of text names — catalogue or per-surface.
+///
+/// The two name-spaces are recognised together because the planner writes
+/// both into one step. A per-surface primitive in the leading position
+/// wins outright: the observed-surface block in the planner's prompt
+/// prints exactly those names, so a step that opens with one is naming
+/// it.
+pub fn named_action_or_surface_in_text(text: &str) -> Option<String> {
+    if let Some(a) = surface_action_at(text.trim_start()) {
+        return Some(a);
+    }
+    if let Some(a) = named_action_in_text(text) {
+        return Some(a.to_string());
+    }
+    named_surface_action_in_text(text)
 }
 
 /// Whether the text after a primitive name opens with a **chain marker**.
@@ -1362,6 +1507,41 @@ pub fn bind_intent_with_surfaces(
                 why: "the model named this action".into(),
             };
         }
+        // A legacy spelling of a primitive the engine does offer binds to
+        // the canonical name rather than being refused as unavailable.
+        let canonical = canonical_action_name(name);
+        if canonical != name && available.iter().any(|a| a == canonical) {
+            return IntentBinding::Bound {
+                action: canonical.to_string(),
+                why: format!("the model named this action (as '{}')", name),
+            };
+        }
+        // A per-surface primitive named **without** its port. The prompt
+        // prints the port, but a model that writes "the redis listener"
+        // may name the primitive without it. When exactly one available
+        // action carries that mode the intent is unambiguous and is
+        // honoured; when two listeners of the same class are open the
+        // name is ambiguous, and the round is refused rather than
+        // guessed — doctrine §18.5 forbids substituting a primitive the
+        // model did not name.
+        if crate::surface::is_surface_action(name) {
+            let with_port = format!("{}@", name);
+            let candidates: Vec<&String> = available
+                .iter()
+                .filter(|a| a.starts_with(&with_port))
+                .collect();
+            if candidates.len() == 1 {
+                return IntentBinding::Bound {
+                    action: candidates[0].clone(),
+                    why: format!(
+                        "the model named this action (as '{}'); the port was resolved from the \
+                         observed surface",
+                        name
+                    ),
+                };
+            }
+        }
+
         // `pivot_domain:example.net` is a parameterised action.
         if let Some(host) = name.strip_prefix("pivot_domain:") {
             let candidate = format!("pivot_domain:{}", host);
@@ -1437,7 +1617,7 @@ pub fn bind_to_observed_surface(
     let mut candidates: Vec<&crate::surface::Route> = surface
         .routes
         .iter()
-        .filter(|r| available.iter().any(|a| a == &r.action_name()))
+        .filter(|r| available.iter().any(|a| a == &surface.route_action_name(r)))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -1450,7 +1630,7 @@ pub fn bind_to_observed_surface(
     let route = candidates.first()?;
 
     Some((
-        route.action_name(),
+        surface.route_action_name(route),
         format!(
             "the direction names the {} surface observed on {}:{}/{}; the {} route applies \
              ({})",
@@ -1500,6 +1680,24 @@ pub fn resolve_intent(
     available: &[String],
 ) -> Option<(String, String)> {
     match bind_intent(summary, named, available) {
+        IntentBinding::Bound { action, why } => Some((action, why)),
+        IntentBinding::NamedUnavailable { .. } | IntentBinding::Unbound => None,
+    }
+}
+
+/// Bind a direction onto an action with the observed surface in hand.
+///
+/// The same binding as [`resolve_intent`], plus the evidence-driven third
+/// layer. The caller must pass the **live** observed-surface model: the
+/// per-surface primitives are minted from it, so a stale or empty model
+/// cannot resolve a direction to a surface the scan actually found.
+pub fn resolve_intent_with_surfaces(
+    summary: &str,
+    named: Option<&str>,
+    available: &[String],
+    surfaces: &[crate::surface::Surface],
+) -> Option<(String, String)> {
+    match bind_intent_with_surfaces(summary, named, available, surfaces) {
         IntentBinding::Bound { action, why } => Some((action, why)),
         IntentBinding::NamedUnavailable { .. } | IntentBinding::Unbound => None,
     }
@@ -1903,6 +2101,210 @@ mod tests {
             catalogue.contains("finish"),
             "the finish primitive must be visible to the planner"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The edge primitives must be real vocabulary
+    // -----------------------------------------------------------------
+
+    /// The origin hunt and the alternate-port bypass are dispatched by the
+    /// engine, so they have to be in the catalogue: otherwise the planner
+    /// cannot name them, the keyword scorer cannot bind to them, and the
+    /// prompt shows a generic "an executable primitive of this engine"
+    /// line instead of what they actually do.
+    #[test]
+    fn the_edge_primitives_are_in_the_vocabulary() {
+        assert!(action_spec("real_ip_behind_cdn").is_some());
+        assert!(action_spec("cloudflare_bypass").is_some());
+
+        assert_eq!(
+            named_action_in_text("real_ip_behind_cdn: find the origin"),
+            Some("real_ip_behind_cdn")
+        );
+        assert_eq!(
+            named_action_in_text("now run cloudflare_bypass against the candidate hosts"),
+            Some("cloudflare_bypass")
+        );
+    }
+
+    /// A prose direction about the origin must bind to the origin hunt.
+    /// Before the catalogue carried it, the direction fell through to the
+    /// observed-surface layer and landed on the HTTP routes instead — the
+    /// model asked for the origin and the engine scanned the edge.
+    #[test]
+    fn a_direction_about_the_origin_binds_to_the_origin_hunt() {
+        let avail = vec![
+            "real_ip_behind_cdn".to_string(),
+            "cloudflare_bypass".to_string(),
+            "port_scan".to_string(),
+        ];
+        let binding = bind_intent(
+            "find the real IP of the origin server behind the Cloudflare edge",
+            None,
+            &avail,
+        );
+        match binding {
+            IntentBinding::Bound { action, .. } => {
+                assert_eq!(action, "real_ip_behind_cdn", "the origin hunt is the route");
+            }
+            other => panic!("expected a binding to the origin hunt, got {:?}", other),
+        }
+    }
+
+    /// A direction about reaching the application around the edge binds to
+    /// the alternate-port bypass.
+    #[test]
+    fn a_direction_about_reaching_the_origin_directly_binds_to_the_bypass() {
+        let avail = vec![
+            "real_ip_behind_cdn".to_string(),
+            "cloudflare_bypass".to_string(),
+            "port_scan".to_string(),
+        ];
+        let binding = bind_intent(
+            "probe the alternate ports to find a route that does not go through the edge",
+            None,
+            &avail,
+        );
+        match binding {
+            IntentBinding::Bound { action, .. } => {
+                assert_eq!(action, "cloudflare_bypass");
+            }
+            other => panic!("expected a binding to the bypass, got {:?}", other),
+        }
+    }
+
+    /// The legacy spelling `real_ip_detection` resolves to the canonical
+    /// origin hunt instead of being refused as an unavailable action. The
+    /// engine dispatches both names, so refusing one would be a false
+    /// refusal.
+    #[test]
+    fn the_legacy_origin_hunt_name_binds_to_the_canonical_one() {
+        let avail = vec!["real_ip_behind_cdn".to_string()];
+        let binding = bind_intent("anything", Some("real_ip_detection"), &avail);
+        match binding {
+            IntentBinding::Bound { action, .. } => assert_eq!(action, "real_ip_behind_cdn"),
+            other => panic!("the alias must bind, got {:?}", other),
+        }
+    }
+
+    /// The prompt must tell the model what the edge primitives do. The
+    /// generic "An executable primitive of this engine" line is not a
+    /// description the model can choose from.
+    #[test]
+    fn the_edge_primitives_are_described_in_the_prompt() {
+        let avail = vec![
+            "real_ip_behind_cdn".to_string(),
+            "cloudflare_bypass".to_string(),
+        ];
+        let catalogue = catalogue_for_prompt(&avail);
+        assert!(catalogue.contains("real_ip_behind_cdn"));
+        assert!(catalogue.contains("cloudflare_bypass"));
+        assert!(
+            !catalogue.contains("An executable primitive of this engine"),
+            "a catalogued primitive must not fall back to the generic line:\n{}",
+            catalogue
+        );
+        assert!(catalogue.contains("origin"));
+    }
+
+    // -----------------------------------------------------------------
+    // The per-surface primitives have to be recognisable
+    // -----------------------------------------------------------------
+
+    /// The per-surface primitives are minted from the observed surface,
+    /// so no static catalogue can list them — but the planner is shown
+    /// them in its prompt and will name them. When it does, the engine
+    /// must recognise the name rather than treat the step as prose.
+    #[test]
+    fn a_per_surface_primitive_is_recognised_in_free_text() {
+        assert_eq!(
+            named_action_or_surface_in_text("surface_probe:redis@6379 — read the keyspace"),
+            Some("surface_probe:redis@6379".to_string())
+        );
+        assert_eq!(
+            named_action_or_surface_in_text("run `nse_scan:smb@445` against the share"),
+            Some("nse_scan:smb@445".to_string())
+        );
+        assert_eq!(
+            named_action_or_surface_in_text("surface_probe:redis"),
+            Some("surface_probe:redis".to_string())
+        );
+    }
+
+    /// The catalogue scanner must keep working alongside the new one.
+    #[test]
+    fn the_catalogue_scanner_still_wins_for_its_own_names() {
+        assert_eq!(
+            named_action_or_surface_in_text("redteam_full: run the full red-team operation set"),
+            Some("redteam_full".to_string())
+        );
+        assert_eq!(
+            named_action_or_surface_in_text("api_discovery — enumerate the REST endpoints"),
+            Some("api_discovery".to_string())
+        );
+    }
+
+    /// A per-surface primitive named **without** its port binds when
+    /// exactly one open candidate carries that mode. The prompt prints the
+    /// port, but a model that writes "the redis listener" may drop it, and
+    /// refusing that round would be the engine refusing the very route it
+    /// had advertised.
+    #[test]
+    fn a_per_surface_primitive_named_without_its_port_binds_to_the_only_candidate() {
+        let avail = vec!["surface_probe:redis@6379".to_string()];
+        let binding = bind_intent("probe the redis listener", Some("surface_probe:redis"), &avail);
+        match binding {
+            IntentBinding::Bound { action, .. } => assert_eq!(action, "surface_probe:redis@6379"),
+            other => panic!("expected the port to be resolved, got {:?}", other),
+        }
+    }
+
+    /// Two listeners of the same class are **ambiguous**, and an ambiguous
+    /// name is refused rather than guessed. Doctrine §18.5 forbids
+    /// substituting a primitive the model did not name.
+    #[test]
+    fn an_ambiguous_per_surface_name_is_refused_rather_than_guessed() {
+        let avail = vec![
+            "surface_probe:redis@6379".to_string(),
+            "surface_probe:redis@6380".to_string(),
+        ];
+        let binding = bind_intent("probe the redis listener", Some("surface_probe:redis"), &avail);
+        match binding {
+            IntentBinding::NamedUnavailable { action } => assert_eq!(action, "surface_probe:redis"),
+            other => panic!("an ambiguous name must be refused, got {:?}", other),
+        }
+    }
+
+    /// The third binding layer — the one that resolves a direction to an
+    /// **observed surface** — must actually reach a surface the scan
+    /// found. This is the layer that makes the planner able to route to a
+    /// service the catalogue never imagined.
+    #[test]
+    fn the_third_binding_layer_resolves_a_direction_to_an_observed_surface() {
+        let port = crate::types::PortResult {
+            port: 6379,
+            proto: "tcp".into(),
+            open: true,
+            service: "redis".into(),
+            banner: Some("redis_version:7.2.4".into()),
+            product: None,
+            version: None,
+            http: None,
+            notes: Vec::new(),
+        };
+        let surfaces = crate::surface::build_surfaces("127.0.0.1", &[port]);
+        let avail = vec!["surface_probe:redis@6379".to_string()];
+
+        let binding = bind_intent_with_surfaces(
+            "check the exposed redis instance for an unauthenticated keyspace",
+            None,
+            &avail,
+            &surfaces,
+        );
+        match binding {
+            IntentBinding::Bound { action, .. } => assert_eq!(action, "surface_probe:redis@6379"),
+            other => panic!("the direction must bind to the observed surface, got {:?}", other),
+        }
     }
 
     /// An executable action the catalogue does not describe is still

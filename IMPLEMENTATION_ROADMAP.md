@@ -51,6 +51,13 @@ The following capabilities are present in the current source.
 | Native SMB2 share enumeration | `src/modules/smb.rs` | Implemented |
 | LinPEAS-style local privilege-escalation surface | `src/modules/privesc.rs` | Implemented |
 | Optional external scanner, ping, route, and SMB-tool execution | `src/modules/nmap.rs`, `src/modules/ping.rs`, `src/modules/hostinfo.rs` | Implemented |
+| Observed-surface model and target profiles | `src/surface.rs` | Implemented |
+| Native read-only service probes | `src/modules/service_probe.rs` | Implemented |
+| NSE script families as a first-class primitive | `src/modules/nse.rs` | Implemented |
+| Edge detection and origin discovery | `src/surface.rs`, `src/modules/cdn.rs` | Implemented |
+| Scenario-driven specialist delegation | `src/scenario.rs`, `src/modules/recursive_agent.rs` | Implemented |
+| Live-surface intent binding | `src/planner.rs` | Implemented |
+| Shared adjudication exchange (both engine paths) | `src/adjudication.rs`, `src/orchestrator.rs` | Implemented |
 
 ## Observed Release-Test Baseline
 
@@ -58,11 +65,11 @@ The release test suite was observed with `cargo test --profile test-release`:
 
 | Test group | Count |
 |---|---:|
-| Library unit tests | 389 |
+| Library unit tests | 439 |
 | Integration tests | 43 |
 | Binary tests | 0 |
 | Documentation tests | 0 |
-| **Total** | **432** |
+| **Total** | **482** |
 
 Integration-test breakdown:
 

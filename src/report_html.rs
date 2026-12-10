@@ -161,6 +161,7 @@ pub fn build_html(results: &ReconResults) -> String {
     // probed and produced nothing is *evidence*, and doctrine §15 says an
     // absent finding is never a clean surface — so the operator has to be
     // able to see which services were interrogated and which were not.
+    body.push_str(&cdn_block(results));
     body.push_str(&surface_probe_block(results));
     body.push_str(&kill_chain_graph_block(results));
     body.push_str(&attack_paths_graph_block(results));
@@ -3546,6 +3547,128 @@ fn surface_probe_block(results: &ReconResults) -> String {
             h.push_str("</ul>");
         }
     }
+
+    h.push_str(&section_close());
+    h
+}
+
+/// The origin-discovery section.
+///
+/// A CDN-fronted target presents the **edge's** behaviour, not the
+/// application's. This section records what the engine established about
+/// the edge and about the routes around it — and, crucially, what it did
+/// *not* establish: a hunt that found no unfiltered route is not a clean
+/// origin, it is an unresolved question.
+fn cdn_block(results: &ReconResults) -> String {
+    use crate::modules::cdn::OriginStatus;
+
+    let mut h = String::new();
+    h.push_str(&section_open("CDN Edge & Origin Discovery", "🧭"));
+
+    let Some(c) = results.cdn.as_ref() else {
+        h.push_str(
+            "<p class='muted'>This target did not answer through a CDN / WAF edge, so no origin \
+             hunt was run. A target that is not fronted is assessed directly.</p>",
+        );
+        h.push_str(&section_close());
+        return h;
+    };
+
+    h.push_str(&format!(
+        "<p>The target answered through <b>{}</b>. The addresses it answered on were \
+         <code>{}</code>.</p>",
+        html_escape(if c.edge.is_empty() { "a CDN / WAF edge" } else { &c.edge }),
+        if c.edge_addresses.is_empty() {
+            "<span class='muted'>not recorded</span>".to_string()
+        } else {
+            c.edge_addresses
+                .iter()
+                .map(|a| format!("<code>{}</code>", html_escape(a)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
+
+    if !c.edge_header_markers.is_empty() {
+        h.push_str(&format!(
+            "<p class='meta'>The edge was identified from the response headers it published: \
+             <code>{}</code>.</p>",
+            html_escape(&c.edge_header_markers.join(", "))
+        ));
+    }
+
+    // ---- the answer the operator is actually asking for --------------------
+    if c.found_unfiltered_route() {
+        h.push_str(&format!(
+            "<div class='finding-box high'><b>A route to the application was found that does not \
+             go through the edge.</b><br/>The following host(s) answered without the edge's \
+             headers: <code>{}</code>. The edge's protection therefore does not cover them.</div>",
+            html_escape(&c.unfiltered_hosts.join(", "))
+        ));
+    } else {
+        h.push_str(
+            "<div class='finding-box medium'><b>No unfiltered route to the origin was \
+             established.</b><br/>This is not a clean result: it means the names the engagement \
+             was allowed to resolve all point at the edge. The origin may still exist behind a \
+             name this engagement could not reach, or on an address outside the authorised \
+             perimeter.</div>",
+        );
+    }
+
+    // ---- the candidates -----------------------------------------------------
+    if !c.candidates.is_empty() {
+        h.push_str("<h3>Candidate hosts considered</h3>");
+        h.push_str(
+            "<table><thead><tr><th>Host</th><th>Address</th><th>Source</th><th>Outcome</th>\
+             <th>Note</th></tr></thead><tbody>",
+        );
+        for cand in &c.candidates {
+            let status_class = match cand.status {
+                OriginStatus::Unfiltered => "critical",
+                OriginStatus::EdgeFronted => "muted",
+                OriginStatus::OutOfScope => "medium",
+                OriginStatus::Unreachable => "muted",
+                OriginStatus::NotProbed => "medium",
+            };
+            h.push_str(&format!(
+                "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td>\
+                 <td class='{}'>{}</td><td>{}</td></tr>",
+                html_escape(&cand.host),
+                html_escape(&cand.address),
+                html_escape(&cand.source),
+                status_class,
+                html_escape(cand.status.label()),
+                html_escape(&cand.note),
+            ));
+        }
+        h.push_str("</tbody></table>");
+    }
+
+    if !c.out_of_scope_addresses.is_empty() {
+        h.push_str(&format!(
+            "<p class='meta'><b>{} address(es) outside the authorised perimeter were found and \
+             deliberately not contacted.</b> Probing them is the operator's decision, because the \
+             authorisation covers the domain and not the hosting provider's address space. The \
+             addresses are recorded here so that decision can be made deliberately: <code>{}\
+             </code>.</p>",
+            c.out_of_scope_addresses.len(),
+            html_escape(&c.out_of_scope_addresses.join(", "))
+        ));
+    }
+
+    if !c.notes.is_empty() {
+        h.push_str("<h3>What the hunt could not establish</h3><ul>");
+        for n in c.notes.iter().take(20) {
+            h.push_str(&format!("<li>{}</li>", html_escape(n)));
+        }
+        h.push_str("</ul>");
+    }
+
+    h.push_str(&format!(
+        "<p class='meta'>{} request(s) were issued by the hunt. Every request went through the \
+         engagement's scope gate, request budget and egress governor.</p>",
+        c.requests_issued
+    ));
 
     h.push_str(&section_close());
     h
@@ -7482,6 +7605,7 @@ mod tests {
             privesc: None,
             service_probes: None,
             nse: None,
+            cdn: None,
             coverage: Vec::new(),
             scope_denials: Vec::new(),
             egress_profile: String::new(),

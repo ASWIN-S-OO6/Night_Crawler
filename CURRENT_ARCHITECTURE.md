@@ -84,7 +84,11 @@ With no explicit `--module`, the fixed pipeline selects the full red-team operat
 | `src/report_view.rs` | The single authority on what is a finding: defensible set, hardening notes, proof basis, exploitation guidance |
 | `src/report_html.rs` | Self-contained graphical report generation |
 | `src/report_dashboard.rs` | Interactive dashboard: canonical finding list, shared filter state, cross-filter script, section navigation and per-section readings |
-| `src/surface.rs` | Observed-surface model: service classification, per-service routes, attacker-value ordering |
+| `src/surface.rs` | Observed-surface model: service classification, per-service routes, attacker-value ordering, target profiles, edge detection |
+| `src/scenario.rs` | Scenario definitions: the target profiles, the specialists each profile needs, the directions they are given |
+| `src/modules/service_probe.rs` | The 22 native protocol probes — read-only, single-shot, bounded response and timeouts |
+| `src/modules/nse.rs` | The NSE script-family primitive: script enumeration, the safety deny-list, XML extraction, verdict rules |
+| `src/modules/cdn.rs` | The edge origin hunt: candidate collection, one governed probe per candidate, the unfiltered-route verdict |
 | `src/types.rs` | Shared assessment data structures, results-schema version, findings de-duplication |
 | `src/config.rs` | Application, provider, dorking, and scan configuration |
 | `src/util.rs` | Target parsing, registrable-domain logic, safe path names, timestamps |
@@ -145,6 +149,41 @@ The default model budget in `src/ai.rs` is 40 turns, 400,000 prompt tokens, and 
 ### Decision Fallback
 
 The deterministic planner is not a temporary retry. After repeated model failures or malformed responses, the recursive engine permanently switches to evidence-driven action selection. The same fallback is used when no model client is available, including `--recursive --no-ai`.
+
+### The Vocabulary Is The Observed Surface
+
+The available-action list is built from the **surface model** — the services
+the scan actually found, classified from their banners and their products
+first and their port numbers last. Each surface carries its routes, and each
+route carries a severity and a rationale, so the model is choosing
+*questions* rather than function names. The per-surface primitives are
+minted from that model (`surface_probe:redis@6379`, `nse_scan:smb@445`),
+which means they do not exist until the target has them.
+
+The binding resolves in a fixed order — named primitive → legacy spelling →
+keyword scoring → observed surface — and reads the surface model **live**,
+so a direction can always be resolved against the surfaces the scan has
+actually found.
+
+The list is ordered by the target's **profile** (`src/surface.rs::profile_for`),
+not by the catalogue: the per-surface actions come first, then the general
+primitives in the profile's priority order, and `finish` is always last.
+
+### The Scenario Decides The Team
+
+Before the model decides anything, the engine derives the target's profile
+and spawns the specialists that profile needs (`src/scenario.rs`). The
+delegation is **engine-owned** and runs in the main OODA loop, after the
+observation and before the model's decision — so it survives a provider
+outage or a degraded model. Each specialist gets a named objective, a
+granted vocabulary expanded against the live surface model, and a step
+budget; a specialist that proposes an action the main loop already
+completed is re-prompted without spending a step.
+
+The edge case is the sharpest version: a target whose responses carry a
+CDN/WAF header has an **origin hunt** (`src/modules/cdn.rs`) and an
+alternate-port bypass, and both are **high-severity coverage gaps** until
+one of them establishes a route to the application.
 
 ## Red-Team Architecture
 

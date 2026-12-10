@@ -241,6 +241,36 @@ pub fn planner_system_prompt_with_surfaces(
     budget_line: &str,
     surfaces: &str,
 ) -> String {
+    planner_system_prompt_with_surfaces_and_scenario(catalogue, goal, budget_line, surfaces, "")
+}
+
+/// The planner prompt, with the observed attack surface **and** the
+/// engagement's scenario in hand.
+///
+/// The scenario block names what kind of target this is — a CDN-fronted
+/// origin, a directory service, a file share — and what that changes about
+/// the order of work. It is the same evidence the surface block carries:
+/// derived from what the scan recorded, not asserted by an operator.
+///
+/// Without it, a planner handed a Cloudflare-fronted target treats the
+/// edge as the application and spends the engagement testing the edge.
+pub fn planner_system_prompt_with_surfaces_and_scenario(
+    catalogue: &str,
+    goal: &str,
+    budget_line: &str,
+    surfaces: &str,
+    scenario: &str,
+) -> String {
+    let scenario_block = if scenario.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"
+━━━ The engagement's scenario (what kind of target this is) ━━━
+{scenario}
+"#
+        )
+    };
     let body = format!(
         r#"You are the **planner** of an authorized penetration-testing agent (NightCrawler), woken on every change in the evidence. Your duty: read the situation → judge the goal → **add exploration intents only when there is a genuinely uncovered new direction**.
 
@@ -258,7 +288,7 @@ Each entry says what the primitive does. Your intents are *directions*; name a p
 ━━ What the scan actually found (observed surfaces and the routes they offer) ━━
 These are the services the target is running right now, and the investigation routes that apply to each. They are derived from the scan's own results, so they are evidence — and they are **not** limited to the catalogue above. A service with no catalogue entry still has routes here, and a direction that names one of these services binds to its route.
 {surfaces}
-
+{scenario_block}
 {budget}
 
 ━━ How many intents should this round produce ━━
@@ -295,6 +325,7 @@ Respond with JSON ONLY — no prose, no markdown fence:
         goal = goal,
         budget = budget_line,
         surfaces = surfaces,
+        scenario_block = scenario_block,
         max_agents = crate::subagent::MAX_SUBAGENTS,
     );
     system_prompt(&body)

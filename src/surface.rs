@@ -221,11 +221,25 @@ impl ServiceClass {
             ServiceClass::Kubernetes => Some("kubernetes"),
             ServiceClass::Jenkins => Some("jenkins"),
             ServiceClass::Git => Some("git"),
+            ServiceClass::Mqtt => Some("mqtt"),
+            ServiceClass::Nfs => Some("nfs"),
+            ServiceClass::Tftp => Some("tftp"),
+            ServiceClass::Radius => Some("radius"),
+            ServiceClass::Winrm => Some("winrm"),
             // HTTPS carries its own mode so the native probe speaks TLS
             // to it. A TLS service probed over plain HTTP records a
             // transport error, not the service's own answer.
             ServiceClass::Http => Some("http"),
             ServiceClass::Https => Some("https"),
+            // The generic banner grab. An unidentified service is still a
+            // surface, and its banner is the cheapest way to learn what it
+            // actually is — but the route table declared `surface_probe`
+            // with mode `banner` while the class exposed no probe mode at
+            // all, so the primitive was advertised and then always
+            // deferred. The route table and the class mapping now agree.
+            ServiceClass::Unknown => Some("banner"),
+            // SMB, NetBIOS, LDAP and DNS are covered by dedicated
+            // modules rather than by a native probe.
             _ => None,
         }
     }
@@ -458,6 +472,16 @@ pub struct Route {
 }
 
 impl Route {
+    /// Is this primitive dispatched against **one specific surface**?
+    ///
+    /// The two surface primitives are dispatched by prefix and take a
+    /// `:mode` suffix that names the surface. The rest are dispatched by
+    /// exact name and cover the whole target, so a port suffix on them
+    /// would name an action the dispatcher cannot run.
+    pub fn is_per_surface(&self) -> bool {
+        matches!(self.primitive, "surface_probe" | "nse_scan")
+    }
+
     /// The parameterised action name for this route.
     ///
     /// A route that names a mode is dispatched as `primitive:mode`, so the
@@ -469,6 +493,49 @@ impl Route {
             None => self.primitive.to_string(),
         }
     }
+}
+
+/// A surface primitive's action name, decomposed.
+///
+/// The name is `primitive:mode@port` — for example
+/// `surface_probe:redis@6379`. The port is what makes the name
+/// **per-surface**: two Redis listeners on different ports are two
+/// different pieces of work, and a name without the port collapsed them
+/// into one ledger entry. Doctrine §7 then treated the second surface's
+/// probe as a repeat, and the report claimed an unexamined surface had
+/// been examined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceAction {
+    /// The primitive — `surface_probe` or `nse_scan`.
+    pub primitive: String,
+    /// The mode — `redis`, `http`, `banner`, …
+    pub mode: String,
+    /// The port, when the name carried one.
+    pub port: Option<u16>,
+}
+
+/// Decompose a surface action name.
+///
+/// A name without a port (`surface_probe:redis`) parses fine: it is the
+/// class-level form, and the dispatcher resolves it against the observed
+/// surfaces the same way it always did.
+pub fn parse_surface_action(action: &str) -> Option<SurfaceAction> {
+    let (primitive, rest) = action.split_once(':')?;
+    if !matches!(primitive, "surface_probe" | "nse_scan") {
+        return None;
+    }
+    let (mode, port) = match rest.rsplit_once('@') {
+        Some((m, p)) => (m.to_string(), p.parse::<u16>().ok()),
+        None => (rest.to_string(), None),
+    };
+    if mode.is_empty() {
+        return None;
+    }
+    Some(SurfaceAction {
+        primitive: primitive.to_string(),
+        mode,
+        port,
+    })
 }
 
 /// The routes for each service class.
@@ -852,7 +919,7 @@ static WINRM_ROUTES: &[Route] = &[Route {
     mode: Some("winrm"),
 }];
 
-static UNKNOWN_ROUTES: &[Route] = &[Route {
+pub static UNKNOWN_ROUTES: &[Route] = &[Route {
     id: "unknown.banner",
     title: "Read the unidentified service's banner",
     primitive: "surface_probe",
@@ -900,8 +967,25 @@ impl Surface {
         self.routes
             .iter()
             .copied()
-            .filter(|r| !executed(&r.action_name()))
+            .filter(|r| !executed(&self.route_action_name(r)))
             .collect()
+    }
+
+    /// The action name for one of this surface's routes.
+    ///
+    /// The per-surface primitives carry the port, so the action ledger
+    /// records *"we probed redis on 6379"* and *"we probed redis on
+    /// 6380"* as two different pieces of work. Without the port they
+    /// collapsed into one entry, doctrine §7 read the second as a repeat,
+    /// and an unexamined surface was reported as examined.
+    pub fn route_action_name(&self, route: &Route) -> String {
+        if !route.is_per_surface() {
+            return route.action_name();
+        }
+        match route.mode {
+            Some(m) => format!("{}:{}@{}", route.primitive, m, self.port),
+            None => format!("{}@{}", route.primitive, self.port),
+        }
     }
 }
 
@@ -1077,6 +1161,444 @@ fn class_for_port(port: u16) -> Option<ServiceClass> {
     })
 }
 
+/// The kind of target the scan observed.
+///
+/// The profile is what turns *"run the catalogue in order"* into *"run the
+/// route that fits what is actually there"*. A web target and a file-share
+/// target have almost nothing in common, and an engagement that treated
+/// them alike either spent its depth on modules that could not apply or
+/// never reached the one that mattered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetProfile {
+    /// A web application behind HTTP(S).
+    Web,
+    /// A directory service (LDAP / Active Directory).
+    Directory,
+    /// A file share (SMB / NetBIOS / NFS).
+    FileShare,
+    /// A database (MySQL, PostgreSQL, MongoDB, Elasticsearch).
+    Database,
+    /// A cache / key-value datastore (Redis, Memcached).
+    Cache,
+    /// A container or orchestration API (Docker, Kubernetes).
+    Container,
+    /// A remote-management surface (SSH, RDP, VNC, Telnet, WinRM, FTP).
+    RemoteAccess,
+    /// A mail server (SMTP, POP3, IMAP).
+    Mail,
+    /// A network service (DNS, SNMP, TFTP, RADIUS, MQTT).
+    Network,
+    /// A source-control or CI surface (Git, Jenkins).
+    DevOps,
+    /// A CDN or WAF edge in front of the real service.
+    ///
+    /// The edge is not the target's application. Every request the
+    /// edge answers is a request to *the edge*, and the edge's own
+    /// behaviour is not the origin's behaviour — so the order of work
+    /// changes completely: find the origin first, then test it.
+    EdgeFronted,
+    /// Nothing identified yet.
+    Unknown,
+}
+
+impl TargetProfile {
+    /// The stable label used in the report and in the planner prompt.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TargetProfile::Web => "web",
+            TargetProfile::Directory => "directory",
+            TargetProfile::FileShare => "file-share",
+            TargetProfile::Database => "database",
+            TargetProfile::Cache => "cache",
+            TargetProfile::Container => "container",
+            TargetProfile::RemoteAccess => "remote-access",
+            TargetProfile::Mail => "mail",
+            TargetProfile::Network => "network",
+            TargetProfile::DevOps => "devops",
+            TargetProfile::EdgeFronted => "edge-fronted",
+            TargetProfile::Unknown => "unknown",
+        }
+    }
+
+    /// The human-readable name.
+    pub fn label(&self) -> &'static str {
+        match self {
+            TargetProfile::Web => "web application",
+            TargetProfile::Directory => "directory service",
+            TargetProfile::FileShare => "file share",
+            TargetProfile::Database => "database service",
+            TargetProfile::Cache => "cache or key-value datastore",
+            TargetProfile::Container => "container or orchestration API",
+            TargetProfile::RemoteAccess => "remote-management service",
+            TargetProfile::Mail => "mail service",
+            TargetProfile::Network => "network service",
+            TargetProfile::DevOps => "source-control or CI surface",
+            TargetProfile::EdgeFronted => "CDN/WAF edge in front of the origin",
+            TargetProfile::Unknown => "unidentified target",
+        }
+    }
+
+    /// Which family a service class belongs to.
+    pub fn for_class(class: ServiceClass) -> TargetProfile {
+        match class {
+            ServiceClass::Http | ServiceClass::Https => TargetProfile::Web,
+            ServiceClass::Ldap | ServiceClass::Adcs => TargetProfile::Directory,
+            ServiceClass::Smb | ServiceClass::Netbios | ServiceClass::Nfs => {
+                TargetProfile::FileShare
+            }
+            ServiceClass::Mysql
+            | ServiceClass::Postgres
+            | ServiceClass::Mongo
+            | ServiceClass::Elasticsearch => TargetProfile::Database,
+            ServiceClass::Redis | ServiceClass::Memcached => TargetProfile::Cache,
+            ServiceClass::Docker | ServiceClass::Kubernetes => TargetProfile::Container,
+            ServiceClass::Ssh
+            | ServiceClass::Rdp
+            | ServiceClass::Vnc
+            | ServiceClass::Telnet
+            | ServiceClass::Winrm
+            | ServiceClass::Ftp
+            | ServiceClass::Ftps => TargetProfile::RemoteAccess,
+            ServiceClass::Smtp | ServiceClass::Pop3 | ServiceClass::Imap => TargetProfile::Mail,
+            ServiceClass::Dns
+            | ServiceClass::Snmp
+            | ServiceClass::Tftp
+            | ServiceClass::Radius
+            | ServiceClass::Mqtt => TargetProfile::Network,
+            ServiceClass::Git | ServiceClass::Jenkins => TargetProfile::DevOps,
+            ServiceClass::Unknown => TargetProfile::Unknown,
+        }
+    }
+}
+
+/// The families present on a target, most prominent first.
+///
+/// The prominence of a family is the summed attacker-value of the
+/// surfaces in it, so a single exposed Docker API outranks a dozen
+/// low-value DNS resolvers.
+pub fn families_for(surfaces: &[Surface]) -> Vec<TargetProfile> {
+    let mut scored: Vec<(TargetProfile, u32)> = Vec::new();
+    for s in surfaces {
+        let family = TargetProfile::for_class(s.class);
+        match scored.iter_mut().find(|(f, _)| *f == family) {
+            Some((_, score)) => *score += s.weight(),
+            None => scored.push((family, s.weight())),
+        }
+    }
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.into_iter().map(|(f, _)| f).collect()
+}
+
+/// The dominant family of a target.
+pub fn profile_for(surfaces: &[Surface]) -> TargetProfile {
+    families_for(surfaces)
+        .into_iter()
+        .next()
+        .unwrap_or(TargetProfile::Unknown)
+}
+
+/// The general primitives, ordered for this profile.
+///
+/// The order is the attacker's. For a web target the TLS certificate and
+/// the endpoint inventory come before the directory wordlist; for a
+/// directory target the generic LDAP read comes before the ACL analysis;
+/// for a file share the share enumeration comes before anything else. A
+/// fixed catalogue order did the opposite — it ran the wordlist against a
+/// database and never read the directory it had been shown.
+///
+/// Primitives that the profile does not mention keep their relative order
+/// at the end, so a new module is never silently dropped.
+pub fn primitive_priority(profile: TargetProfile) -> &'static [&'static str] {
+    match profile {
+        TargetProfile::Web => &[
+            "port_scan",
+            "service_detect",
+            "tls_capture",
+            "api_discovery",
+            "web_dir_enum",
+            "redteam_full",
+            "zap_scan",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Directory => &[
+            "port_scan",
+            "service_detect",
+            "ldap_enum",
+            "ad_enum",
+            "tls_capture",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::FileShare => &[
+            "port_scan",
+            "service_detect",
+            "netbios_smb",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Database => &[
+            "port_scan",
+            "service_detect",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Cache => &[
+            "port_scan",
+            "service_detect",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Container => &[
+            "port_scan",
+            "service_detect",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::RemoteAccess => &[
+            "port_scan",
+            "service_detect",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Mail => &[
+            "port_scan",
+            "service_detect",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Network => &[
+            "port_scan",
+            "service_detect",
+            "snmp_enum",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::DevOps => &[
+            "port_scan",
+            "service_detect",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::EdgeFronted => &[
+            // The edge hides the origin, so the origin hunt comes before
+            // any vulnerability work: testing the edge proves nothing
+            // about the application the operator actually cares about.
+            "port_scan",
+            "service_detect",
+            "dns_recon",
+            "subdomain_enum",
+            "real_ip_detection",
+            "real_ip_behind_cdn",
+            "cloudflare_bypass",
+            "tls_capture",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+        TargetProfile::Unknown => &[
+            "port_scan",
+            "service_detect",
+            "dns_recon",
+            "subdomain_enum",
+            "cve_mapping",
+            "attack_path_gen",
+            "exploitation_recs",
+        ],
+    }
+}
+
+/// Is this action a per-surface primitive?
+///
+/// The per-surface primitives are the two that name a mode and a port
+/// (`surface_probe:redis@6379`, `nse_scan:smb@445`). They are
+/// distinguished from the class-wide module actions (`netbios_smb`,
+/// `ldap_enum`) and from the pivot actions (`pivot_domain:example.com`),
+/// which also carry a colon but are not surface primitives.
+pub fn is_surface_action(action: &str) -> bool {
+    action.starts_with("surface_probe:") || action.starts_with("nse_scan:")
+}
+
+/// Order executable actions for a target profile.
+///
+/// The order is the attacker's for **this** target, not the catalogue's.
+/// The observed-surface actions keep their own order — the surface model
+/// already sorts them by severity and attacker value — and the general
+/// primitives are ordered by the profile's priority list. A primitive the
+/// profile does not mention keeps its relative order at the end, so a new
+/// module is never silently dropped.
+///
+/// `finish` is always last: it is the stop control, not a piece of work.
+pub fn order_actions(profile: TargetProfile, actions: Vec<String>) -> Vec<String> {
+    let priority = primitive_priority(profile);
+    let (surface_actions, general): (Vec<String>, Vec<String>) =
+        actions.into_iter().partition(|a| is_surface_action(a));
+    let mut ranked: Vec<String> = Vec::new();
+    for wanted in priority {
+        if let Some(a) = general.iter().find(|g| g.as_str() == *wanted) {
+            ranked.push(a.clone());
+        }
+    }
+    for g in &general {
+        if g == "finish" {
+            continue;
+        }
+        if !ranked.iter().any(|r| r == g) {
+            ranked.push(g.clone());
+        }
+    }
+    let mut out = surface_actions;
+    out.extend(ranked);
+    if general.iter().any(|g| g == "finish") {
+        out.push("finish".to_string());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. CDN / edge detection.
+// ---------------------------------------------------------------------------
+
+/// The edge fronting the target, when one was recognised.
+///
+/// The evidence is what the edge itself said: the `server` header, the
+/// `cf-ray` request identifier, the `cf-cache-status` cache header, or
+/// the `x-...-cdn` headers other edges publish. Nothing here is a guess
+/// from an IP range — an address belonging to a CDN's network does not
+/// prove the response came through that CDN, and doctrine §13.3 does not
+/// allow a location to stand in for an observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeFlavor {
+    Cloudflare,
+    Akamai,
+    Fastly,
+    AwsCloudFront,
+    AzureCdn,
+    GoogleCdn,
+    Sucuri,
+    Incapsula,
+    Other,
+}
+
+impl EdgeFlavor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EdgeFlavor::Cloudflare => "cloudflare",
+            EdgeFlavor::Akamai => "akamai",
+            EdgeFlavor::Fastly => "fastly",
+            EdgeFlavor::AwsCloudFront => "aws-cloudfront",
+            EdgeFlavor::AzureCdn => "azure-cdn",
+            EdgeFlavor::GoogleCdn => "google-cdn",
+            EdgeFlavor::Sucuri => "sucuri",
+            EdgeFlavor::Incapsula => "incapsula",
+            EdgeFlavor::Other => "cdn",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            EdgeFlavor::Cloudflare => "Cloudflare",
+            EdgeFlavor::Akamai => "Akamai",
+            EdgeFlavor::Fastly => "Fastly",
+            EdgeFlavor::AwsCloudFront => "AWS CloudFront",
+            EdgeFlavor::AzureCdn => "Azure CDN",
+            EdgeFlavor::GoogleCdn => "Google CDN",
+            EdgeFlavor::Sucuri => "Sucuri CloudProxy",
+            EdgeFlavor::Incapsula => "Imperva/Incapsula",
+            EdgeFlavor::Other => "a content delivery network",
+        }
+    }
+
+    /// The specific bypass routes this edge is known for.
+    ///
+    /// These are *directions*, not exploits: each names a read-only
+    /// technique that finds the origin or a less-filtered route to it.
+    pub fn bypass_directions(&self) -> &'static [&'static str] {
+        match self {
+            EdgeFlavor::Cloudflare => &[
+                "read the certificate transparency log for names the edge does not front",
+                "check the historical DNS records for an address the edge did not take over",
+                "look for a mail, FTP or direct-IP host on the same estate that the edge does not proxy",
+                "check whether a non-standard port answers on the same address without the edge's headers",
+            ],
+            _ => &[
+                "read the certificate transparency log for names the edge does not front",
+                "check the historical DNS records for an address the edge did not take over",
+                "look for a sibling host on the same estate that the edge does not proxy",
+            ],
+        }
+    }
+}
+
+/// Recognise a CDN/WAF edge from the response headers the engine recorded.
+///
+/// The header set is what the edge itself published. A response with no
+/// edge header returns `None` — an unremarkable web server is not a CDN,
+/// and claiming otherwise would put the engine on the origin hunt for a
+/// target that has none.
+pub fn detect_edge(headers: &str) -> Option<EdgeFlavor> {
+    let h = headers.to_ascii_lowercase();
+    if h.contains("cf-ray") || h.contains("cf-cache-status") || h.contains("cloudflare") {
+        return Some(EdgeFlavor::Cloudflare);
+    }
+    if h.contains("x-akamai") || h.contains("akamai") {
+        return Some(EdgeFlavor::Akamai);
+    }
+    if h.contains("x-fastly") || h.contains("fastly-io") {
+        return Some(EdgeFlavor::Fastly);
+    }
+    if h.contains("x-amz-cf") || h.contains("cloudfront") {
+        return Some(EdgeFlavor::AwsCloudFront);
+    }
+    if h.contains("x-azure-ref") || h.contains("x-msedge-ref") {
+        return Some(EdgeFlavor::AzureCdn);
+    }
+    if h.contains("x-goog-") || h.contains("googleusercontent") {
+        return Some(EdgeFlavor::GoogleCdn);
+    }
+    if h.contains("x-sucuri") || h.contains("sucuri") {
+        return Some(EdgeFlavor::Sucuri);
+    }
+    if h.contains("x-iinfo") || h.contains("incapsula") {
+        return Some(EdgeFlavor::Incapsula);
+    }
+    None
+}
+
+/// Does this text carry an edge marker?
+///
+/// The same markers as `detect_edge`, but for a free-text blob — a
+/// banner, a probe observation, a header dump. Used where the headers
+/// are not kept in one field.
+pub fn mentions_edge(text: &str) -> Option<EdgeFlavor> {
+    detect_edge(text)
+}
+
+/// Rank a severity label for ordering.
+///
+/// Higher is more severe. The labels are the engine's own
+/// (`critical`, `high`, `medium`, `low`), so this is the one place that
+/// knows how they rank.
+pub fn severity_rank(label: &str) -> u8 {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "critical" => 5,
+        "high" => 4,
+        "medium" => 3,
+        "low" => 2,
+        _ => 1,
+    }
+}
+
 /// Build the observed-surface model from the port table.
 ///
 /// Only **open** TCP ports become surfaces. A UDP port the scanner
@@ -1094,7 +1616,20 @@ pub fn build_surfaces(host: &str, ports: &[PortResult]) -> Vec<Surface> {
             // unknown surface rather than disappearing.
         }
         let class = classify_port(p);
-        let routes = routes_for(class).to_vec();
+        let mut routes = routes_for(class).to_vec();
+        // The routes of one surface are ordered by the severity of the
+        // question they answer, so the gap list, the planner prompt and
+        // the deterministic planner all read "the serious question first".
+        //
+        // A web surface, for example, carries a low-severity native read
+        // and a high-severity published-weakness sweep. Listing the cheap
+        // read first made the fallback planner spend its first turn on it
+        // while the high-severity route waited.
+        routes.sort_by(|a, b| {
+            severity_rank(b.severity)
+                .cmp(&severity_rank(a.severity))
+                .then_with(|| a.id.cmp(b.id))
+        });
         out.push(Surface {
             host: host.to_string(),
             port: p.port,
@@ -1192,6 +1727,202 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].class, ServiceClass::Unknown);
         assert!(s[0].routes.iter().any(|r| r.primitive == "surface_probe"));
+    }
+
+    // ==================================================================
+    // The target decides the order of work (defect 4).
+    // ==================================================================
+
+    #[test]
+    fn a_web_target_and_a_file_share_target_get_different_orders() {
+        let web = order_actions(
+            TargetProfile::Web,
+            vec![
+                "port_scan".into(),
+                "zap_scan".into(),
+                "cve_mapping".into(),
+                "netbios_smb".into(),
+                "surface_probe:http".into(),
+                "finish".into(),
+            ],
+        );
+        let share = order_actions(
+            TargetProfile::FileShare,
+            vec![
+                "port_scan".into(),
+                "zap_scan".into(),
+                "cve_mapping".into(),
+                "netbios_smb".into(),
+                "surface_probe:http".into(),
+                "finish".into(),
+            ],
+        );
+        assert_ne!(web, share, "the order must follow the target, not a catalogue");
+    }
+
+    #[test]
+    fn the_file_share_profile_reaches_the_directory_before_the_web_scanner() {
+        let ordered = order_actions(
+            TargetProfile::FileShare,
+            vec![
+                "zap_scan".into(),
+                "netbios_smb".into(),
+                "port_scan".into(),
+                "finish".into(),
+            ],
+        );
+        let smb = ordered.iter().position(|a| a == "netbios_smb").unwrap();
+        let zap = ordered.iter().position(|a| a == "zap_scan").unwrap();
+        assert!(
+            smb < zap,
+            "the directory must be read before the web-only scanner: {ordered:?}"
+        );
+    }
+
+    #[test]
+    fn the_surface_routes_lead_the_general_primitives() {
+        let ordered = order_actions(
+            TargetProfile::Web,
+            vec![
+                "port_scan".into(),
+                "cve_mapping".into(),
+                "surface_probe:http".into(),
+                "nse_scan:http".into(),
+                "finish".into(),
+            ],
+        );
+        let first_general = ordered
+            .iter()
+            .position(|a| !is_surface_action(a) && a != "finish")
+            .unwrap();
+        let last_surface = ordered
+            .iter()
+            .rposition(|a| is_surface_action(a))
+            .unwrap();
+        assert!(
+            last_surface < first_general,
+            "the routes the scan's own results imply must come first: {ordered:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_per_surface_primitives_are_surface_actions() {
+        assert!(is_surface_action("surface_probe:http"));
+        assert!(is_surface_action("nse_scan:smb"));
+        assert!(!is_surface_action("surface_probe"));
+        assert!(!is_surface_action("nse_scan"));
+        assert!(!is_surface_action("port_scan"));
+    }
+
+    #[test]
+    fn finish_is_always_last_however_the_profile_orders_the_rest() {
+        for profile in [
+            TargetProfile::Web,
+            TargetProfile::Directory,
+            TargetProfile::FileShare,
+            TargetProfile::Database,
+            TargetProfile::EdgeFronted,
+            TargetProfile::Unknown,
+        ] {
+            let ordered = order_actions(
+                profile,
+                vec!["finish".into(), "port_scan".into(), "cve_mapping".into()],
+            );
+            assert_eq!(
+                ordered.last().map(String::as_str),
+                Some("finish"),
+                "the stop control must always be offered last for {profile:?}: {ordered:?}"
+            );
+        }
+    }
+
+    // ==================================================================
+    // The edge-fronted profile (defect 5).
+    // ==================================================================
+
+    #[test]
+    fn the_edge_profile_hunts_the_origin_before_it_maps_the_application() {
+        let priority = primitive_priority(TargetProfile::EdgeFronted);
+        let pos = |name: &str| priority.iter().position(|p| *p == name);
+        assert!(pos("real_ip_detection").is_some(), "{priority:?}");
+        assert!(pos("real_ip_behind_cdn").is_some(), "{priority:?}");
+        assert!(pos("cloudflare_bypass").is_some(), "{priority:?}");
+        assert!(
+            pos("real_ip_behind_cdn") < pos("cve_mapping"),
+            "the origin hunt must precede the version mapping: {priority:?}"
+        );
+        assert!(
+            pos("cloudflare_bypass") < pos("attack_path_gen"),
+            "the edge must be assessed before the paths are drawn: {priority:?}"
+        );
+    }
+
+    #[test]
+    fn the_edge_profile_is_not_the_web_profile() {
+        assert_ne!(
+            primitive_priority(TargetProfile::EdgeFronted),
+            primitive_priority(TargetProfile::Web),
+            "an edge-fronted target is not an ordinary web target"
+        );
+    }
+
+    #[test]
+    fn a_cloudflare_response_is_recognised_as_an_edge() {
+        assert_eq!(
+            detect_edge("cf-ray: 8a1b2c3d4e5f6789\ncf-cache-status: DYNAMIC\nserver: cloudflare"),
+            Some(EdgeFlavor::Cloudflare)
+        );
+        assert_eq!(
+            detect_edge("server: cloudflare"),
+            Some(EdgeFlavor::Cloudflare)
+        );
+    }
+
+    #[test]
+    fn the_other_edges_are_recognised_too() {
+        assert_eq!(
+            detect_edge("x-akamai-transformed: 1"),
+            Some(EdgeFlavor::Akamai)
+        );
+        assert_eq!(
+            detect_edge("x-amz-cf-id: abc123"),
+            Some(EdgeFlavor::AwsCloudFront)
+        );
+        assert_eq!(
+            detect_edge("x-fastly-request-id: abc"),
+            Some(EdgeFlavor::Fastly)
+        );
+        assert_eq!(
+            detect_edge("x-azure-ref: abc"),
+            Some(EdgeFlavor::AzureCdn)
+        );
+    }
+
+    #[test]
+    fn an_ordinary_response_is_not_an_edge() {
+        assert_eq!(
+            detect_edge("server: nginx\ncontent-type: text/html"),
+            None
+        );
+        assert_eq!(detect_edge(""), None);
+        assert_eq!(mentions_edge("nginx/1.24.0"), None);
+    }
+
+    #[test]
+    fn an_address_in_a_cdn_network_is_not_evidence_of_an_edge() {
+        // The engine must not decide "this is Cloudflare" from a whois
+        // record; only the response headers count.
+        assert_eq!(mentions_edge("104.16.123.45"), None);
+    }
+
+    #[test]
+    fn the_edge_flavor_names_the_technique_it_suggests() {
+        let cf = EdgeFlavor::Cloudflare;
+        assert!(!cf.bypass_directions().is_empty());
+        assert!(cf
+            .bypass_directions()
+            .iter()
+            .any(|d| d.to_ascii_lowercase().contains("origin") || d.to_ascii_lowercase().contains("dns")));
     }
 
     #[test]

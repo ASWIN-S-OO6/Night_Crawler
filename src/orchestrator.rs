@@ -1131,6 +1131,7 @@ async fn run_scan_inner(
                 privesc: None,
                 service_probes: service_probes.clone(),
                 nse: nse_results.clone(),
+                cdn: None,
                 coverage: Vec::new(),
                 scope_denials: Vec::new(),
                 egress_profile: String::new(),
@@ -2922,6 +2923,10 @@ fn assemble_results(    cve_refs: &[DorkResult],
         privesc: privesc.clone(),
         service_probes: service_probes.clone(),
         nse: nse.clone(),
+        // The fixed-phase pipeline does not run the origin hunt; the
+        // field stays empty rather than absent so the renderer can rely
+        // on it.
+        cdn: None,
         coverage: Vec::new(),
         scope_denials: Vec::new(),
         egress_profile: String::new(),

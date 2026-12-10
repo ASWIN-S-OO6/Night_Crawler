@@ -269,6 +269,7 @@ fn fixture() -> ReconResults {
         privesc: None,
         service_probes: None,
         nse: None,
+        cdn: None,
         coverage: vec![],
         scope_denials: vec![],
         egress_profile: "balanced".into(),

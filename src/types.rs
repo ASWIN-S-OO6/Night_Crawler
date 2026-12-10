@@ -1147,6 +1147,13 @@ pub struct ReconResults {
     /// present an unexamined surface as clean.
     #[serde(default)]
     pub coverage_gaps: Vec<crate::modules::recursive_agent::CoverageGap>,
+    /// The origin-discovery result for an edge-fronted target.
+    ///
+    /// `None` when the target did not answer through a CDN/WAF edge, or
+    /// when the origin hunt never ran. An empty report is not a clean
+    /// answer: it says the hunt ran and found nothing it could confirm.
+    #[serde(default)]
+    pub cdn: Option<crate::modules::cdn::CdnOriginReport>,
     /// Why the engagement stopped — the terminal decision, in the engine's
     /// own words.
     ///

@@ -39,6 +39,13 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | Route tracing and hop enrichment | `src/modules/hostinfo.rs`, `src/modules/geo.rs` | Implemented | Optional system route tracer plus geolocation enrichment |
 | Version-based vulnerability fingerprinting | `src/modules/vulns.rs` | Implemented | Local product and configuration matching |
 | CVE enrichment | `src/modules/cve.rs` | Implemented | NVD with CIRCL fallback; version matches are not confirmed findings |
+| Observed-surface model | `src/surface.rs` | Implemented | Services classified from banner and product first, port last; each surface carries its routes with a severity and a rationale |
+| Target profiles and action ordering | `src/surface.rs` | Implemented | The available-action list is ordered by the target's profile, not by the catalogue; `finish` is always last |
+| Native service probes | `src/modules/service_probe.rs` | Implemented | 22 protocol modes (ssh, ftp, telnet, rdp, vnc, smtp, pop3, imap, mysql, postgres, redis, memcached, mongodb, elasticsearch, docker, kubernetes, jenkins, git, http/https, winrm, mqtt, nfs, tftp, radius). Read-only, single-shot, 64 KiB response cap, 8 s connect timeout. A failed probe becomes a note, never a clean result |
+| NSE script families | `src/modules/nse.rs` | Implemented | The engine enumerates the scripts itself, applies its own deny-list (`intrusive`, `exploit`, `dos`, `broadcast`, `auth`, and any name containing `brute`), and passes an explicit list. Service detection is required, or the port rules silently skip every script. The refused scripts are recorded |
+| Edge (CDN/WAF) detection | `src/surface.rs` | Implemented | Recognised from response headers only — `cf-ray`, `cf-cache-status`, `x-akamai`, `x-fastly`, `x-amz-cf`, `x-azure-ref`, `x-goog-`, `x-sucuri`, `x-iinfo`. A CDN network address is not evidence of an edge |
+| Edge origin discovery | `src/modules/cdn.rs` | Implemented | Candidates from the target's own DNS, mail exchangers, certificate names and resolved addresses; the edge's own addresses are filtered out; each candidate is probed once through the governed request path; a response without the edge's headers is an unfiltered route |
+| Edge coverage gaps | `src/modules/recursive_agent.rs` | Implemented | The origin hunt and the alternate-port bypass are high-severity gaps until one succeeds — a medium gap would let the engagement finish with the application's surface entirely unknown |
 
 ## Identity and Privilege Escalation
 
@@ -92,6 +99,9 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | Plan store and completed-action reconciliation | `src/planner.rs` | Implemented | Doctrine §7 repeats are vetoed; the plan survives between rounds |
 | Goal-proof verification | `src/planner.rs` | Implemented | A goal claim is matched against the findings register, not believed |
 | Specialist sub-agents | `src/subagent.rs`, `src/modules/recursive_agent.rs` | Implemented | Bounded vocabulary, bounded steps, `finish` never granted |
+| Scenario-driven delegation | `src/scenario.rs`, `src/modules/recursive_agent.rs` | Implemented | The target's profile decides the team; the delegation is engine-owned and runs in the main loop, so it survives provider loss |
+| Per-surface primitive binding | `src/planner.rs` | Implemented | The binding order is named primitive → legacy spelling → keyword scoring → observed surface; the surface model is read live and only executable routes are bound |
+| Actionable binding refusals | `src/modules/recursive_agent.rs` | Implemented | A named primitive the engine cannot run is refused, never substituted; an ambiguous refusal names the candidates the engine actually offers |
 | Finding adjudication | `src/adjudication.rs` | Implemented | Prosecutor → defender → judge, with a deterministic ceiling and a citation gate |
 | Recorded adjudication authority | `src/adjudication.rs` | Implemented | `decided_by` records model judge versus engine evidence gate |
 | Findings register | `src/types.rs`, `src/state.rs` | Implemented | `ReconResults::vulns` is authoritative |
@@ -116,6 +126,8 @@ A CLI option, display label, prompt instruction, report string, or generated com
 | Cross-filtering report dashboard | `src/report_dashboard.rs` | Implemented | One shared filter state across the findings table, heatmap, timeline, topology and attack-path views; collapsible sections with scroll-spy navigation and per-section readings |
 | Dashboard runtime proof | `tests/dashboard_js.rs` | Implemented | The shipped dashboard script is executed against the rendered HTML in a real JS engine (Boa, dev-dependency only); the engine is never compiled into the shipped binary |
 | Archived-engagement re-render | `src/main.rs`, `src/report.rs` | Implemented | `--render-from` rebuilds the artefact set without contacting the target |
+| Edge and origin report section | `src/report_html.rs` | Implemented | `CDN Edge & Origin Discovery` — the edge's identity, the candidate table, the unfiltered-route verdict, and the out-of-scope addresses deliberately not contacted |
+| Surface-probe and NSE report section | `src/report_html.rs` | Implemented | `Observed Service Probes & NSE Script Families` — every native probe, every script the policy refused, every script output, and the explicit statement that an empty result is a coverage gap rather than a clean surface |
 | Persistent scope document | `src/assessment.rs` | Implemented | `scope.md` |
 | Persistent engagement state | `src/assessment.rs` | Implemented | `state.md` |
 | Persistent asset inventory | `src/assessment.rs` | Implemented | `assets.json` |
@@ -151,7 +163,6 @@ No implementation module exists for the capabilities below.
 | External active web-scanner process | Not integrated | `src/modules/webscan.rs` uses internal Rust HTTP probes |
 | Hidden configuration discovery | Not implemented | No corresponding module |
 | JavaScript deep-analysis engine | Not implemented | Discovery extracts endpoint-like strings; no dedicated deep-analysis module |
-| Real-origin discovery | Not implemented | No corresponding module |
 | Secret-pattern discovery module | Not implemented | No corresponding module |
 | Credential discovery | Not implemented | No corresponding module; the report's Credential Map and Credential Reuse Heatmap therefore render as **NOT EXERCISED** rather than as an empty (misleadingly clean) result |
 | Recursive subdomain enumeration | Not implemented | Current discovery combines a certificate query and one dictionary pass |
@@ -175,3 +186,5 @@ No implementation module exists for the capabilities below.
 - Display names are not integration evidence.
 - The Active Directory and local privilege-escalation modules **read** their facts; they do not exploit them. A DCSync right is reported as a granted right on the domain object's descriptor — the engagement did not request a replication, and a Kerberoastable account is reported as a candidate — no ticket was requested and no hash was cracked.
 - The local privilege-escalation checks describe the **running host**, which is the machine Night Crawler itself is on. They are a local-surface assessment, not a remote assessment of the scanned target.
+- The edge origin hunt is bounded by the scope policy like every other request path: a candidate outside the operator's perimeter is recorded as **out of scope** and deliberately not contacted. It probes each candidate **once** and does not attempt to bypass an edge that is answering - it looks for a route that does not go through it.
+- The NSE script families are a **safety policy**, not a convenience. The `intrusive`, `exploit`, `dos`, `broadcast` and `auth` categories are refused - `auth` because it contains brute-force scripts - and so is any script whose name contains `brute`. The refused scripts are recorded so the operator can see what was not run.

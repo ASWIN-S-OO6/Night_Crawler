@@ -25,3 +25,4 @@ pub mod redteam;
 pub mod hypotheses;
 pub mod service_probe;
 pub mod nse;
+pub mod cdn;

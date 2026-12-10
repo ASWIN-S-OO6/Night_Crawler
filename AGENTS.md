@@ -175,12 +175,20 @@ You have **25+ advanced actions** at your disposal. Choose based on evidence:
 | **Recon** | `port_scan`, `service_detect`, `dns_recon`, `subdomain_enum`, `recursive_subdomain_enum`, `web_dir_enum`, `recursive_dir_discovery`, `api_discovery`, `js_endpoint_analysis`, `js_deep_analysis`, `tls_capture`, `geo_lookup`, `traceroute`, `dorking` |
 | **Vuln Discovery** | `vuln_fingerprinting`, `cve_mapping`, `zap_scan`, `zap_active_scan`, `nuclei_scan` |
 | **Attack Surface** | `hidden_content_discovery`, `recursive_subdomain_enum`, `api_discovery`, `js_endpoint_analysis`, `js_deep_analysis`, `database_config_discovery`, `hidden_image_discovery`, `hidden_media_discovery`, `database_connection_discovery`, `config_file_discovery`, `credential_discovery` |
-| **Attack Surface (Advanced)** | `real_ip_detection`, `real_ip_behind_cdn`, `cloudflare_bypass`, `real_ip_behind_cdn`, `real_ip_behind_cdn` |
-| **Vuln Exploitation** | `cve_mapping`, `attack_path_gen`, `advanced_attack_path_gen`, `exploitation_commands`, `exploitation_chain_gen`, `exploitation_commands`, `exploitation_chain_gen` |
+| **Attack Surface (Advanced)** | `real_ip_detection`, `real_ip_behind_cdn`, `cloudflare_bypass` |
+| **Observed Surfaces** | `surface_probe:<mode>@<port>`, `nse_scan:<mode>@<port>` — minted from what the scan found, not from this table (see §22) |
+| **Vuln Exploitation** | `cve_mapping`, `attack_path_gen`, `advanced_attack_path_gen`, `exploitation_commands`, `exploitation_chain_gen` |
 | **Post-Exploit** | `pivot_domain`, `extend_dirs`, `credential_discovery`, `recursive_subdomain_enum`, `recursive_dir_discovery`, `traceroute`, `geo_lookup`, `tls_capture` |
 | **Cloud/Container** | `cloudflare_bypass`, `real_ip_behind_cdn`, `credential_discovery` |
-| **Attack Paths** | `attack_path_gen`, `advanced_attack_path_gen`, `exploitation_commands`, `exploitation_chain_gen`, `exploitation_commands`, `exploitation_chain_gen`, `exploitation_recs`, `credential_discovery` |
+| **Attack Paths** | `attack_path_gen`, `advanced_attack_path_gen`, `exploitation_commands`, `exploitation_chain_gen`, `exploitation_recs`, `credential_discovery` |
 | **Finish** | `finish` |
+
+The list above is a **vocabulary**, not a menu — and it is not the whole
+vocabulary. The primitives in the **Observed Surfaces** row do not exist
+until the scan finds them: there is no `surface_probe:redis@6379` until a
+Redis is listening on 6379. The planner is shown the routes the target
+actually has, with their severity and their rationale, and it chooses from
+those (§22).
 
 ---
 
@@ -823,7 +831,7 @@ engine binds that direction to an executable primitive afterwards.
 | **Intent** | The model's free-form direction: *"drive the injection route into the admin surface"*, *"check what the TLS cert's SANs reveal about sibling hosts"* | `planner::ProposedIntent` |
 | **Plan** | The persistent todo list that survives between rounds — ARTEX's `TodoWrite` | `planner::PlanStore` |
 | **Catalogue** | The 26 executable primitives and what each one does. Presented to the model as a **vocabulary**, explicitly *not* a menu | `planner::ACTION_CATALOGUE` |
-| **Binding** | The engine's resolution of an intent to a primitive: named action → keyword scoring → re-prompt | `planner::resolve_intent` |
+| **Binding** | The engine's resolution of an intent to a primitive: named action → keyword scoring → observed surface → re-prompt | `planner::bind_intent_with_surfaces` |
 
 Three rules make the difference real:
 
@@ -864,6 +872,49 @@ unrelated words still fails; a claim that names nothing still fails.
 > is already done instead of guessing — and the doctrine §7 veto becomes a
 > two-sided check: the engine refuses the repeat *and* the model was told
 > not to propose it.
+
+#### The binding order, and the one that bites
+
+The binding resolves in a fixed order, strongest signal first:
+
+| Layer | Signal | Rule |
+|-------|--------|------|
+| 1 | **The primitive the model named** | Honoured even when the engine cannot run it — the round is refused and the model is re-prompted, never silently substituted |
+| 2 | A **legacy spelling** of a primitive the engine does offer | Resolved to the canonical name (`real_ip_detection` → `real_ip_behind_cdn`) |
+| 3 | **Keyword scoring** over the catalogue | Hits first, then keyword specificity, then catalogue order |
+| 4 | The **observed surface** | The direction's prose is resolved to a service class, to the instance the scan found, and to that surface's highest-severity executable route |
+
+Layer 4 is what lets the planner route to a service the catalogue never
+imagined — an SMB file share, a Redis listener, a container runtime. It
+only considers classes the engagement **actually observed** and only routes
+that are **executable now**, so a bind never produces an action the
+dispatcher cannot run.
+
+Two rules make the layers honest:
+
+- **The surface model is read live.** The binding reads the observed
+  surfaces as they are *now*, not from a cache refreshed when the last
+  surface action ran. A stale cache meant the engine could not resolve a
+  direction to the very surface it had just shown the model — it advertised
+  a route and then refused it. That is the "the AI's decisions are ignored"
+  symptom, exactly.
+- **The per-surface primitives are recognisable.** The names the engine
+  advertises (`surface_probe:redis@6379`, `nse_scan:smb@445`) are minted
+  from the observed surface and cannot be in the static catalogue, so the
+  free-text scanner knows their narrow documented shape
+  (`<primitive>:<mode>[@<port>]`) and recognises them. A model that names
+  one **without** the port is honoured when exactly one listener of that
+  class is open; when two are open the name is ambiguous and the engine
+  refuses to guess — and the refusal **names the candidates**, because a
+  dead end the model cannot act on is how a model ends up being handed over
+  to the deterministic planner.
+
+> **Engine implementation.** `planner::bind_intent_with_surfaces()` is the
+> single binding authority; `planner::named_action_or_surface_in_text()`
+> is the scanner that sees both name-spaces;
+> `RecursiveAgent::bind_intent_for()` reads `observed_surfaces()` live;
+> `RecursiveAgent::unavailable_reason()` makes an ambiguous refusal
+> actionable.
 
 ## 18.6 Premature Finish Is a Veto
 
@@ -1108,6 +1159,84 @@ as *overruled*, never as the basis of the verdict.
 > and applies the verdicts to the register; `src/report_html.rs` renders the
 > section with a **Decided by** and **Cited evidence** column for every
 > upheld finding; the TUI's **Adjudication** tab shows the same detail.
+
+## 19.4 The Scenario Decides The Team
+
+> **A target behind an edge is a different engagement, not the same one with an extra step.**
+
+A web target, a file-share target, a directory target and an edge-fronted
+target need different questions asked first. The engine therefore reads
+the observed surfaces, derives the target's **profile**, and builds a team
+for that profile — before the model has said anything.
+
+| Profile | What the team is for |
+|---------|----------------------|
+| `edge-fronted` | Find the origin behind the edge, then map what it exposes |
+| `web` | Map the application: routes, parameters, APIs, auth |
+| `file-share` | Reach the shares and test for an anonymous session |
+| `database` | Read the service's own answer, then look for weak authentication |
+| `cache` | Read the datastore's keyspace and write-path exposure |
+| `container` | Read the runtime's own API surface |
+| `remote-access` | Read the authentication challenge without credentials |
+| `mail` | Map the mail path and its authentication surface |
+| `network` | Enumerate the network's name and directory services |
+
+The delegation is **engine-owned**, and that is the point:
+
+- it runs in the main OODA loop, after the observation and before the
+  model's decision, so it survives a provider outage or a degraded model;
+- each specialist gets a **named objective**, a **granted vocabulary**
+  drawn from the engine's executable inventory, and a **step budget**;
+- a specialist's finding is attributed to it, and its steps and claims
+  appear in the report and in the TUI's **Sub-Agents** tab;
+- only the main loop may `finish`.
+
+The specialists' mode names are **expanded** against the observed surfaces
+before they are granted, so "probe the web surface" becomes a concrete
+`surface_probe:http@8766` rather than a mode the engine cannot resolve.
+A specialist that proposes an action the main loop already completed is
+**re-prompted, not charged a step** — the re-prompt does not spend the
+budget, so the specialist can ask for a different route instead of being
+truncated by a name collision.
+
+> **Engine implementation.** `src/scenario.rs` owns the scenario
+> definitions and `scenario_for()`; `src/modules/recursive_agent.rs`
+> spawns the specialists in the main loop, expands their vocabulary
+> against the live surface model, and runs them through the same `act()`
+> path — the same scope gate, the same egress governor, the same budget.
+> `src/subagent.rs` owns the spec, the bounds and the acceptance rules.
+
+### The edge case, end to end
+
+An edge-fronted target is the sharpest version of this, because **every
+observation so far is the edge's behaviour rather than the application's**:
+
+1. the engine recognises the edge from the response headers
+   (`cf-ray`, `cf-cache-status`, `x-akamai`, `x-fastly`, `x-amz-cf`,
+   `x-azure-ref`, `x-goog-`, `x-sucuri`, `x-iinfo`) — a CDN network
+   address is **not** evidence of an edge, only the headers are;
+2. the origin hunt collects candidates from the target's own DNS, its
+   mail exchangers, its certificate names and its resolved addresses,
+   filters out the edge's own addresses, and probes each candidate
+   **once** through the governed request path;
+3. a candidate whose response carries **no** edge headers is an
+   **unfiltered route** — a way to the application that does not go through
+   the edge;
+4. when no candidate answers directly, the alternate ports on the target
+   itself are probed, and the result is recorded honestly as
+   *no unfiltered route established* — which is **not** a clean result.
+
+The edge work is a **coverage gap**, and a **high** one: until one of the
+two routes succeeds, the application's surface is entirely unknown, and a
+medium gap would let the engagement finish with the question still
+unanswered.
+
+> **Engine implementation.** `src/modules/cdn.rs` owns the origin hunt and
+> its report; `src/surface.rs::detect_edge()` owns the recognition;
+> `src/modules/recursive_agent.rs` owns the two edge primitives
+> (`real_ip_behind_cdn`, `cloudflare_bypass`) and the two high-severity
+> edge gaps; `report_html::cdn_block()` renders the outcome, including
+> the out-of-scope addresses that were deliberately not contacted.
 
 ## 19.3 Attack Paths Prove Existence, Not Exploitation
 
@@ -1563,6 +1692,100 @@ The AD port is **discovered, not assumed**: LDAPS (`636`) is preferred when
 offered, then LDAP (`389`), then the Global Catalog (`3268`), and
 `--ad-port` overrides the discovery for the directories that publish on
 their own port behind a firewall that hides the standard ones.
+
+---
+
+# 22. THE OBSERVED SURFACE IS THE VOCABULARY
+
+> **A scanner that only asks the questions it was built to ask is a
+> catalogue, not an agent.**
+
+The engine used to choose from a fixed list of primitives, in the list's
+order, whatever the target actually was. That produced two failures at
+once: a file-share target was asked about web directories before its
+shares, and a service nobody had written a module for was never asked
+about at all.
+
+The **surface model** replaces the catalogue as the source of truth. It is
+built from evidence — the ports the scan found and the banners those
+services presented — and it is rebuilt after every action that can change
+it.
+
+## 22.1 Evidence Outranks The Port Table
+
+A service is classified from the **banner and the product** first and the
+port number last. A Redis behind a proxy on 8080 is still a Redis, and a
+container runtime on an unusual port is still a container runtime. A
+port-table lookup is the fallback, not the answer.
+
+Each surface carries its **routes** — the questions worth asking about
+that service — and each route carries a severity and a rationale:
+
+| Route | Question |
+|-------|----------|
+| `redis.unauthenticated` | What does an unauthenticated Redis publish, and where does it write? |
+| `web.native_probe` | What does the web service say about itself — status, server banner, auth challenge? |
+| `web.nse` | Which published weaknesses does the NSE `http-vuln` family cover that a generic scanner does not? |
+
+The planner is shown these routes — with their title, their severity and
+their rationale — so it is choosing **questions**, not function names.
+
+## 22.2 The Order Is The Attacker's For This Target
+
+The available-action list is ordered by the target's **profile**, not by
+the catalogue:
+
+- the per-surface actions come first, in the surface model's own order
+  (attacker value, then severity);
+- the general primitives follow the profile's priority list — a
+  file-share target reaches the share enumeration before the web scanner;
+  an edge-fronted target hunts the origin before it maps the application;
+- a primitive the profile does not mention keeps its relative order at the
+  end;
+- `finish` is always last.
+
+## 22.3 NSE Is A First-Class Primitive, Not A Wrapper
+
+The Nmap NSE script families are a primitive the planner selects per
+observed surface, with three rules that keep them honest:
+
+- **The engine enumerates the scripts itself.** nmap's only real
+  categories are `default`, `vuln`, `safe`, `auth`, `intrusive`,
+  `exploit`, `dos` and `broadcast`; `http-vuln-*` and `smb-vuln-*` are
+  script-name *prefixes*, not categories. So the engine asks nmap for the
+  scripts matching the expression, parses their categories, applies its
+  own deny-list, and passes an **explicit** script list.
+- **The deny-list is the safety policy.** The `intrusive`, `exploit`,
+  `dos`, `broadcast` and `auth` categories are refused — `auth` because
+  it contains brute-force scripts — and so is any script whose name
+  contains `brute`, which nmap's expression language cannot negate. The
+  scripts the policy refused are **recorded**, so the operator can see
+  what was not run.
+- **The service must be identified first.** An NSE script gates on the
+  *identified* service. Without version detection an HTTP service on an
+  unusual port stays `amcs` in nmap's port table and every HTTP script is
+  silently skipped — the family "runs" and produces nothing, which reads
+  exactly like a clean target. So the family runs with service detection,
+  and a family that produced no output says so and names **both** causes:
+  the port rules did not match, or the scripts ran and found nothing.
+
+The **verdict** is evidence-derived. Negative markers ("not vulnerable",
+"appears to be patched", "state: safe") win over positive ones; a strong
+positive marker is CONFIRMED unless the output names a CVE without an
+explicit state, which is LIKELY; hedged markers are LIKELY. "Not
+vulnerable" is recorded as an **observation** — proof the check ran — not
+as a finding. The severity is derived from the **impact the output names**,
+with the family's default as the floor and not the ceiling.
+
+nmap's own automatic scripts (the version probes it runs while identifying
+the service) are **split out** of the family's results: they are real
+execution, but they carry no verdict about the selected family.
+
+> **Engine implementation.** `src/surface.rs` owns the model, the
+> classification, the profiles and the ordering; `src/modules/service_probe.rs`
+> owns the 22 native protocol probes (all read-only, single-shot, bounded
+> response); `src/modules/nse.rs` owns the script enumeration, the safety
+> policy, the XML extraction and the verdict rules.
 
 ---
 

@@ -155,13 +155,19 @@ never trap you on the picker.
 | 2. Port strategy | **The model decides**: top / full 65535 / custom ranges, biased toward maximum coverage |
 | 3. Port scan | Async TCP connect scan with live progress gauge |
 | 4. Fingerprinting | Banner grabbing, product/version extraction, OS fingerprint from ICMP TTL, traceroute, geo/ASN/ISP lookup, PTR everywhere |
+| 4b. Observed surfaces | Every service the scan found is classified from its **banner first**, its routes are derived (native read, NSE family, protocol-specific checks), and the target's **profile** decides what is asked first — a file-share target reaches its shares before the web scanner, an edge-fronted target hunts the origin before it maps the application |
+| 4c. Edge detection | A response carrying `cf-ray`, `cf-cache-status`, `x-akamai`, `x-fastly`, `x-amz-cf`, `x-azure-ref`, `x-goog-`, `x-sucuri` or `x-iinfo` identifies a CDN/WAF edge. A CDN **network address** does not — only the headers do |
+| 4d. Origin hunt | The target's own DNS, mail exchangers, certificate names and resolved addresses become origin candidates; each is probed **once** through the governed request path; a candidate whose response carries no edge headers is an **unfiltered route** to the application |
 | 5. CVE mapping | product→CPE → NVD API 2.0 → client-side version-range verification → CVSS-ranked results, with CIRCL and Google CSE fallbacks |
 | 6. Recon modules | DNS + **AXFR** zone transfer, subdomains (crt.sh + brute), web directories, **ZAP-style web scan**, SNMP walk, LDAP, NetBIOS/SMB, WHOIS, dorking, API discovery |
+| 6a. Native service probes | 22 protocol probes (SSH, FTP, SMTP, MySQL, PostgreSQL, Redis, Memcached, MongoDB, Elasticsearch, Docker, Kubernetes, Jenkins, Git, MQTT, NFS, TFTP, RADIUS, WinRM, …) — each read-only, single-shot, with a 64 KiB response cap and an 8 s connect timeout |
+| 6b. NSE script families | The planner selects a script family **per observed surface**. The engine enumerates the scripts itself (`nmap --script-help`), applies its own deny-list (`intrusive`, `exploit`, `dos`, `broadcast`, `auth`, and anything named `brute`), and passes an explicit list — and records the scripts the policy refused |
 | 6b. Identity & local privilege | **Native** Active Directory enumeration (paged LDAP, security descriptors, DCSync rights, group-nesting paths, Kerberoast/AS-REP/delegation candidates, password policy, least-privilege paths) and a **LinPEAS-style** local privilege-escalation surface read from the running host's real permissions — no external binaries |
 | 7. Red-team operations | Differential probes across five risk classes — `sqli`, `xss`, `access_control`, `enumeration`, `injection` — each compared against an unmodified baseline so a finding only fires when behaviour actually differed |
 | 8. Hypothesis engine | Candidates are held as hypotheses with `CONFIRMED / LIKELY / POSSIBLE / UNCONFIRMED` confidence and an explicit verification status |
 | 9. Coverage ledger | Every (surface × risk class) pair gets an explicit outcome; what was not tested is a recorded **gap**, not an implicit clean bill of health |
 | 10. Specialist sub-agents | The planner may delegate a fundamentally different question to a bounded worker with its own granted vocabulary, step budget and attributed evidence |
+| 10b. Scenario-driven delegation | The **target's profile** decides the team before the model says anything. An edge-fronted target gets an origin hunter, an edge mapper and an origin surface prober; a file-share target gets a different team. The delegation runs in the main OODA loop, so it survives a provider outage |
 | 11. Adjudication | Every candidate is argued down by a prosecutor, a defender and a judge. The judge owns the verdict, may only lower the confidence the evidence supports, and must cite evidence the engagement actually recorded |
 | 12. Report | A self-contained graphical HTML report plus the §30 persistent assessment state |
 
@@ -234,6 +240,33 @@ engine binds those directions to, not a menu the model picks from — a
 direction that names a primitive the engine cannot run is re-prompted, never
 silently substituted for another one.
 
+And the vocabulary is **larger than the catalogue**. The primitives
+`surface_probe:redis@6379` and `nse_scan:smb@445` do not exist until the
+scan finds a Redis on 6379 and an SMB service on 445 — they are minted from
+the observed surface, with the question they answer, their severity and
+their rationale, and they are shown to the model that way. A direction that
+names a service the catalogue never imagined is therefore reachable, by
+construction.
+
+The binding resolves in a fixed order: **the primitive the model named** →
+a legacy spelling of one the engine does offer → **keyword scoring** over
+the catalogue → the **observed surface** the direction's prose describes.
+That last layer is what lets the planner route to an SMB file share, a
+Redis listener or a container runtime. It only considers classes the
+engagement actually observed and only routes that are executable now, and
+it reads the surface model **live** — a stale cache meant the engine could
+advertise a route and then refuse it, which is exactly the "the AI's
+decisions are ignored" symptom.
+
+The **scenario** decides the team. A web target, a file-share target and an
+edge-fronted target need different questions asked first, so the engine
+derives the target's profile from the observed surfaces and builds the
+specialists for it — engine-owned, in the main loop, so the delegation
+survives a model outage. For an edge-fronted target that means an origin
+hunter, an edge mapper and an origin surface prober, and the origin hunt is
+a **high-severity coverage gap**: until one route around the edge succeeds,
+the application's surface is entirely unknown.
+
 The engine vetoes a decision that would repeat a completed action (doctrine
 §7) and vetoes a premature `finish` while a CRITICAL/HIGH coverage gap is
 still open (doctrine §9). A veto is **not** a handover: the model is
@@ -282,7 +315,7 @@ Every scan writes one folder per engagement — `./reports/nightcrawler_<target>
 
 | File | Contents |
 |---|---|
-| **`report.html`** | Self-contained graphical dashboard: stat cards, severity donut, findings-by-area bars, severity-coloured finding cards with confidence + evidence, ports/services table, **DNS & zone-transfer verdict**, **🏛️ Active Directory Enumeration** (domain identity, DCs, OUs, users/groups/computers, least-privilege escalation paths, group nesting, Kerberoast/AS-REP/delegation candidates, password policy, trusts), **🪜 Local Privilege Escalation Surface** (host/platform, every check that ran, every escalation path), interactive SVG entity graph, attack-surface map, kill-chain graph, attack paths with copyable commands, vulnerability heatmap, credential map, network topology, timelines, the **§27.16 Red Team Assessment** (16 sub-sections), the **agent plan**, the **specialist sub-agents**, the **finding adjudication** (prosecutor · defender · judge, with the deciding authority and the cited evidence per finding), the findings table, a searchable raw-evidence explorer and the remediation tracker. Zero external dependencies — opens offline in any browser. |
+| **`report.html`** | Self-contained graphical dashboard: stat cards, severity donut, findings-by-area bars, severity-coloured finding cards with confidence + evidence, ports/services table, **DNS & zone-transfer verdict**, **🏛️ Active Directory Enumeration** (domain identity, DCs, OUs, users/groups/computers, least-privilege escalation paths, group nesting, Kerberoast/AS-REP/delegation candidates, password policy, trusts), **🪜 Local Privilege Escalation Surface** (host/platform, every check that ran, every escalation path), the **CDN Edge & Origin Discovery** verdict (the edge's identity, the origin candidates, which one answered without the edge's headers — and the out-of-scope addresses deliberately not contacted), the **Observed Service Probes & NSE Script Families** (every native probe, every script the policy refused, every script output), interactive SVG entity graph, attack-surface map, kill-chain graph, attack paths with copyable commands, vulnerability heatmap, credential map, network topology, timelines, the **§27.16 Red Team Assessment** (16 sub-sections), the **agent plan**, the **specialist sub-agents**, the **finding adjudication** (prosecutor · defender · judge, with the deciding authority and the cited evidence per finding), the findings table, a searchable raw-evidence explorer and the remediation tracker. Zero external dependencies — opens offline in any browser. |
 | `report.md` | The same content as Markdown |
 | `findings.json` | Complete machine-readable results (`ReconResults`) |
 | `findings.csv` | The findings register as a spreadsheet (one row per finding) |
@@ -397,6 +430,14 @@ Night Crawler/
 │   │   │                     credential-store exposure. Pure Rust, no binaries.
 │   │   ├── smb.rs             Native SMB2 share enumeration (pure-Rust `smb`
 │   │   │                     crate) — admin shares, guest fallback, bounded reads.
+│   │   ├── service_probe.rs   The 22 native protocol probes — read-only,
+│   │   │                     single-shot, bounded response and timeouts.
+│   │   ├── nse.rs             The NSE script-family primitive: script
+│   │   │                     enumeration, the safety deny-list, XML extraction,
+│   │   │                     the verdict rules and the severity derivation.
+│   │   ├── cdn.rs             The edge origin hunt: candidate collection, the
+│   │   │                     single governed probe per candidate, the unfiltered-
+│   │   │                     route verdict.
 │   │   └── redteam/          The five differential operation suites:
 │   │                         sqli, xss, access_control, enumeration, injection,
 │   │                         plus discovery — all through the single choke point.
@@ -410,8 +451,12 @@ Night Crawler/
 │   │                         list, one shared filter state, the cross-filter
 │   │                         script, section navigation and per-section
 │   │                         readings.
-│   ├── surface.rs            The observed-surface model: service classification,
-│   │                         per-service routes, attacker-value ordering.
+│   │   ├── surface.rs            The observed-surface model: service classification,
+│   │                         per-service routes, attacker-value ordering, target
+│   │                         profiles, edge detection.
+│   │   ├── scenario.rs           The scenario definitions: the target profiles, the
+│   │                         specialists each one needs, and the directions they
+│   │                         are given.
 │   ├── ui.rs / ui_setup.rs   The ratatui console and the onboarding wizard.
 │   ├── tui/                  The interactive full-terminal operator console.
 │   ├── assets/               Embedded wordlists + the inline D3.js/Chart.js used
@@ -489,6 +534,16 @@ Night Crawler/
     │                           scenario-specific doctrine guarantee.
     │                           Scenarios: clean, malformed, guard, empty,
     │                           repeat.
+    ├── cdn_scenario_check.py   Live check for the edge case: starts a fixture
+    │                           that answers with Cloudflare's headers, runs the
+    │                           real binary, and asserts the edge was detected, the
+    │                           origin hunt ran, the specialists spawned, and the
+    │                           high-severity edge gaps were raised.
+    ├── fixed_phase_courtroom_check.py
+    │                           Live check for the fixed-phase path: asserts the
+    │                           prosecutor/defender/judge exchange ran and that the
+    │                           verdict was decided by the **model judge**, not the
+    │                           engine's fallback gate.
     ├── vuln_test_server.py     Deliberately vulnerable fixture for end-to-end runs.
     ├── tui_pty_harness.py      Drives the TUI through a pty for smoke tests.
     ├── tui_model_selection_check.py
@@ -514,10 +569,12 @@ Night Crawler/
 ## Testing
 
 ```bash
-cargo test --profile test-release         # 389 unit + 43 integration tests
+cargo test --profile test-release         # 439 unit + 43 integration tests
 python3 tools/e2e_harness.py              # the five doctrine scenarios, end to end
 python3 tools/tui_model_selection_check.py   # TUI: model selection must advance
 python3 tools/tui_adjudication_check.py      # TUI: adjudication + sub-agent tabs
+python3 tools/cdn_scenario_check.py           # the edge case, live
+python3 tools/fixed_phase_courtroom_check.py  # the courtroom, on the fixed path
 ```
 
 > **Use `--profile test-release`, not `--release`.** `cargo test --release`

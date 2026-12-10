@@ -202,6 +202,51 @@ The red-team design constrains validation:
 
 Some enabled probes submit state-changing requests, including a benign stored-XSS marker and command-injection differential payloads. “Bounded” therefore does not mean every request is read-only.
 
+### The NSE Safety Policy
+
+The Nmap NSE families are the one place where the engine hands a target's
+address to a script collection. The policy is therefore explicit rather
+than inherited:
+
+- the engine **enumerates the scripts itself** and passes nmap an explicit
+  list, so the selection is the engine's decision, not nmap's default set;
+- the refused categories are `intrusive`, `exploit`, `dos`, `broadcast` and
+  `auth` — `auth` is refused because it contains brute-force scripts — and
+  any script whose name contains `brute` is refused as well, which nmap's
+  own expression language cannot express;
+- the scripts the policy refused are **recorded in the report**, so an
+  operator can see exactly what was not run against their target;
+- the family's default severity is a **floor, not a ceiling**: the severity
+  is derived from the impact the script output actually names, so a
+  confirmed remote-code-execution result is not filed as Medium;
+- a negative marker ("not vulnerable", "appears to be patched", "state:
+  safe") wins over a positive one, and a "not vulnerable" result is
+  recorded as an **observation** — proof the check ran — not as a finding.
+
+Service detection runs with the family, because an NSE script gates on the
+*identified* service: without it an HTTP service on an unusual port stays
+unidentified and every HTTP script is silently skipped, which reads exactly
+like a clean target. When a family produces no output, the report says so
+and names **both** causes — the port rules did not match, or the scripts
+ran and found nothing.
+
+### The Native Probes Are Read-Only And Bounded
+
+The 22 native service probes are single-shot, read-only and capped: a 64 KiB
+response ceiling, an 8 s connect timeout and a 5 s read timeout. A probe
+that fails becomes a **note**, never a clean result and never a finding. The
+HTTP probe is scheme-aware and falls back to the opposite scheme **once**,
+so an unusual TLS port is still read rather than silently skipped.
+
+### The Edge Origin Hunt Stays Inside The Perimeter
+
+The origin hunt collects candidates from the target's own DNS, its mail
+exchangers, its certificate names and its resolved addresses. Candidates
+outside the operator's perimeter are recorded as **out of scope** and are
+deliberately **not contacted** — the hunt finds a way *around* the edge, not
+a way outside the engagement. Each in-scope candidate is probed **once**,
+through the same governed request path every other red-team request uses.
+
 ### Model Budget and Wrap-Up
 
 `src/ai.rs::BudgetLedger` caps turns and token usage. `src/modules/recursive_agent.rs` enters a wrap-up margin before exhaustion, stops opening new routes, consolidates recorded evidence, and records a terminal reason.

@@ -718,6 +718,7 @@ mod tests {
             privesc: None,
             service_probes: None,
             nse: None,
+            cdn: None,
             coverage: Vec::new(),
             scope_denials: Vec::new(),
             egress_profile: String::new(),

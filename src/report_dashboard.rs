@@ -374,6 +374,7 @@ pub fn section_key(title: &str) -> String {
         "Active Directory Enumeration" => "ad",
         "Local Privilege Escalation Surface" => "privesc",
         "Observed Service Probes & NSE Script Families" => "surface-probes",
+        "CDN Edge & Origin Discovery" => "cdn-origin",
         "Kill Chain Graph (Animated)" => "kill-chain",
         "Attack Path Graphs (Existence-Proof Chains)" => "attack-path-graphs",
         "Vulnerability Heatmap" => "vuln-heatmap",
@@ -674,6 +675,35 @@ pub fn section_summary(results: &ReconResults, key: &str) -> String {
                      engagement. The checks listed below did not run."
                 .to_string(),
         },
+        "cdn-origin" => {
+            let Some(c) = results.cdn.as_ref() else {
+                return "This target did not answer through a CDN / WAF edge, so no origin hunt \
+                        was run — it is assessed directly rather than through an edge."
+                    .to_string();
+            };
+            let unfiltered = c.unfiltered_hosts.len();
+            let candidates = c.candidates.len();
+            let out_of_scope = c.out_of_scope_addresses.len();
+            if unfiltered > 0 {
+                format!(
+                    "The target answered through {}. The hunt established a route to the \
+                     application that does not go through the edge: {unfiltered} host(s) answered \
+                     without the edge's headers. That is the edge's protection not covering them. \
+                     {candidates} candidate host(s) were considered and {out_of_scope} \
+                     address(es) outside the authorised perimeter were deliberately not contacted.",
+                    if c.edge.is_empty() { "a CDN / WAF edge" } else { &c.edge }
+                )
+            } else {
+                format!(
+                    "The target answered through {}. The hunt considered {candidates} candidate \
+                     host(s) and established **no** unfiltered route to the origin. That is an \
+                     unresolved question, not a clean result: the names this engagement could \
+                     resolve all point at the edge. {out_of_scope} address(es) outside the \
+                     authorised perimeter were deliberately not contacted.",
+                    if c.edge.is_empty() { "a CDN / WAF edge" } else { &c.edge }
+                )
+            }
+        }
         "surface-probes" => {
             let probes = results
                 .service_probes
@@ -1386,6 +1416,7 @@ mod tests {
             privesc: None,
             service_probes: None,
             nse: None,
+            cdn: None,
             coverage: Vec::new(),
             scope_denials: Vec::new(),
             egress_profile: "balanced".into(),

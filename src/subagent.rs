@@ -253,6 +253,45 @@ pub fn accept_spec(
     existing_names: &[String],
     created_count: usize,
 ) -> Result<SubAgentSpec, SpecRejection> {
+    accept_spec_against(
+        raw_name,
+        role,
+        objective,
+        actions,
+        max_steps,
+        available,
+        existing_names,
+        created_count,
+    )
+}
+
+/// Accept a specialist whose vocabulary is checked against the engine's
+/// **executable inventory** rather than its not-yet-run list.
+///
+/// The two paths differ in one way, and the difference matters. A
+/// planner-requested specialist is granted only what has *not* run yet,
+/// because the planner is choosing the next move and doctrine §7 says a
+/// completed action is not repeated. A scenario specialist answers a
+/// **different question** about the same target — the origin hunt asks
+/// what the edge hides, the edge mapper asks what the edge publishes — so
+/// a primitive the main loop already ran for its own reasons may still be
+/// the right tool for the specialist's question.
+///
+/// The repeat rule still applies, and it applies where it can actually be
+/// enforced: `RecursiveAgent::run_subagent()` refuses a completed action
+/// at dispatch time and says so. Refusing at *acceptance* time would
+/// empty a legitimate vocabulary and record a refusal that says nothing
+/// true.
+pub fn accept_spec_against(
+    raw_name: &str,
+    role: &str,
+    objective: &str,
+    actions: &[String],
+    max_steps: Option<u32>,
+    available: &[String],
+    existing_names: &[String],
+    created_count: usize,
+) -> Result<SubAgentSpec, SpecRejection> {
     let name = sanitise_agent_name(raw_name)
         .ok_or_else(|| SpecRejection::BadName(raw_name.trim().to_string()))?;
 

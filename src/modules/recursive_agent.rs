@@ -414,6 +414,11 @@ pub struct RecursiveAgent {
     /// the engagement a *plan* rather than a sequence of independent
     /// decisions.
     plan: crate::planner::PlanStore,
+    /// The origin-discovery result for an edge-fronted target.
+    ///
+    /// `None` when the target did not answer through a CDN/WAF edge, or
+    /// when the origin hunt never ran.
+    cdn_res: Option<crate::modules::cdn::CdnOriginReport>,
     /// The specialist sub-agents this engagement created.
     ///
     /// The planner may ask for workers; the engine accepts them only
@@ -456,6 +461,73 @@ pub struct RecursiveAgent {
     probe_res: Option<ServiceProbeResults>,
     /// The Nmap NSE script runs that happened.
     nse_res: Option<crate::modules::nse::NseRunResults>,
+    /// Primitives that were proposed but could not run because the
+    /// surface they need does not exist, and how many times each was
+    /// tried.
+    ///
+    /// A deferred primitive is **not** in the action ledger — the work
+    /// did not happen, so the coverage gap it was meant to close stays
+    /// open. But it is remembered here so the engine stops spending
+    /// depth slots re-proposing it: the surface it names is not there,
+    /// and asking again teaches nothing. The entry is dropped the moment
+    /// the surface does appear.
+    deferred_actions: std::collections::BTreeMap<String, u32>,
+}
+
+/// Split a mode string into its class part and an optional port.
+///
+/// The action name for a surface primitive is `primitive:mode@port` — for
+/// example `surface_probe:redis@6379`. The port is what makes the name
+/// **per-surface**: two Redis listeners are two different pieces of work,
+/// and a name without the port collapsed them into one ledger entry.
+/// Doctrine §7 then read the second surface's probe as a repeat, and the
+/// report claimed an unexamined surface had been examined.
+pub fn split_mode_port(mode: &str) -> (String, Option<u16>) {
+let m = mode.trim();
+match m.rsplit_once('@') {
+    Some((base, port)) => match port.parse::<u16>() {
+        Ok(p) => (base.trim().to_ascii_lowercase(), Some(p)),
+        Err(_) => (m.to_ascii_lowercase(), None),
+    },
+    None => (m.to_ascii_lowercase(), None),
+}
+}
+
+/// Find the observed surface a mode refers to.
+///
+/// The mode may be the engine's own class label (`redis`), the probe mode
+/// (`mongodb`), a plain description (`the cache`), or any of those with a
+/// port suffix (`redis@6379`).
+///
+/// A **named port pins the surface**. The route table's mode names the
+/// *question*, not the class: the `http` script family applies to both an
+/// HTTP and a TLS surface, so a TLS surface reached through it would
+/// otherwise fail to resolve.
+pub fn surface_for_mode_in<'a>(
+surfaces: &'a [crate::surface::Surface],
+mode: &str,
+) -> Option<&'a crate::surface::Surface> {
+let (m, port) = split_mode_port(mode);
+if m.is_empty() {
+    return None;
+}
+if let Some(p) = port {
+    return surfaces.iter().find(|s| s.port == p);
+}
+if let Some(class) = crate::surface::ServiceClass::from_label(&m) {
+    if let Some(s) = surfaces.iter().find(|s| s.class == class) {
+        return Some(s);
+    }
+}
+if let Some(s) = surfaces.iter().find(|s| s.class.probe_mode() == Some(m.as_str())) {
+    return Some(s);
+}
+if let Some(class) = crate::surface::ServiceClass::guess_from_text(&m) {
+    if let Some(s) = surfaces.iter().find(|s| s.class == class) {
+        return Some(s);
+    }
+}
+None
 }
 
 impl RecursiveAgent {
@@ -530,6 +602,7 @@ impl RecursiveAgent {
             redteam_suites,
             budget,
             plan: crate::planner::PlanStore::new(goal),
+            cdn_res: None,
             subagents: Vec::new(),
             in_subagent: None,
             adjudication: None,
@@ -538,6 +611,7 @@ impl RecursiveAgent {
             surfaces: Vec::new(),
             probe_res: None,
             nse_res: None,
+            deferred_actions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -573,6 +647,22 @@ impl RecursiveAgent {
 
             self.observe().await?;
             self.orient().await?;
+
+            // The scenario's delegation plan.
+            //
+            // Some target *kinds* imply a decomposition a priority list
+            // cannot express: an edge-fronted target has an origin hunt
+            // and an edge mapping that are independent questions. The
+            // engine creates those specialists itself, from the evidence
+            // that identified the scenario — so the delegation belongs
+            // to the engine, not to the model, and it happens whether the
+            // model or the deterministic planner is driving.
+            //
+            // It runs *before* the decision, so the decision is taken
+            // against the specialists' results rather than against the
+            // target alone.
+            self.spawn_scenario_specialists().await;
+
             let decision = self.decide().await?;
 
             match decision {
@@ -586,7 +676,24 @@ impl RecursiveAgent {
                 Some(d) => {
                     // The agent may finish on its own; `act()` records the
                     // model's own rationale as the terminal reason.
-                    self.act(&d).await?;
+                    //
+                    // A **deferred** primitive is not a failure. It means
+                    // the surface the primitive needs does not exist (yet),
+                    // so nothing ran: the engine already keeps it out of
+                    // the action ledger and leaves the coverage gap open.
+                    // Letting the error escape here aborted the whole
+                    // engagement, and the TUI turned that into
+                    // "Scan failed: deferred: …" — which reads as if the
+                    // target broke the scanner rather than the surface
+                    // simply not being there. A real failure still
+                    // propagates.
+                    match self.act(&d).await {
+                        Ok(()) => {}
+                        Err(e) if e.downcast_ref::<DeferredAction>().is_some() => {
+                            // Already logged by `act()`.
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
 
@@ -1479,13 +1586,17 @@ impl RecursiveAgent {
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
                 .map(|n| n.to_string());
-            let named_in_text = crate::planner::named_action_in_text(summary_text)
-                .map(|n| n.to_string())
+            // The scanner recognises the per-surface primitives as well as
+            // the catalogue ones. The per-surface names
+            // (`surface_probe:redis@6379`) are minted from the observed
+            // surface and cannot be in the static catalogue, but the
+            // planner is shown them in its prompt and will name them.
+            let named_in_text = crate::planner::named_action_or_surface_in_text(summary_text)
                 .or_else(|| {
                     // For a step owned by an intent, the *step* text may
                     // still name the primitive even when the intent does
                     // not.
-                    intent.and_then(|_| crate::planner::named_action_in_text(content).map(|n| n.to_string()))
+                    intent.and_then(|_| crate::planner::named_action_or_surface_in_text(content))
                 });
             let explicit = named_from_intent.clone().or(named_in_text.clone());
 
@@ -1503,7 +1614,12 @@ impl RecursiveAgent {
             let resolved = if explicit.is_some() {
                 None
             } else {
-                crate::planner::resolve_intent(summary_text, None, available)
+                crate::planner::resolve_intent_with_surfaces(
+                    summary_text,
+                    None,
+                    available,
+                    &self.observed_surfaces(),
+                )
             };
             let resolved_why = resolved
                 .as_ref()
@@ -1572,11 +1688,10 @@ impl RecursiveAgent {
         //    module ran. The model is the sole intent generator; the engine
         //    constrains it, it does not quietly rewrite it.
         for intent in &proposal.intents {
-            let (action, why) = match crate::planner::bind_intent_with_surfaces(
+            let (action, why) = match self.bind_intent_for(
                 &intent.summary,
                 intent.action.as_deref(),
                 available,
-                &self.surfaces,
             ) {
                 crate::planner::IntentBinding::Bound { action, why } => (action, why),
                 crate::planner::IntentBinding::NamedUnavailable { action } => {
@@ -1594,10 +1709,7 @@ impl RecursiveAgent {
                             outcome.repeated = Some(format!("'{}' has already been executed", action));
                         }
                     } else if outcome.unbound.is_none() {
-                        outcome.unbound = Some(format!(
-                            "'{}' is not executable against this target right now",
-                            action
-                        ));
+                        outcome.unbound = Some(self.unavailable_reason(&action, available));
                     }
                     continue;
                 }
@@ -1761,9 +1873,10 @@ impl RecursiveAgent {
             }
         }
 
-        // 2. Any remaining non-finish action, in doctrine priority order.
-        //    `get_available_actions()` is already ordered: recon -> web ->
-        //    services -> CVE mapping -> attack paths -> exploitation.
+        // 2. Any remaining non-finish action, in the order the **target's
+        //    profile** calls for — not the catalogue's. `get_available_actions()`
+        //    is already profile-ordered, so the first entry is the highest-value
+        //    move for the thing the scan actually found.
         if let Some(action) = available.iter().find(|a| *a != "finish") {
             let rationale = format!(
                 "Deterministic planner: continuing coverage with {}",
@@ -1981,6 +2094,11 @@ impl RecursiveAgent {
                     .unwrap_or_default();
                 self.run_nse_scan(&mode).await
             }
+            // The origin hunt behind a CDN/WAF edge. The edge's own
+            // behaviour is not the application's behaviour, so the origin
+            // has to be found before the application can be assessed.
+            "real_ip_behind_cdn" | "real_ip_detection" => self.run_origin_hunt().await,
+            "cloudflare_bypass" => self.run_edge_bypass().await,
             "whois" => self.run_whois().await,
             "dorking" => self.run_dorking().await,
             "traceroute" => self.run_traceroute().await,
@@ -2036,14 +2154,19 @@ impl RecursiveAgent {
                 timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             });
         } else if deferred {
+            let reason = result
+                .as_ref()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            let seen = self
+                .deferred_actions
+                .entry(decision.action_type.clone())
+                .or_insert(0);
+            *seen += 1;
             self.shared.log(format!(
-                "⏭  {} deferred: {} — will retry once the surface exists",
-                decision.action_type,
-                result
-                    .as_ref()
-                    .err()
-                    .map(|e| e.to_string())
-                    .unwrap_or_default()
+                "⏭  {} deferred: {} — not recorded as work; the gap stays open (deferral #{})",
+                decision.action_type, reason, seen
             ));
         } else {
             self.shared.log(format!(
@@ -2776,6 +2899,69 @@ impl RecursiveAgent {
         crate::surface::build_surfaces(&host, &self.port_results)
     }
 
+    /// Bind the planner's direction onto an executable primitive.
+    ///
+    /// The observed surfaces are read **live** here. The cached copy
+    /// (`self.surfaces`) is only refreshed when a surface action runs, so
+    /// in the rounds where the planner is first shown the observed-surface
+    /// block and asked to choose a route from it, the cache was still
+    /// empty — and the binding layer that resolves a direction to an
+    /// observed surface could not find the surface the prompt had just
+    /// shown the model. The model named a route the engine had itself
+    /// advertised, and the engine refused it.
+    ///
+    /// That is the "the AI's decisions are ignored" symptom: the trace
+    /// showed the operator a route and then refused to run it.
+    fn bind_intent_for(
+        &self,
+        summary: &str,
+        named: Option<&str>,
+        available: &[String],
+    ) -> crate::planner::IntentBinding {
+        crate::planner::bind_intent_with_surfaces(
+            summary,
+            named,
+            available,
+            &self.observed_surfaces(),
+        )
+    }
+
+    /// Why a named primitive could not be dispatched — with the
+    /// alternatives, when the name was ambiguous.
+    ///
+    /// The per-surface primitives carry a port (`surface_probe:http@8766`)
+    /// because two listeners of the same class are two different pieces of
+    /// work. A model that names one **without** the port
+    /// (`surface_probe:http`) is unambiguous when the target has a single
+    /// listener of that class, and the binding layer honours it. When the
+    /// target has two, the name is genuinely ambiguous and the engine
+    /// refuses to guess — doctrine §18.5 forbids substituting a primitive
+    /// the model did not name.
+    ///
+    /// A refusal the model cannot act on is a dead end, and a model that
+    /// keeps hitting dead ends is a model that gets handed over to the
+    /// deterministic planner. So the refusal names the candidates the
+    /// engine actually offers, and the model can pick one on the next
+    /// turn.
+    fn unavailable_reason(&self, action: &str, available: &[String]) -> String {
+        if crate::surface::is_surface_action(action) && !action.contains('@') {
+            let with_port = format!("{}@", action);
+            let candidates: Vec<&str> = available
+                .iter()
+                .filter(|a| a.starts_with(&with_port))
+                .map(|s| s.as_str())
+                .collect();
+            if candidates.len() > 1 {
+                return format!(
+                    "'{}' is ambiguous — the engine offers {} on this target. Name one of them.",
+                    action,
+                    candidates.join(", ")
+                );
+            }
+        }
+        format!("'{}' is not executable against this target right now", action)
+    }
+
     /// Find the observed surface a mode refers to.
     ///
     /// The mode may be the engine's own class label (`redis`), the probe
@@ -2783,29 +2969,13 @@ impl RecursiveAgent {
     /// form is resolved against the classes the engagement actually
     /// observed — which is how a direction that never uses the engine's
     /// vocabulary still lands on a real service.
-    fn surface_for_mode(&self, mode: &str) -> Option<&crate::surface::Surface> {
-        let m = mode.trim().to_ascii_lowercase();
-        if m.is_empty() {
-            return None;
-        }
-        if let Some(class) = crate::surface::ServiceClass::from_label(&m) {
-            if let Some(s) = self.surfaces.iter().find(|s| s.class == class) {
-                return Some(s);
-            }
-        }
-        if let Some(s) = self
-            .surfaces
-            .iter()
-            .find(|s| s.class.probe_mode() == Some(m.as_str()))
-        {
-            return Some(s);
-        }
-        if let Some(class) = crate::surface::ServiceClass::guess_from_text(&m) {
-            if let Some(s) = self.surfaces.iter().find(|s| s.class == class) {
-                return Some(s);
-            }
-        }
-        None
+    fn surface_for_mode(&self, mode: &str) -> Option<crate::surface::Surface> {
+        // The live model, not the cache. The cache is refreshed when a
+        // surface action runs, but the *other* call sites — the NSE
+        // family's category resolution, the planner's binding — can ask
+        // before any refresh has happened, and a stale cache meant a
+        // surface the scan had just discovered resolved to nothing.
+        surface_for_mode_in(&self.observed_surfaces(), mode).cloned()
     }
 
     /// Probe one observed service with the engine's own protocol client.
@@ -2818,7 +2988,7 @@ impl RecursiveAgent {
             return Err(DeferredAction("the target has no IP address".into()).into());
         };
         self.refresh_surfaces();
-        let Some(surface) = self.surface_for_mode(mode).cloned() else {
+        let Some(surface) = self.surface_for_mode(mode) else {
             return Err(DeferredAction(format!(
                 "no observed service matches `{}` — nothing to probe",
                 mode
@@ -2915,9 +3085,18 @@ impl RecursiveAgent {
         };
         self.refresh_surfaces();
 
-        let category = match crate::modules::nse::NseCategory::from_mode(mode) {
+        // The action name carries the port (`nse_scan:smb@445`), so the
+        // family can be resolved from the mode alone and the target can
+        // be pinned to the surface the planner actually named.
+        let (base_mode, wanted_port) = split_mode_port(mode);
+        let pinned = wanted_port
+            .and_then(|p| self.surfaces.iter().find(|s| s.port == p))
+            .cloned();
+
+        let by_surface = pinned.clone().or_else(|| self.surface_for_mode(&base_mode));
+        let category = match crate::modules::nse::NseCategory::from_mode(&base_mode) {
             Some(c) => c,
-            None => match self.surface_for_mode(mode) {
+            None => match by_surface.as_ref() {
                 Some(s) => match crate::modules::nse::NseCategory::for_class(s.class) {
                     Some(c) => c,
                     None => {
@@ -2931,14 +3110,14 @@ impl RecursiveAgent {
                 None => {
                     return Err(DeferredAction(format!(
                         "no observed service matches `{}` and no script family is named by it",
-                        mode
+                        base_mode
                     ))
                     .into())
                 }
             },
         };
 
-        let Some((port, proto)) = self.nse_target_for(category) else {
+        let Some((port, proto)) = self.nse_target_for(category, wanted_port) else {
             return Err(DeferredAction(format!(
                 "no open surface matches the `{}` script family",
                 category.as_str()
@@ -3020,10 +3199,35 @@ impl RecursiveAgent {
         Ok(())
     }
 
-    /// Choose the open surface an NSE family should run against.
+/// Where a coverage gap sits in the target profile's order of work.
+///
+/// A gap that names a per-surface primitive is the most directly observed
+/// work there is — the scan literally found that service — so it keeps the
+/// front of its severity band. Everything else is ranked by where its
+/// closing primitive sits in the profile's priority list. A gap whose
+/// primitive the profile does not mention keeps its relative order at the
+/// end of the band, so a new module is never silently dropped.
+fn gap_profile_rank(gap: &CoverageGap, priority: &[&str]) -> usize {
+    if gap
+        .suggested_actions
+        .iter()
+        .any(|a| crate::surface::is_surface_action(a))
+    {
+        return 0;
+    }
+    for action in &gap.suggested_actions {
+        if let Some(i) = priority.iter().position(|p| p == action) {
+            return i + 1;
+        }
+    }
+    usize::MAX
+}
+
+/// Choose the open surface an NSE family should run against.
     fn nse_target_for(
         &self,
         category: crate::modules::nse::NseCategory,
+        wanted_port: Option<u16>,
     ) -> Option<(u16, String)> {
         use crate::modules::nse::NseCategory as C;
         use crate::surface::ServiceClass as S;
@@ -3040,6 +3244,16 @@ impl RecursiveAgent {
             C::SslCert => &[S::Http, S::Https, S::Adcs],
             C::Safe | C::Default | C::Vuln => &[],
         };
+        // A named port pins the target. The planner named it because the
+        // route came from that surface, so it is authoritative — and it is
+        // the only way two same-class listeners can be told apart.
+        if let Some(p) = wanted_port {
+            return self
+                .surfaces
+                .iter()
+                .find(|s| s.port == p)
+                .map(|s| (s.port, s.proto.clone()));
+        }
         if !wanted.is_empty() {
             if let Some(s) = self.surfaces.iter().find(|s| wanted.contains(&s.class)) {
                 return Some((s.port, s.proto.clone()));
@@ -3048,6 +3262,362 @@ impl RecursiveAgent {
         }
         // The generic families run against the most valuable open surface.
         self.surfaces.first().map(|s| (s.port, s.proto.clone()))
+    }
+
+    /// The addresses the edge answered on.
+    ///
+    /// The edge's addresses are the target's own resolved addresses plus
+    /// any address a discovered name resolves to **with** the edge's
+    /// headers. A name that resolves to one of the target's addresses is
+    /// fronted by the edge; that is the baseline the candidate discovery
+    /// compares against.
+    fn edge_addresses(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |a: &str| {
+            let a = a.trim().to_string();
+            if !a.is_empty() && !out.contains(&a) {
+                out.push(a);
+            }
+        };
+        for p in &self.port_results {
+            if let Some(ip) = self.target.ip {
+                push(&ip.to_string());
+            }
+        }
+        for s in &self.subdomains {
+            for ip in &s.ips {
+                push(ip);
+            }
+        }
+        out
+    }
+
+    /// The certificate names the engine has resolved addresses for.
+    ///
+    /// The certificate is a *hint*: a name in the certificate is only a
+    /// candidate once it resolves somewhere the edge does not front.
+    async fn resolved_certificate_addresses(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let Some(resolver) = crate::modules::dnsrecon::make_resolver().ok() else {
+            return out;
+        };
+        let domain = match self.get_working_domain() {
+            Some(d) => d.to_string(),
+            None => return out,
+        };
+        for name in &self.target.cert_domains {
+            let name = name.trim().trim_start_matches("*.").to_ascii_lowercase();
+            if name.is_empty() || !crate::util::registrable_domain(&name).eq_ignore_ascii_case(
+                &crate::util::registrable_domain(&domain),
+            ) {
+                continue;
+            }
+            let ips = crate::modules::dnsrecon::resolve_a(&resolver, &name).await;
+            if ips.is_empty() {
+                continue;
+            }
+            let addrs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+            out.insert(name, addrs);
+        }
+        out
+    }
+
+    /// The response headers that identified the edge.
+    ///
+    /// The markers are read from the responses the engagement already
+    /// holds, so they cost nothing and they are evidence in their own
+    /// right: they are *why* the engine believes there is an edge at all.
+    fn edge_header_markers(&self) -> Vec<String> {
+        let mut markers: Vec<String> = Vec::new();
+        for info in &self.http_infos {
+            for (k, _) in &info.headers {
+                let kl = k.to_ascii_lowercase();
+                if kl.starts_with("cf-")
+                    || kl == "server"
+                    || kl.starts_with("x-akamai")
+                    || kl.starts_with("x-fastly")
+                    || kl.starts_with("x-amz-cf")
+                {
+                    if !markers.iter().any(|m: &String| m == &kl) {
+                        markers.push(kl);
+                    }
+                }
+            }
+            if let Some(server) = &info.server {
+                if crate::surface::mentions_edge(server).is_some()
+                    && !markers.iter().any(|m: &String| m == "server")
+                {
+                    markers.push("server".into());
+                }
+            }
+        }
+        markers
+    }
+
+    /// Run the origin hunt.
+    ///
+    /// Two phases, both read-only:
+    ///
+    /// 1. **Discovery** — read the target's own DNS, the enumerated
+    ///    subdomains and the certificate for names that resolve away from
+    ///    the edge. This phase issues no requests at all.
+    /// 2. **Validation** — request each candidate host and look at the
+    ///    response. A response that arrives *without* the edge's headers
+    ///    is a route to the application that does not go through the edge.
+    ///
+    /// The candidates are validated through the red-team context, so they
+    /// pass the same budget, scope and egress checks as every other
+    /// request the engagement makes.
+    async fn run_origin_hunt(&mut self) -> Result<()> {
+        self.shared.running("Origin Discovery — behind the edge");
+
+        let host = self
+            .target
+            .hostname
+            .clone()
+            .unwrap_or_else(|| self.target.input.clone());
+        let host = host.split(':').next().unwrap_or(&host).to_string();
+        let edge_addresses = self.edge_addresses();
+        let cert_addresses = self.resolved_certificate_addresses().await;
+
+        let inputs = crate::modules::cdn::DiscoveryInputs {
+            target_host: &host,
+            edge_addresses: &edge_addresses,
+            dns: self.dns_results.as_ref(),
+            subdomains: &self.subdomains,
+            cert_domains: &self.target.cert_domains,
+            cert_addresses: &cert_addresses,
+        };
+        let candidates = crate::modules::cdn::collect_candidates(&inputs);
+
+        // The edge markers come from the responses the engagement already
+        // holds. They are what identifies the edge, so they belong in the
+        // record whether or not the hunt found a candidate.
+        let markers = self.edge_header_markers();
+
+        if candidates.is_empty() {
+            // The hunt ran and found nothing. That is a **result**, and the
+            // report has to carry it: an absent section would read as "the
+            // origin was never hunted", which is a different claim from
+            // "the hunt found no route".
+            let report = crate::modules::cdn::build_report(
+                self.edge_flavor(),
+                edge_addresses,
+                markers,
+                Vec::new(),
+                0,
+            );
+            self.shared
+                .skipped("Origin Discovery", "no candidate host resolved away from the edge");
+            self.cdn_res = Some(report);
+            return Ok(());
+        }
+
+        // The validation phase needs the governed request path.
+        let scope = Arc::new(crate::scope::ScopePolicy::for_target_info(
+            &self.target,
+            self.opts.allow_pivot,
+        ));
+        let ctx = match crate::modules::redteam::RedTeamContext::new(
+            self.web_bases.clone(),
+            Vec::new(),
+            Vec::new(),
+            self.http_infos.clone(),
+            crate::modules::redteam::RedTeamOptions::default(),
+            scope,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.shared
+                    .failed("Origin Discovery", &e.to_string());
+                // The hunt still has a record: it ran, and it could not
+                // make the requests that would have validated its
+                // candidates. That is a coverage gap, not a clean result,
+                // and the report must say which it was.
+                let mut report = crate::modules::cdn::build_report(
+                    self.edge_flavor(),
+                    edge_addresses,
+                    markers,
+                    candidates,
+                    0,
+                );
+                report.notes.push(format!(
+                    "the candidates were collected but could not be validated: {}",
+                    e
+                ));
+                self.cdn_res = Some(report);
+                return Ok(());
+            }
+        };
+
+        let edge = self.edge_flavor();
+        let mut candidates = candidates;
+        let issued = crate::modules::cdn::validate(&ctx, &mut candidates, edge).await;
+
+        let report = crate::modules::cdn::build_report(
+            edge,
+            edge_addresses,
+            markers,
+            candidates,
+            issued,
+        );
+        let unfiltered = report.unfiltered_hosts.len();
+        let found = report.found_unfiltered_route();
+        self.shared.done(
+            "Origin Discovery",
+            &format!(
+                "{} candidate(s), {} request(s), {} host(s) answered without the edge's headers",
+                report.candidates.len(),
+                report.requests_issued,
+                unfiltered
+            ),
+        );
+        if found {
+            self.shared.signal(
+                crate::types::Severity::High,
+                "cdn-origin",
+                &format!(
+                    "{} host(s) answered without the edge's headers: {}",
+                    unfiltered,
+                    report.unfiltered_hosts.join(", ")
+                ),
+            );
+        }
+        self.cdn_res = Some(report);
+        Ok(())
+    }
+
+    /// Try to reach the application around the edge.
+    ///
+    /// The route is the one the edge usually does not cover: a non-standard
+    /// port on the same host, or a host the edge does not proxy. Every
+    /// candidate is contacted through the governed request path, so the
+    /// perimeter still holds.
+    async fn run_edge_bypass(&mut self) -> Result<()> {
+        self.shared.running("Edge Bypass — alternate routes");
+        let Some(existing) = self.cdn_res.clone() else {
+            // The bypass route depends on the candidate list the origin
+            // hunt produced. Running it first would mean guessing.
+            return Err(DeferredAction(
+                "the edge bypass needs the candidate list from the origin hunt — run \
+                 'real_ip_behind_cdn' first"
+                    .into(),
+            )
+            .into());
+        };
+
+        let scope = Arc::new(crate::scope::ScopePolicy::for_target_info(
+            &self.target,
+            self.opts.allow_pivot,
+        ));
+        let ctx = match crate::modules::redteam::RedTeamContext::new(
+            self.web_bases.clone(),
+            Vec::new(),
+            Vec::new(),
+            self.http_infos.clone(),
+            crate::modules::redteam::RedTeamOptions::default(),
+            scope,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.shared.failed("Edge Bypass", &e.to_string());
+                return Ok(());
+            }
+        };
+
+        let mut extra_notes = Vec::new();
+        let mut issued = 0usize;
+        let mut bypassed: Vec<String> = Vec::new();
+
+        // The hosts to try are the candidates the origin hunt produced
+        // **plus the target host itself**. The alternate-port route is
+        // the one an edge-fronted target most often leaves open — the
+        // origin frequently listens on 8080 or 8443 on the same address
+        // the edge fronts on 443 — and for an IP-literal target there
+        // are no DNS candidates at all, so the target host is the only
+        // thing there is to try.
+        let target_host = self
+            .target
+            .hostname
+            .clone()
+            .unwrap_or_else(|| self.target.input.clone());
+        let target_host = target_host.split(':').next().unwrap_or(&target_host).to_string();
+        let mut hosts: Vec<String> = Vec::new();
+        for h in std::iter::once(target_host).chain(existing.candidates.iter().map(|c| c.host.clone()))
+        {
+            if !h.is_empty() && !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+
+        for host in &hosts {
+            if issued >= crate::modules::cdn::MAX_PROBES {
+                break;
+            }
+            if !ctx.scope.allows_host(host) {
+                continue;
+            }
+            for port in crate::modules::cdn::ALT_PORTS {
+                if issued >= crate::modules::cdn::MAX_PROBES {
+                    break;
+                }
+                let url = format!("http://{}:{}/", host, port);
+                let Some((resp, _permit)) = ctx.get(&url).await else {
+                    continue;
+                };
+                issued += 1;
+                let status = resp.status().as_u16();
+                let mut headers = String::new();
+                for (k, v) in resp.headers().iter() {
+                    headers.push_str(k.as_str());
+                    headers.push_str(": ");
+                    headers.push_str(&v.to_str().unwrap_or(""));
+                    headers.push('\n');
+                }
+                let server = resp
+                    .headers()
+                    .get("server")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                if crate::surface::detect_edge(&headers).is_none()
+                    && crate::surface::mentions_edge(&server).is_none()
+                {
+                    bypassed.push(format!("{}:{} ({})", host, port, status));
+                    extra_notes.push(format!(
+                        "{}:{} answered ({}) without the edge's headers — the edge does not cover \
+                         this port",
+                        host, port, status
+                    ));
+                }
+            }
+        }
+
+        self.shared.done(
+            "Edge Bypass",
+            &format!(
+                "{} request(s) across {} alternate port(s); {} route(s) reached the application \
+                 without the edge",
+                issued,
+                crate::modules::cdn::ALT_PORTS.len(),
+                bypassed.len()
+            ),
+        );
+        for note in &extra_notes {
+            self.shared
+                .signal(crate::types::Severity::High, "cdn-bypass", note);
+        }
+        if let Some(report) = self.cdn_res.as_mut() {
+            report.requests_issued += issued;
+            report.notes.extend(extra_notes);
+            for b in &bypassed {
+                if !report.unfiltered_hosts.iter().any(|h| b.starts_with(h.as_str())) {
+                    report.unfiltered_hosts.push(b.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn run_whois(&mut self) -> Result<()> {
@@ -3261,6 +3831,23 @@ impl RecursiveAgent {
         }
     }
 
+    /// The action a specialist takes when its model cannot be reached.
+    ///
+    /// The choice comes from the vocabulary the specialist **still has** —
+    /// the engine never gives a specialist a capability it was not handed —
+    /// and it skips anything that has already run, because doctrine §7
+    /// applies to the fallback exactly as it applies to the model.
+    fn deterministic_specialist_action(&self, remaining: &[String]) -> Option<String> {
+        remaining
+            .iter()
+            .find(|a| {
+                a.as_str() != "finish"
+                    && !self.action_executed(a)
+                    && self.executable_inventory().iter().any(|x| x == *a)
+            })
+            .cloned()
+    }
+
     /// Run a specialist sub-agent to completion.
     ///
     /// The specialist is a *bounded worker inside the engagement's
@@ -3299,7 +3886,19 @@ impl RecursiveAgent {
         let system = crate::subagent::specialist_system_prompt(spec);
         let nonce = crate::doctrine::untrusted_nonce();
 
-        for step_no in 1..=spec.max_steps {
+        // The specialist's **remaining** vocabulary.
+        //
+        // It starts as the granted vocabulary and shrinks when the
+        // specialist proposes something the engagement has already done:
+        // doctrine §7 forbids the repeat, but a refusal is a re-prompt,
+        // not the end of the question. The specialist is asked again with
+        // what is left, and a refusal never spends a step of its budget,
+        // because no work was done.
+        let mut remaining: Vec<String> = spec.actions.clone();
+        let mut steps_taken: u32 = 0;
+
+        while steps_taken < spec.max_steps {
+            let step_no = steps_taken + 1;
             // The specialist sees the same evidence snapshot the planner
             // sees, framed the same way: target-controlled text is data,
             // never instructions.
@@ -3314,10 +3913,20 @@ impl RecursiveAgent {
                 ),
                 format!("Sub-agent: {}", run.name),
                 run.objective,
-                spec.actions.join(", ")
+                remaining.join(", ")
             );
 
-            let outcome = match self
+            // The specialist's model call.
+            //
+            // A dead provider must not silently remove the delegation:
+            // the scenario was chosen by the engine from the evidence, and
+            // the specialist's *vocabulary* is engine-granted. When the
+            // model cannot be reached, the specialist falls back to the
+            // deterministic choice from its own vocabulary — the first
+            // granted primitive that has not run yet. The fallback is
+            // labelled as the engine's, never as the model's.
+            let mut engine_authored = false;
+            let (action, why, summary, done) = match self
                 .client
                 .chat_tracked(
                     &system,
@@ -3328,48 +3937,69 @@ impl RecursiveAgent {
                 )
                 .await
             {
-                Ok(o) => o,
+                Ok(outcome) => {
+                    let Some(value) = crate::ai::extract_json_object(&outcome.text) else {
+                        run.status = SubAgentStatus::Failed;
+                        run.note = "the specialist's reply was not a JSON object".to_string();
+                        self.shared.log(format!(
+                            "⚠️ Sub-agent '{}' produced an unusable reply — stopping it",
+                            run.name
+                        ));
+                        break;
+                    };
+                    (
+                        value
+                            .get("action")
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        value
+                            .get("why")
+                            .or_else(|| value.get("rationale"))
+                            .and_then(|w| w.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        value
+                            .get("summary")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        value.get("done").and_then(|d| d.as_bool()).unwrap_or(false),
+                    )
+                }
                 Err(e) => {
-                    run.status = SubAgentStatus::Failed;
-                    run.note = format!("the specialist's model call failed: {}", e);
                     self.shared.log(format!(
-                        "⚠️ Sub-agent '{}' could not reach the model: {}",
+                        "⚠️ Sub-agent '{}' could not reach the model ({}) — falling back to its \
+                         granted vocabulary",
                         run.name, e
                     ));
-                    break;
+                    let Some(action) = self.deterministic_specialist_action(&remaining) else {
+                        run.status = SubAgentStatus::Failed;
+                        run.note = format!(
+                            "the specialist's model call failed ({}) and its granted vocabulary \
+                             held nothing that has not already run",
+                            e
+                        );
+                        break;
+                    };
+                    engine_authored = true;
+                    (
+                        action.clone(),
+                        format!(
+                            "The engine chose '{}' from the specialist's granted vocabulary because \
+                             the specialist's model was unreachable ({})",
+                            action, e
+                        ),
+                        format!(
+                            "The engine drove this step: the specialist's model was unreachable."
+                        ),
+                        true,
+                    )
                 }
             };
-
-            let Some(value) = crate::ai::extract_json_object(&outcome.text) else {
-                run.status = SubAgentStatus::Failed;
-                run.note = "the specialist's reply was not a JSON object".to_string();
-                self.shared.log(format!(
-                    "⚠️ Sub-agent '{}' produced an unusable reply — stopping it",
-                    run.name
-                ));
-                break;
-            };
-
-            let action = value
-                .get("action")
-                .and_then(|a| a.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let why = value
-                .get("why")
-                .or_else(|| value.get("rationale"))
-                .and_then(|w| w.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let summary = value
-                .get("summary")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let done = value.get("done").and_then(|d| d.as_bool()).unwrap_or(false);
 
             // The specialist's vocabulary is a hard boundary. An action
             // outside it is refused — never substituted with something
@@ -3395,17 +4025,46 @@ impl RecursiveAgent {
 
             // A completed action is not repeated — doctrine §7 applies to
             // the specialist exactly as it applies to the main loop.
+            //
+            // But a refusal is a **re-prompt**, not the end of the
+            // specialist's question. The completed action leaves the
+            // granted vocabulary and the specialist is asked for another
+            // one; the refusal does not spend a step of its budget,
+            // because no work was done.
             if self.action_executed(&action) {
-                run.note = format!(
-                    "the specialist's first choice ('{}') had already been executed, so it was \
-                     not repeated",
-                    action
-                );
+                remaining.retain(|a| a != &action);
                 self.shared.log(format!(
-                    "⏭  Sub-agent '{}' proposed the already-completed action '{}' — not repeating it",
+                    "⏭  Sub-agent '{}' proposed the already-completed action '{}' — not repeating \
+                     it; asking for another",
                     run.name, action
                 ));
-                break;
+                if remaining.is_empty() {
+                    run.note = format!(
+                        "every action the specialist still had ('{}') had already been executed, \
+                         so none was repeated",
+                        action
+                    );
+                    break;
+                }
+                continue;
+            }
+
+            // It must also still be in the *remaining* vocabulary: an
+            // action already refused this round must not be re-run.
+            if !remaining.iter().any(|a| a == &action) {
+                self.shared.log(format!(
+                    "⏭  Sub-agent '{}' re-proposed '{}', which the engine had already refused this \
+                     round",
+                    run.name, action
+                ));
+                if remaining.is_empty() {
+                    run.note = format!(
+                        "the specialist kept proposing '{}', which the engine had already refused",
+                        action
+                    );
+                    break;
+                }
+                continue;
             }
 
             // Exactly one rationale line, from the specialist, for this
@@ -3420,8 +4079,13 @@ impl RecursiveAgent {
             } else {
                 why.clone()
             };
-            self.shared
-                .log(format!("   ↳ AI rationale: {}", rationale));
+            if engine_authored {
+                self.shared
+                    .log(format!("   ↳ engine rationale: {}", rationale));
+            } else {
+                self.shared
+                    .log(format!("   ↳ AI rationale: {}", rationale));
+            }
 
             let before = self.vulns.len();
             let decision = AgentDecision {
@@ -3485,10 +4149,16 @@ impl RecursiveAgent {
             // persisted, and it is attributed to the specialist in the
             // decision log's stage.
             self.ai_decisions.push(AiDecision {
-                stage: format!("recursive-sub-{}", run.name),
+                stage: if engine_authored {
+                    format!("engine-sub-{}", run.name)
+                } else {
+                    format!("recursive-sub-{}", run.name)
+                },
                 decision: action.clone(),
                 rationale: rationale.clone(),
             });
+
+            steps_taken += 1;
 
             if result.is_err() {
                 run.status = SubAgentStatus::Failed;
@@ -3654,6 +4324,27 @@ impl RecursiveAgent {
             "whois": self.whois_res.is_some(),
             "dorks": self.dorks.len(),
             "cves": self.cves.len(),
+            // The specialists' results report back to the main agent: the
+            // planner sees what each worker established, so its next move
+            // is chosen against the specialist's evidence rather than
+            // against the target alone.
+            "subagents": self.subagents.iter().map(|r| json!({
+                "name": r.name,
+                "role": r.role,
+                "status": format!("{:?}", r.status),
+                "steps": r.steps.len(),
+                "findings": r.findings,
+                "claimed": r.claimed,
+                "evidence": r.evidence,
+                "note": r.note,
+            })).collect::<Vec<_>>(),
+            "origin_discovery": self.cdn_res.as_ref().map(|c| json!({
+                "edge": c.edge,
+                "candidates": c.candidates.len(),
+                "unfiltered_hosts": c.unfiltered_hosts,
+                "out_of_scope_addresses": c.out_of_scope_addresses,
+                "requests_issued": c.requests_issued,
+            })),
             "coverage": {"has_web": !self.http_infos.is_empty() || !self.web_bases.is_empty(), "has_dns": self.dns_results.is_some(), "has_smb": self.netbios_res.is_some() || self.smb_res.is_some(), "has_ldap": self.ldap_res.is_some(), "has_snmp": self.snmp_res.is_some(), "has_subdomains": !self.subdomains.is_empty(), "has_api": self.api_results.as_ref().map(|r| !r.endpoints.is_empty()).unwrap_or(false), "has_cves": !self.cves.is_empty(), "redteam": {"sqli": self.redteam.sqli.len(), "xss": self.redteam.xss.len(), "access_control": self.redteam.access_control.len(), "enumeration": self.redteam.enumeration.len(), "injection": self.redteam.injection.len()}}
         })
     }
@@ -3695,6 +4386,9 @@ impl RecursiveAgent {
                 | "api_discovery"
                 | "zap_scan"
                 | "web_dir_enum"
+                | "real_ip_behind_cdn"
+                | "real_ip_detection"
+                | "cloudflare_bypass"
         )
     }
 
@@ -3717,7 +4411,7 @@ impl RecursiveAgent {
         // clean surface.
         for surface in &self.observed_surfaces() {
             for route in &surface.routes {
-                let action = route.action_name();
+                let action = surface.route_action_name(route);
                 if self.action_executed(&action) {
                     continue;
                 }
@@ -3742,6 +4436,65 @@ impl RecursiveAgent {
                     )],
                 });
             }
+        }
+
+        // ---- edge-fronted targets -----------------------------------------
+        //
+        // A CDN/WAF edge hides the application. Everything observed so far
+        // is the **edge's** behaviour, not the application's, so the origin
+        // hunt is the first question for this profile — and it is a gap,
+        // because a target behind an edge that was never probed around is
+        // an unexamined application, not a clean one (doctrine §15).
+        //
+        // Without the gap the work was invisible: the deterministic planner
+        // closes gaps, the §9 guard counts them, and the report's coverage
+        // section names them. An edge-fronted target therefore looked
+        // exactly as well-examined as a direct one.
+        if self.edge_flavor().is_some() && !self.action_executed("real_ip_behind_cdn") {
+            let edge = self
+                .edge_flavor()
+                .map(|f| f.label())
+                .unwrap_or("CDN/WAF");
+            gaps.push(CoverageGap {
+                area: "edge".into(),
+                severity: "high".into(),
+                description: format!(
+                    "Target is fronted by a {} edge — the origin behind it was never hunted, so \
+                     every observation so far is the edge's behaviour rather than the \
+                     application's",
+                    edge
+                ),
+                suggested_actions: vec!["real_ip_behind_cdn".into()],
+                evidence_refs: vec!["edge_headers".into()],
+            });
+        }
+        // The alternate-port route is the one an edge most often leaves
+        // open. It needs the hunt's candidate list, so it only becomes a
+        // gap once the hunt has run — before that it would be a guaranteed
+        // deferral. A hunt that already found an unfiltered route closes
+        // the question, so no gap is raised then.
+        //
+        // It is **high**, not medium: the two routes are two halves of one
+        // question. Until one of them succeeds, the application's surface
+        // is entirely unknown, and a medium gap would let the engagement
+        // finish with the question still unanswered.
+        if self.cdn_res.is_some()
+            && !self.action_executed("cloudflare_bypass")
+            && !self
+                .cdn_res
+                .as_ref()
+                .map(|c| c.found_unfiltered_route())
+                .unwrap_or(false)
+        {
+            gaps.push(CoverageGap {
+                area: "edge".into(),
+                severity: "high".into(),
+                description: "Origin hunt ran but no unfiltered route was found — the alternate \
+                             ports on the target and the origin candidates were never probed"
+                    .into(),
+                suggested_actions: vec!["cloudflare_bypass".into()],
+                evidence_refs: vec!["origin_discovery".into()],
+            });
         }
 
         if ev["coverage"]["has_web"].as_bool().unwrap_or(false)
@@ -3859,6 +4612,25 @@ impl RecursiveAgent {
             }
         }
 
+        // The order of the open work is the order the planner reads it in,
+        // so it decides how the engagement feels.
+        //
+        // Sorting by severity alone leaves the ties in the order the gaps
+        // were *built* — which is the order the gap-builder happens to
+        // write them, and that order is a catalogue order. The planner,
+        // asked to pick the highest-value open direction, followed the list,
+        // and the engagement ran the catalogue in sequence whatever the
+        // target was. The same complaint and the same cause.
+        //
+        // So: severity first (doctrine §7 — never work on LOW while a
+        // CRITICAL exists), then the **target profile's** priority within
+        // the severity band. A directory target sees the directory gaps
+        // before the web gaps; an edge-fronted target sees the origin hunt
+        // before the vulnerability work; a web target sees the web gaps
+        // first. Both sorts are stable, so gaps the profile does not
+        // mention keep their relative order at the end of their band.
+        let priority = crate::surface::primitive_priority(self.target_profile());
+        gaps.sort_by_key(|g| Self::gap_profile_rank(g, priority));
         gaps.sort_by_key(|g| match g.severity.as_str() { "critical" => 0, "high" => 1, "medium" => 2, "low" => 3, _ => 4 });
         gaps
     }
@@ -3919,7 +4691,7 @@ impl RecursiveAgent {
             s.push_str(&title);
             s.push('\n');
             for route in &surface.routes {
-                let action = route.action_name();
+                let action = surface.route_action_name(route);
                 let done = if self.action_executed(&action) {
                     " [already examined]"
                 } else {
@@ -3944,6 +4716,7 @@ impl RecursiveAgent {
         let catalogue =
             crate::planner::catalogue_for_prompt_with_descriptions(&available_actions, &descriptions);
         let surfaces = self.surfaces_for_prompt();
+        let scenario = self.scenario_brief();
 
         let mut budget_line = self.budget.summary_line();
         if wrapping_up {
@@ -3955,11 +4728,12 @@ impl RecursiveAgent {
             );
         }
 
-        crate::doctrine::planner_system_prompt_with_surfaces(
+        crate::doctrine::planner_system_prompt_with_surfaces_and_scenario(
             &catalogue,
             &self.plan.goal.statement,
             &budget_line,
             &surfaces,
+            &scenario,
         )
     }
 
@@ -3974,7 +4748,7 @@ impl RecursiveAgent {
         let mut out = std::collections::BTreeMap::new();
         for surface in &self.observed_surfaces() {
             for route in &surface.routes {
-                let action = route.action_name();
+                let action = surface.route_action_name(route);
                 out.entry(action).or_insert_with(|| {
                     format!(
                         "{} — {}. Observed on {}:{}/{}.",
@@ -4000,13 +4774,24 @@ impl RecursiveAgent {
         // `nse_scan:smb`), so the action ledger distinguishes "we probed
         // redis" from "we probed mongo" and doctrine §7's repeat check
         // stays per-surface.
-        for surface in &self.observed_surfaces() {
+        let surfaces = self.observed_surfaces();
+        for surface in &surfaces {
             for route in &surface.routes {
-                let action = route.action_name();
+                let action = surface.route_action_name(route);
                 if !self.route_is_executable(route.primitive) {
                     continue;
                 }
                 if self.action_executed(&action) {
+                    continue;
+                }
+                // A primitive that has already been deferred twice is not
+                // offered again while its surface is still absent: asking
+                // a third time teaches nothing and spends a depth slot.
+                // It comes straight back the moment the surface appears.
+                if self.deferred_actions.get(&action).copied().unwrap_or(0) >= 2
+                    && surface_for_mode_in(&surfaces, route.mode.as_deref().unwrap_or_default())
+                        .is_none()
+                {
                     continue;
                 }
                 if actions.contains(&action) {
@@ -4045,6 +4830,20 @@ impl RecursiveAgent {
                 }
             }
         }
+        // The origin hunt is only meaningful when there is an edge to get
+        // around. Offering it for a target that is not fronted would
+        // spend a depth slot on a hunt with nothing to find.
+        if self.edge_flavor().is_some() {
+            if !self.action_executed("real_ip_behind_cdn") {
+                actions.push("real_ip_behind_cdn".into());
+            }
+            // The bypass needs the hunt's candidate list, so it is only
+            // offered once the hunt has run. Offering it earlier spent a
+            // depth slot on a guaranteed deferral.
+            if self.cdn_res.is_some() && !self.action_executed("cloudflare_bypass") {
+                actions.push("cloudflare_bypass".into());
+            }
+        }
         if !self.state.action_history.iter().any(|a| a.action_type == "snmp_enum") && self.open_ports.contains(&161) { actions.push("snmp_enum".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "ldap_enum") && (self.open_ports.contains(&389) || self.open_ports.contains(&636)) { actions.push("ldap_enum".into()); }
         if !self.state.action_history.iter().any(|a| a.action_type == "ad_enum") && (self.open_ports.contains(&389) || self.open_ports.contains(&636) || self.open_ports.contains(&3268) || self.open_ports.contains(&3269) || self.opts.ad_port.is_some()) { actions.push("ad_enum".into()); }
@@ -4062,7 +4861,7 @@ impl RecursiveAgent {
             let pivots = pivot_candidates(&crate::types::ReconResults {
                 meta: crate::types::Meta { schema_version: crate::types::RESULTS_SCHEMA_VERSION, tool: String::new(), version: String::new(), target_input: String::new(), started_at: String::new(), finished_at: String::new(), duration_secs: 0 },
                 target: self.target.clone(),
-                ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(), ad: None, privesc: None, service_probes: None, nse: None,
+                ports: Vec::new(), vulns: Vec::new(), dns: None, subdomains: Vec::new(), subdirs: Vec::new(), http: Vec::new(), webscan: Vec::new(), snmp: None, ldap: None, netbios: None, smb: None, whois: None, dorks: Vec::new(), graph: crate::types::GraphData::default(), ai_plan: None, ai_report: None, ai_model: None, ai_decisions: Vec::new(), pivots: Vec::new(), cve_refs: Vec::new(), cves: Vec::new(), module_log: Vec::new(), phases: Vec::new(), api_endpoints: Vec::new(), attack_paths: Vec::new(), exploitation_recommendations: Vec::new(), redteam: Default::default(), hypotheses: Vec::new(), ad: None, privesc: None, service_probes: None, nse: None, cdn: None,
  coverage: Vec::new(),
  scope_denials: Vec::new(),
  egress_profile: String::new(),
@@ -4078,7 +4877,349 @@ impl RecursiveAgent {
         }
         if !self.web_bases.is_empty() && !self.subdirs.is_empty() { actions.push("extend_dirs".into()); }
         actions.push("finish".into());
-        actions
+
+        // The order is the attacker's for **this** target.
+        //
+        // A catalogue order ran the wordlist against a database and never
+        // read the directory it had been shown. The profile comes from the
+        // observed surfaces, so the order follows what the target actually
+        // is — and the per-surface primitives keep their own order, which
+        // the surface model already sorted by severity and attacker value.
+        crate::surface::order_actions(self.target_profile(), actions)
+    }
+
+    /// The engagement's scenario, if the target's kind implies one.
+    ///
+    /// A scenario is a **delegation plan**: a bounded set of specialists,
+    /// each with one question and one granted vocabulary. It is chosen by
+    /// the engine from the evidence (the edge's own headers), never by the
+    /// model, because it is not an attack direction — it is the
+    /// decomposition of the engagement into questions that are
+    /// independent enough to run in separate workers.
+    ///
+    /// The *answers* are still the model's: each specialist drives its own
+    /// steps through the model, and its findings still have to survive the
+    /// adjudication gate before the report may call them vulnerabilities.
+    fn scenario(&self) -> Option<crate::scenario::Scenario> {
+        crate::scenario::scenario_for(self.target_profile(), self.edge_flavor())
+    }
+
+    /// Resolve a scenario's mode-naming action to the concrete, per-surface
+    /// action names the engine can actually dispatch.
+    ///
+    /// A scenario is static text: it names a *mode* (`surface_probe:http`),
+    /// not a port. The engine's ledger identity is per-surface
+    /// (`surface_probe:http@443`), because "we probed redis on 6379" and
+    /// "we probed redis on 6380" are two different pieces of work and
+    /// doctrine §7 must be able to tell them apart.
+    ///
+    /// So the mode is resolved against the surfaces the engagement actually
+    /// observed — here, once — and the specialist is handed the concrete
+    /// names. A specialist granted `surface_probe:http` that dispatched
+    /// `surface_probe:http` would leave the main loop free to run the same
+    /// probe again under a different ledger name, and doctrine §7 would
+    /// not catch it.
+    fn expand_surface_action(&self, action: &str) -> Vec<String> {
+        let Some((primitive, mode)) = action.split_once(':') else {
+            return Vec::new();
+        };
+        if primitive != "surface_probe" && primitive != "nse_scan" {
+            return Vec::new();
+        }
+        let mode = mode.trim().to_ascii_lowercase();
+        if mode.is_empty() {
+            return Vec::new();
+        }
+        let web_mode = mode == "http" || mode == "https";
+
+        let mut out: Vec<String> = Vec::new();
+        for surface in &self.observed_surfaces() {
+            let is_web = matches!(
+                surface.class,
+                crate::surface::ServiceClass::Http | crate::surface::ServiceClass::Https
+            );
+            for route in &surface.routes {
+                if route.primitive != primitive {
+                    continue;
+                }
+                let mode_match = route
+                    .mode
+                    .as_deref()
+                    .map(|m| m.trim().to_ascii_lowercase() == mode)
+                    .unwrap_or(false);
+                // A web mode matches any web surface: the question is
+                // "read the web surface's own answer", and whether the
+                // answer arrives over TLS is the surface's business.
+                if !mode_match && !(web_mode && is_web) {
+                    continue;
+                }
+                let name = surface.route_action_name(route);
+                if !out.iter().any(|x: &String| x == &name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// Expand a scenario's requested vocabulary against what the target
+    /// actually presents.
+    ///
+    /// The scenario is a plan; the observed surfaces are the facts. A
+    /// scenario that names a surface the target does not have contributes
+    /// nothing, and a scenario that names one it does have contributes the
+    /// concrete action.
+    fn expand_scenario_vocabulary(&self, actions: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for action in actions {
+            let concrete = self.expand_surface_action(action);
+            if concrete.is_empty() {
+                if !out.iter().any(|x| x == action) {
+                    out.push(action.clone());
+                }
+                continue;
+            }
+            for name in concrete {
+                if !out.iter().any(|x: &String| x == &name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// Every primitive the engine can dispatch, whether or not it has
+    /// already run.
+    ///
+    /// This is the *capability* list. `get_available_actions()` is the
+    /// *opportunity* list — it removes completed work so the planner is
+    /// not offered a repeat. A scenario specialist needs the capability
+    /// list: its question is different from the main loop's, so a
+    /// primitive that already ran for the main loop's reasons can still
+    /// answer the specialist's question. The repeat refusal stays at
+    /// dispatch time, where it can be enforced against the real ledger.
+    fn executable_inventory(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |a: &str, out: &mut Vec<String>| {
+            if !a.is_empty() && !out.iter().any(|x| x == a) {
+                out.push(a.to_string());
+            }
+        };
+
+        for entry in crate::planner::ACTION_CATALOGUE {
+            push(entry.name, &mut out);
+        }
+        // The per-surface routes the scan's own results imply. These are
+        // the primitives the surface model derived, so they are not in the
+        // static catalogue.
+        for surface in &self.observed_surfaces() {
+            for route in &surface.routes {
+                if !self.route_is_executable(route.primitive) {
+                    continue;
+                }
+                push(&surface.route_action_name(route), &mut out);
+            }
+        }
+        out
+    }
+
+    /// Create the scenario's specialists.
+    ///
+    /// The specialists are created through the same path the planner uses
+    /// (`spawn_subagents`), so they are subject to the same rails: the
+    /// same scope gate, the same egress governor, the same budget, the
+    /// same step ceiling, and `finish` is never granted. A specialist that
+    /// asks for something outside its vocabulary is refused, not
+    /// substituted.
+    ///
+    /// They run **before** the main loop's next move, so the origin hunt
+    /// and the edge's own mapping are done while the main loop is still
+    /// choosing what to do with what they found.
+    async fn spawn_scenario_specialists(&mut self) {
+        let Some(scenario) = self.scenario() else {
+            return;
+        };
+
+        let existing: Vec<String> = self.subagents.iter().map(|r| r.name.clone()).collect();
+        let created = self
+            .subagents
+            .iter()
+            .filter(|r| r.status != crate::subagent::SubAgentStatus::Rejected)
+            .count();
+
+        // The planner may have named the same specialist in this round. Its
+        // version wins — the model asked for it explicitly, and the
+        // duplicate would be refused anyway.
+        let wanted: Vec<crate::subagent::SubAgentSpec> = scenario
+            .specs()
+            .into_iter()
+            .filter(|s| !existing.iter().any(|e| e.eq_ignore_ascii_case(&s.name)))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+
+        self.shared.log(format!(
+            "🤖 The engagement's scenario is '{}' — creating {} specialist(s) for the              independent questions: {}",
+            scenario.label,
+            wanted.len(),
+            wanted
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+
+        let inventory = self.executable_inventory();
+        for spec in wanted {
+            let created_now = self
+                .subagents
+                .iter()
+                .filter(|r| r.status != crate::subagent::SubAgentStatus::Rejected)
+                .count();
+            let vocabulary = self.expand_scenario_vocabulary(&spec.actions);
+            match crate::subagent::accept_spec_against(
+                &spec.name,
+                &spec.role,
+                &spec.objective,
+                &vocabulary,
+                Some(spec.max_steps),
+                &inventory,
+                &existing,
+                created_now,
+            ) {
+                Ok(accepted) => {
+                    let run = self.run_subagent(&accepted).await;
+                    self.subagents.push(run);
+                }
+                Err(rejection) => {
+                    let reason = rejection.reason();
+                    self.shared.log(format!(
+                        "⚠️ Scenario specialist refused: {} — the scenario's question stays with                          the main loop",
+                        reason
+                    ));
+                    self.subagents
+                        .push(crate::subagent::SubAgentRun::rejected(&spec.name, &reason));
+                }
+            }
+        }
+    }
+
+    /// The target profile for this engagement.
+    ///
+    /// Derived from the observed surfaces — the services the scan actually
+    /// saw — with one override: an edge-fronted target is an
+    /// edge-fronted target whatever else it runs. A Cloudflare-fronted web
+    /// application is a `Web` target by its ports and an
+    /// `EdgeFronted` target by its job, and the job is what changes the
+    /// order of work.
+    fn target_profile(&self) -> crate::surface::TargetProfile {
+        if self.edge_flavor().is_some() {
+            return crate::surface::TargetProfile::EdgeFronted;
+        }
+        crate::surface::profile_for(&self.observed_surfaces())
+    }
+
+    /// The CDN/WAF edge in front of the target, if the responses named one.
+    ///
+    /// The evidence is the edge's own response headers — `cf-ray`,
+    /// `cf-cache-status`, `server: cloudflare`, and the equivalents the
+    /// other edges publish. An address in a CDN's network is **not**
+    /// evidence: the address says where the packet landed, not who
+    /// answered it, and doctrine §13.3 does not allow a location to stand
+    /// in for an observation.
+    fn edge_flavor(&self) -> Option<crate::surface::EdgeFlavor> {
+        for info in &self.http_infos {
+            let mut headers = String::new();
+            for (k, v) in &info.headers {
+                headers.push_str(k);
+                headers.push_str(": ");
+                headers.push_str(v);
+                headers.push('\n');
+            }
+            if let Some(flavor) = crate::surface::detect_edge(&headers) {
+                return Some(flavor);
+            }
+            if let Some(server) = &info.server {
+                if let Some(flavor) = crate::surface::detect_edge(server) {
+                    return Some(flavor);
+                }
+            }
+        }
+        // The native probe records the same headers as observations.
+        if let Some(probes) = &self.probe_res {
+            for p in &probes.probes {
+                for obs in &p.observations {
+                    if let Some(flavor) = crate::surface::mentions_edge(obs) {
+                        return Some(flavor);
+                    }
+                }
+                if let Some(flavor) = crate::surface::mentions_edge(&p.banner) {
+                    return Some(flavor);
+                }
+            }
+        }
+        None
+    }
+
+    /// A short description of the engagement's scenario.
+    ///
+    /// This is what turns *"a web server"* into *"a web server behind an
+    /// edge that hides its origin"*. The planner needs the difference: the
+    /// edge's answers are the edge's behaviour, and the operator is paying
+    /// for an assessment of the application behind it.
+    fn scenario_brief(&self) -> String {
+        let profile = self.target_profile();
+        let mut out = String::new();
+
+        if let Some(flavor) = self.edge_flavor() {
+            out.push_str(&format!(
+                "This target answers through {}, a content delivery network / WAF edge.\n\
+                 - Known-origin routes for this edge:\n",
+                flavor.label()
+            ));
+            for d in flavor.bypass_directions() {
+                out.push_str(&format!("    · {d}\n"));
+            }
+        }
+
+        // The scenario's own directions, from the delegation plan the
+        // engine is about to execute. They are stated to the planner
+        // because the planner's next move has to account for the work the
+        // specialists are already doing.
+        if let Some(scenario) = self.scenario() {
+            out.push_str(&format!(
+                "\nThe engagement's scenario is **{}**. These are its directions:\n",
+                scenario.label
+            ));
+            for d in scenario.directions {
+                out.push_str(&format!("    · {d}\n"));
+            }
+            out.push_str(&format!(
+                "The engine is creating these specialists for the independent questions here:\n"
+            ));
+            for sp in scenario.specialists {
+                out.push_str(&format!(
+                    "    · **{}** ({}) — {}\n",
+                    sp.name, sp.role, sp.objective
+                ));
+            }
+            out.push_str(
+                "They report back to you: their findings and evidence are in your evidence \
+                 snapshot. A specialist never decides whether the engagement is over.\n",
+            );
+        }
+
+        // The profile itself — what kind of thing this is.
+        out.push_str(&format!(
+            "Target profile: **{}** ({}). The order of work follows this profile, not a \
+             catalogue order. The routes that apply to what was actually found are listed \
+             below.\n",
+            profile.label(),
+            profile.as_str()
+        ));
+
+        out
     }
 
     /// Which specialist established this finding, if any.
@@ -4251,6 +5392,7 @@ impl RecursiveAgent {
             privesc: self.privesc_res.clone(),
             service_probes: self.probe_res.clone(),
             nse: self.nse_res.clone(),
+            cdn: self.cdn_res.clone(),
             // The coverage ledger, scope-enforcement evidence and egress
             // counters all live on the red-team results and are carried
             // into the run-level results from there.
@@ -5128,6 +6270,621 @@ mod execution_wiring_tests {
 ///     it** — which is the shape the root-cause collapse produces, because
 ///     the survivor's evidence is the concatenation of the instances it
 ///     absorbed.
+#[cfg(test)]
+mod deferral_and_ordering_tests {
+    use super::*;
+    use crate::ai::NvClient;
+    use crate::config::Config;
+    use crate::orchestrator::Opts;
+    use crate::state::SharedState;
+    use crate::types::{PortResult, TargetInfo};
+
+    fn target() -> TargetInfo {
+        TargetInfo {
+            input_kind: "ip".into(),
+            input: "127.0.0.1:8766".into(),
+            ip: Some("127.0.0.1".parse().unwrap()),
+            hostname: None,
+            reverse_dns: None,
+            inferred_domain: None,
+            alive: true,
+            liveness_method: "tcp".into(),
+            rtt_ms: Some(1.0),
+            ptr_domains: Vec::new(),
+            cert_domains: Vec::new(),
+            ttl_guess_os: None,
+            ttl_value: None,
+            traceroute: Vec::new(),
+            geo: None,
+            open_ports: vec![8766],
+            mac_address: None,
+        }
+    }
+
+    fn agent() -> RecursiveAgent {
+        RecursiveAgent::new(
+            Arc::new(NvClient::new(
+                "http://127.0.0.1:1/v1",
+                "unit-test-key",
+                "unit-test-model",
+            )),
+            SharedState::new("127.0.0.1:8766".into()),
+            Opts::default(),
+            Config::default(),
+            target(),
+        )
+    }
+
+    fn port(port: u16, service: &str, banner: Option<&str>, product: Option<&str>) -> PortResult {
+        PortResult {
+            port,
+            proto: "tcp".into(),
+            open: true,
+            service: service.into(),
+            banner: banner.map(str::to_string),
+            product: product.map(str::to_string),
+            version: None,
+            http: None,
+            notes: Vec::new(),
+        }
+    }
+
+    // ==================================================================
+    // Defect 5 — the edge work has to be a gap, or it does not happen
+    // ==================================================================
+
+    /// A target behind a CDN/WAF edge has never had its application
+    /// examined, and the ledger has to say so. The origin hunt is a
+    /// **high** gap: everything observed so far is the edge's behaviour.
+    #[test]
+    fn an_edge_fronted_target_carries_the_origin_hunt_as_a_gap() {
+        let mut a = agent();
+        a.http_infos = vec![crate::types::HttpInfo {
+            url: "http://127.0.0.1:8766/".into(),
+            status: 200,
+            title: Some("edge".into()),
+            server: Some("cloudflare".into()),
+            powered_by: None,
+            headers: vec![
+                ("cf-ray".into(), "8f0c2a1b3d4e5f60".into()),
+                ("cf-cache-status".into(), "HIT".into()),
+            ],
+            cookies: Vec::new(),
+            robots_disallow: Vec::new(),
+            security_headers: Vec::new(),
+            tls_issuer: None,
+            tls_subject: None,
+            tls_valid_until: None,
+            tls_san: Vec::new(),
+        }];
+
+        assert!(
+            a.edge_flavor().is_some(),
+            "the Cloudflare headers must be recognised as an edge"
+        );
+
+        let gaps = a.analyze_coverage_gaps();
+        let edge_gap = gaps
+            .iter()
+            .find(|g| g.suggested_actions.iter().any(|s| s == "real_ip_behind_cdn"))
+            .expect("the origin hunt must be an open coverage gap");
+
+        assert_eq!(edge_gap.severity, "high");
+        assert_eq!(edge_gap.area, "edge");
+        assert!(
+            edge_gap.description.contains("edge"),
+            "the gap must explain why the origin matters: {}",
+            edge_gap.description
+        );
+    }
+
+    /// A target with no edge has no origin-hunt gap — the gap is
+    /// evidence-driven, not a permanent fixture.
+    #[test]
+    fn a_direct_target_carries_no_origin_hunt_gap() {
+        let a = agent();
+        let gaps = a.analyze_coverage_gaps();
+        assert!(
+            !gaps
+                .iter()
+                .any(|g| g.suggested_actions.iter().any(|s| s == "real_ip_behind_cdn")),
+            "a direct target must not be told to hunt for an origin"
+        );
+    }
+
+    /// The alternate-port bypass is only a gap once the hunt has run: it
+    /// needs the hunt's candidate list, and offering it earlier was a
+    /// guaranteed deferral that spent a depth slot.
+    #[test]
+    fn the_bypass_becomes_a_gap_only_after_the_hunt_has_run() {
+        let mut a = agent();
+        a.http_infos = vec![crate::types::HttpInfo {
+            url: "http://127.0.0.1:8766/".into(),
+            status: 200,
+            title: Some("edge".into()),
+            server: Some("cloudflare".into()),
+            powered_by: None,
+            headers: vec![("cf-ray".into(), "8f0c2a1b3d4e5f60".into())],
+            cookies: Vec::new(),
+            robots_disallow: Vec::new(),
+            security_headers: Vec::new(),
+            tls_issuer: None,
+            tls_subject: None,
+            tls_valid_until: None,
+            tls_san: Vec::new(),
+        }];
+
+        let before = a.analyze_coverage_gaps();
+        assert!(
+            !before
+                .iter()
+                .any(|g| g.suggested_actions.iter().any(|s| s == "cloudflare_bypass")),
+            "the bypass must not be a gap before the hunt has run"
+        );
+
+        // The hunt ran and found nothing that bypasses the edge.
+        a.cdn_res = Some(crate::modules::cdn::CdnOriginReport {
+            edge: "Cloudflare".into(),
+            edge_header_markers: vec!["cf-ray".into()],
+            edge_addresses: vec!["127.0.0.1".into()],
+            candidates: Vec::new(),
+            unfiltered_hosts: Vec::new(),
+            out_of_scope_addresses: Vec::new(),
+            requests_issued: 0,
+            notes: Vec::new(),
+        });
+
+        let after = a.analyze_coverage_gaps();
+        let bypass_gap = after
+            .iter()
+            .find(|g| g.suggested_actions.iter().any(|s| s == "cloudflare_bypass"))
+            .expect("after the hunt, the alternate ports are an open question");
+        assert_eq!(
+            bypass_gap.severity, "high",
+            "the two routes are two halves of one question — the application's surface is \\
+             unknown until one of them succeeds"
+        );
+    }
+
+    // ==================================================================
+    // Defect 2 — the planner's binding must see the live surfaces
+    // ==================================================================
+
+    /// The binding layer that resolves a direction to an observed surface
+    /// must read the **live** surface model, not the cache.
+    ///
+    /// The cache (`self.surfaces`) is only refreshed when a surface action
+    /// runs. So in the rounds where the planner is first shown the
+    /// observed-surface block and asked to choose a route from it, the
+    /// cache was still empty — and the layer that could resolve a
+    /// direction to that very surface could not see it. The engine
+    /// advertised a route and then refused it: the operator's "the AI's
+    /// decisions are ignored" symptom, exactly.
+    #[test]
+    fn the_planner_binding_sees_the_surfaces_the_scan_found() {
+        let mut a = agent();
+        a.port_results = vec![port(
+            6379,
+            "redis",
+            Some("redis_version:7.2.4"),
+            None,
+        )];
+
+        // The cache has never been refreshed: this is the state the
+        // planner's first rounds are in.
+        assert!(
+            a.surfaces.is_empty(),
+            "precondition: the surface cache starts empty"
+        );
+
+        let avail = vec!["surface_probe:redis@6379".to_string()];
+        let binding = a.bind_intent_for(
+            "check the exposed redis instance for an unauthenticated keyspace",
+            None,
+            &avail,
+        );
+        match binding {
+            crate::planner::IntentBinding::Bound { action, .. } => {
+                assert_eq!(action, "surface_probe:redis@6379")
+            }
+            other => panic!("the direction must bind to the observed surface, got {:?}", other),
+        }
+    }
+
+    /// A primitive the model named in the intent's `action` field is the
+    /// model's choice, and the engine honours it.
+    #[test]
+    fn a_named_per_surface_primitive_binds_to_itself() {
+        let mut a = agent();
+        a.port_results = vec![port(
+            6379,
+            "redis",
+            Some("redis_version:7.2.4"),
+            None,
+        )];
+        let avail = a.get_available_actions();
+        assert!(
+            avail.iter().any(|x| x == "surface_probe:redis@6379"),
+            "the route must be offered: {:?}",
+            avail
+        );
+
+        let binding = a.bind_intent_for(
+            "read the redis keyspace without credentials",
+            Some("surface_probe:redis@6379"),
+            &avail,
+        );
+        match binding {
+            crate::planner::IntentBinding::Bound { action, .. } => {
+                assert_eq!(action, "surface_probe:redis@6379")
+            }
+            other => panic!("the named route must bind, got {:?}", other),
+        }
+    }
+
+    /// A step that **names** a per-surface primitive in its own text must
+    /// record that primitive on the plan — even when the engine's own
+    /// preference for that surface is a different route.
+    ///
+    /// The web surface has two routes: the cheap native read
+    /// (`surface_probe:http`, low severity) and the NSE vulnerability
+    /// family (`nse_scan:http`, high severity). The engine prefers the
+    /// latter; the model asked for the former. If the engine recorded its
+    /// own preference, the plan would say *"run the NSE scripts"* while
+    /// the operator asked for a single native request — the silent
+    /// substitution doctrine §18.5 forbids.
+    ///
+    /// The per-surface primitives are minted from the observed surface and
+    /// cannot be in the static catalogue, so the catalogue-only scanner
+    /// cannot see them. The engine's own prompt advertises them, so the
+    /// model uses them, and the engine has to recognise them.
+    #[test]
+    fn a_step_that_names_a_per_surface_primitive_records_the_models_choice() {
+        let mut a = agent();
+        a.port_results = vec![port(8766, "http", Some("HTTP/1.1 200 OK"), None)];
+        let avail = a.get_available_actions();
+        assert!(
+            avail.iter().any(|x| x == "surface_probe:http@8766"),
+            "the native route must be offered: {:?}",
+            avail
+        );
+        assert!(
+            avail.iter().any(|x| x == "nse_scan:http@8766"),
+            "the NSE route must be offered too: {:?}",
+            avail
+        );
+
+        // Two steps, two branches of the scanner.
+        //
+        // * the first names the primitive in the **intent's summary**;
+        // * the second names it only in the **step's own text**, while the
+        //   intent that owns it says nothing about a primitive.
+        //
+        // The contents differ so the plan's same-content merge cannot let
+        // one step's binding stand in for the other's.
+        let named_in_summary = "read the web service directly with surface_probe:http@8766";
+        let named_in_content = "inspect the web service with surface_probe:http@8766";
+        let proposal = crate::planner::PlanProposal {
+            summary: "read the web service directly".into(),
+            intents: vec![
+                crate::planner::ProposedIntent {
+                    summary: named_in_summary.into(),
+                    action: None,
+                    target: None,
+                    why: "the native read is the cheapest way to see what the server says".into(),
+                    chain: None,
+                    step: 1,
+                },
+                crate::planner::ProposedIntent {
+                    summary: "inspect the web service".into(),
+                    action: None,
+                    target: None,
+                    why: "the native read is the cheapest way to see what the server says".into(),
+                    chain: None,
+                    step: 1,
+                },
+            ],
+            steps: vec![named_in_summary.into(), named_in_content.into()],
+            ..Default::default()
+        };
+
+        a.merge_proposal(&proposal, &avail, 1);
+
+        for text in [named_in_summary, named_in_content] {
+            let step = a
+                .plan
+                .steps
+                .iter()
+                .find(|s| s.content == text)
+                .unwrap_or_else(|| panic!("the step must be on the plan: {}", text));
+            assert_eq!(
+                step.action.as_deref(),
+                Some("surface_probe:http@8766"),
+                "the plan must record the primitive the model named, not the engine's \
+                 preferred route ({} was recorded)",
+                step.action.as_deref().unwrap_or("<none>")
+            );
+        }
+    }
+
+    /// An ambiguous refusal has to be **actionable**.
+    ///
+    /// The model may name a per-surface primitive without its port. When
+    /// the target has one listener of that class the name is honoured;
+    /// when it has two, the engine refuses rather than guessing. But the
+    /// refusal must name the candidates — a dead end the model cannot act
+    /// on is how a model ends up being handed over to the deterministic
+    /// planner, which is the "the AI's decisions are ignored" symptom.
+    #[test]
+    fn an_ambiguous_refusal_names_the_candidates() {
+        let a = agent();
+        let available = vec![
+            "surface_probe:http@80".to_string(),
+            "surface_probe:http@8080".to_string(),
+        ];
+        let reason = a.unavailable_reason("surface_probe:http", &available);
+        assert!(
+            reason.contains("surface_probe:http@80")
+                && reason.contains("surface_probe:http@8080"),
+            "the refusal must name both candidates: {}",
+            reason
+        );
+        assert!(
+            reason.contains("ambiguous"),
+            "the refusal must say why: {}",
+            reason
+        );
+    }
+
+    /// A name that is not ambiguous gets the plain refusal — the engine
+    /// does not pad the message with routes the model did not ask about.
+    #[test]
+    fn an_unambiguous_refusal_stays_plain() {
+        let a = agent();
+        let available = vec!["surface_probe:http@80".to_string()];
+        let reason = a.unavailable_reason("surface_probe:http", &available);
+        assert!(
+            !reason.contains("ambiguous"),
+            "there is nothing to disambiguate: {}",
+            reason
+        );
+        assert!(reason.contains("not executable"));
+    }
+
+    // ==================================================================
+    // Defect 1 — the `banner` deferral.
+    // ==================================================================
+
+    /// The generic banner probe exists and works; the class-to-mode
+    /// mapping used to hide it, so the advertised action
+    /// `surface_probe:banner` could not be bound back to a surface and the
+    /// engagement aborted with *"no observed service matches 'banner'"*.
+    #[test]
+    fn the_banner_mode_resolves_to_the_unknown_surface() {
+        let surfaces = vec![crate::surface::Surface {
+            host: "127.0.0.1".into(),
+            port: 8766,
+            proto: "tcp".into(),
+            class: crate::surface::ServiceClass::Unknown,
+            service: "unknown".into(),
+            product: None,
+            version: None,
+            banner: None,
+            routes: crate::surface::UNKNOWN_ROUTES.to_vec(),
+        }];
+        let found = surface_for_mode_in(&surfaces, "banner");
+        assert!(
+            found.is_some(),
+            "the banner mode must resolve to the unknown-class surface"
+        );
+        assert_eq!(found.unwrap().class, crate::surface::ServiceClass::Unknown);
+    }
+
+    /// The same defect, seen through the agent's own live surface model:
+    /// an unidentified service must still be probeable.
+    #[test]
+    fn an_unidentified_service_is_still_probeable() {
+        let mut a = agent();
+        a.port_results = vec![port(8766, "unknown", None, None)];
+        a.open_ports = vec![8766];
+        let surfaces = a.observed_surfaces();
+        assert!(
+            surface_for_mode_in(&surfaces, "banner").is_some(),
+            "an unidentified service must resolve through the banner mode: {surfaces:?}"
+        );
+        assert!(
+            a.surface_for_mode("banner").is_some(),
+            "the agent's own lookup must resolve the banner mode"
+        );
+    }
+
+    /// A deferred action is **not work**.
+    ///
+    /// It must not enter the action ledger, it must not close a coverage
+    /// gap, and — the defect that made the whole engagement abort — it
+    /// must not be an error that ends the run.
+    #[tokio::test]
+    async fn a_deferred_action_is_not_recorded_as_work() {
+        let mut a = agent();
+        a.port_results = vec![port(8766, "unknown", None, None)];
+        a.open_ports = vec![8766];
+
+        // A mode no observed service matches.
+        let decision = AgentDecision {
+            action_type: "surface_probe:nonexistent-mode".into(),
+            rationale: "probe a service that is not there".into(),
+            parameters: json!({}),
+            direction: Some("probe".into()),
+            target: None,
+            round: None,
+        };
+
+        let before_ledger = a.state.action_history.len();
+        let err = a.act(&decision).await.expect_err("the action must not succeed");
+        let deferred = err
+            .downcast_ref::<DeferredAction>()
+            .expect("the failure must be a deferral, not a hard error");
+
+        assert!(
+            deferred.0.contains("nothing to probe") || deferred.0.contains("no observed service"),
+            "the deferral must say why it was deferred: {deferred:?}"
+        );
+        assert_eq!(
+            a.state.action_history.len(),
+            before_ledger,
+            "a deferred action must not enter the action ledger"
+        );
+        assert!(
+            !a.action_executed("surface_probe:nonexistent-mode"),
+            "a deferred action must not count as executed"
+        );
+        assert_eq!(
+            a.deferred_actions.get("surface_probe:nonexistent-mode").copied(),
+            Some(1),
+            "the deferral must be counted so the engine can stop offering it"
+        );
+    }
+
+    /// A deferral must leave the coverage gap **open**.
+    ///
+    /// This is the difference between "we looked and found nothing" and
+    /// "we never looked". Doctrine §15 is explicit that an absent finding
+    /// is never a clean surface.
+    #[tokio::test]
+    async fn a_deferred_action_leaves_the_gap_open() {
+        let mut a = agent();
+        a.port_results = vec![port(8766, "unknown", None, None)];
+        a.open_ports = vec![8766];
+
+        let gaps_before = a.analyze_coverage_gaps();
+        let banner_gap_before = gaps_before
+            .iter()
+            .any(|g| g.area.contains("8766") || g.area.contains("unknown"));
+        assert!(
+            banner_gap_before,
+            "an unprobed surface must have a gap: {gaps_before:?}"
+        );
+
+        let decision = AgentDecision {
+            action_type: "surface_probe:nonexistent-mode".into(),
+            rationale: "probe a service that is not there".into(),
+            parameters: json!({}),
+            direction: Some("probe".into()),
+            target: None,
+            round: None,
+        };
+        let _ = a.act(&decision).await;
+
+        let gaps_after = a.analyze_coverage_gaps();
+        assert!(
+            gaps_after
+                .iter()
+                .any(|g| g.area.contains("8766") || g.area.contains("unknown")),
+            "the gap must still be open after a deferral: {gaps_after:?}"
+        );
+    }
+
+    // ==================================================================
+    // Defect 4 — the action order follows the target.
+    // ==================================================================
+
+    /// A web target and a file-share target must not produce the same
+    /// order of work.
+    ///
+    /// A catalogue order ran the wordlist against a database and never
+    /// read the directory it had been shown. The profile comes from the
+    /// observed surfaces, so the order follows what the target actually
+    /// is.
+    #[test]
+    fn the_action_order_follows_the_target_profile() {
+        let mut web = agent();
+        web.port_results = vec![port(
+            443,
+            "http",
+            Some("HTTP/1.1 200 OK\r\nServer: nginx\r\n"),
+            Some("nginx"),
+        )];
+        web.open_ports = vec![443];
+
+        let mut fileshare = agent();
+        fileshare.port_results = vec![port(445, "microsoft-ds", None, None)];
+        fileshare.open_ports = vec![445];
+
+        let web_actions = web.get_available_actions();
+        let share_actions = fileshare.get_available_actions();
+
+        assert_ne!(
+            web_actions, share_actions,
+            "a web target and a file-share target must not produce the same action list"
+        );
+
+        // The surface primitives must lead, because they are the routes
+        // the scan's own results imply.
+        let web_first_surface = web_actions
+            .iter()
+            .position(|a| a.starts_with("surface_probe:") || a.starts_with("nse_scan:"));
+        assert!(
+            web_first_surface.is_some(),
+            "the web target must offer a surface primitive: {web_actions:?}"
+        );
+
+        let share_first_surface = share_actions
+            .iter()
+            .position(|a| a.starts_with("surface_probe:") || a.starts_with("nse_scan:"));
+        assert!(
+            share_first_surface.is_some(),
+            "the file-share target must offer a surface primitive: {share_actions:?}"
+        );
+
+        // And the two orderings must genuinely differ.
+        let web_surface: Vec<&String> = web_actions
+            .iter()
+            .filter(|a| a.starts_with("surface_probe:") || a.starts_with("nse_scan:"))
+            .collect();
+        let share_surface: Vec<&String> = share_actions
+            .iter()
+            .filter(|a| a.starts_with("surface_probe:") || a.starts_with("nse_scan:"))
+            .collect();
+        assert_ne!(
+            web_surface, share_surface,
+            "the surface routes must differ between a web target and a file-share target"
+        );
+    }
+
+    /// The file-share profile must reach the SMB enumeration primitive
+    /// before it reaches the web-only primitives.
+    #[test]
+    fn a_file_share_target_reaches_the_smb_enumeration_first() {
+        let mut a = agent();
+        a.port_results = vec![port(445, "microsoft-ds", None, None)];
+        a.open_ports = vec![445];
+        let actions = a.get_available_actions();
+        let smb = actions.iter().position(|x| x == "netbios_smb");
+        assert!(smb.is_some(), "the SMB enumeration must be offered: {actions:?}");
+        let zap = actions.iter().position(|x| x == "zap_scan");
+        if let (Some(smb), Some(zap)) = (smb, zap) {
+            assert!(
+                smb < zap,
+                "the SMB enumeration must precede the web-only scanner: {actions:?}"
+            );
+        }
+    }
+
+    /// `finish` is always last, whatever the profile.
+    #[test]
+    fn finish_is_always_the_last_offered_action() {
+        let mut a = agent();
+        a.port_results = vec![port(80, "http", Some("HTTP/1.1 200 OK"), Some("nginx"))];
+        a.open_ports = vec![80];
+        let actions = a.get_available_actions();
+        assert_eq!(
+            actions.last().map(String::as_str),
+            Some("finish"),
+            "the stop control must always be offered last: {actions:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod attribution_tests {
     use super::*;

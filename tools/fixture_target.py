@@ -66,6 +66,17 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
 # expected findings do not move.
 NSE_MODE = len(sys.argv) > 2 and sys.argv[2] == "nse-vulnerable"
 
+# The CDN-edge control.
+#
+# A target behind a content delivery network answers with the edge's
+# headers, and the engine has to recognise that from the response alone —
+# an address in a CDN's network is not evidence, the headers are. This
+# mode publishes the Cloudflare markers on every response so the edge
+# detection, the scenario delegation and the origin hunt can be exercised
+# against a live target. It is started on demand, never by the end-to-end
+# harness, so the harness's expected findings do not move.
+CDN_MODE = len(sys.argv) > 2 and sys.argv[2] == "cdn-edge"
+
 # The number of requests the fixture actually received. The harness reads it
 # back to prove the engine's egress accounting matches the wire.
 STATE = {"requests": 0}
@@ -136,6 +147,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # behaviour does not move.
         if NSE_MODE:
             head += "Server: %s\r\n" % self.version_string()
+        if CDN_MODE:
+            # The edge's own markers. The engine must recognise the edge
+            # from these and not from the address it answered on.
+            head += "Server: cloudflare\r\n"
+            head += "CF-RAY: 8a1b2c3d4e5f6789-LHR\r\n"
+            head += "CF-Cache-Status: DYNAMIC\r\n"
         head += "Connection: close\r\n"
         if extra:
             head += extra + "\r\n"
