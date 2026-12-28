@@ -120,7 +120,11 @@ pub async fn map_cves(
         }
     }
 
-    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     out.truncate(60);
     out
 }
@@ -279,9 +283,21 @@ fn cpe_covers(cve: &serde_json::Value, vendor: &str, product: &str, version: Opt
     };
     let target = parse_version(ver);
     let empty: Vec<serde_json::Value> = Vec::new();
-    for conf in cve.get("configurations").and_then(|c| c.as_array()).unwrap_or(&empty) {
-        for node in conf.get("nodes").and_then(|n| n.as_array()).unwrap_or(&empty) {
-            for m in node.get("cpeMatch").and_then(|c| c.as_array()).unwrap_or(&empty) {
+    for conf in cve
+        .get("configurations")
+        .and_then(|c| c.as_array())
+        .unwrap_or(&empty)
+    {
+        for node in conf
+            .get("nodes")
+            .and_then(|n| n.as_array())
+            .unwrap_or(&empty)
+        {
+            for m in node
+                .get("cpeMatch")
+                .and_then(|c| c.as_array())
+                .unwrap_or(&empty)
+            {
                 let criteria = m.get("criteria").and_then(|c| c.as_str()).unwrap_or("");
                 let parts: Vec<&str> = criteria.split(':').collect();
                 if parts.len() < 6 || parts[0] != "cpe" || parts[1] != "2.3" {
@@ -346,7 +362,12 @@ fn extract_cvss(cve: &serde_json::Value) -> (f64, String) {
                         .get("baseSeverity")
                         .and_then(|s| s.as_str())
                         .map(|s| s.to_uppercase())
-                        .or_else(|| first.get("baseSeverity").and_then(|s| s.as_str()).map(|s| s.to_uppercase()))
+                        .or_else(|| {
+                            first
+                                .get("baseSeverity")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_uppercase())
+                        })
                         .unwrap_or_else(|| {
                             if score >= 9.0 {
                                 "CRITICAL".into()
@@ -513,13 +534,8 @@ mod tests {
               "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":9.8,"baseSeverity":"CRITICAL"}}]}}}]}"#,
         )
         .unwrap();
-        let entries = parse_nvd_filtered(
-            &v,
-            "apache",
-            "http_server",
-            Some("2.4.49"),
-            "Apache httpd",
-        );
+        let entries =
+            parse_nvd_filtered(&v, "apache", "http_server", Some("2.4.49"), "Apache httpd");
         assert_eq!(entries.len(), 1, "expected the range to cover 2.4.49");
         assert_eq!(entries[0].match_kind, "version");
         assert_eq!(entries[0].product, "Apache httpd");
@@ -538,13 +554,8 @@ mod tests {
               "metrics":{"cvssMetricV31":[{"cvssData":{"baseScore":9.8,"baseSeverity":"CRITICAL"}}]}}}]}"#,
         )
         .unwrap();
-        let entries = parse_nvd_filtered(
-            &v,
-            "apache",
-            "http_server",
-            Some("2.4.58"),
-            "Apache httpd",
-        );
+        let entries =
+            parse_nvd_filtered(&v, "apache", "http_server", Some("2.4.58"), "Apache httpd");
         assert!(
             entries.is_empty(),
             "a version outside the CPE range must not match: {entries:#?}"

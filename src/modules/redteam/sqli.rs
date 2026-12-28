@@ -37,8 +37,14 @@ const DB_ERROR_SIGNATURES: &[(&str, &str)] = &[
     ("unterminated quoted string", "PostgreSQL"),
     ("sqlite3::query", "SQLite"),
     ("sqlite/jdbcdriver", "SQLite"),
-    ("microsoft ole db provider for sql server", "Microsoft SQL Server"),
-    ("unclosed quotation mark after the character string", "Microsoft SQL Server"),
+    (
+        "microsoft ole db provider for sql server",
+        "Microsoft SQL Server",
+    ),
+    (
+        "unclosed quotation mark after the character string",
+        "Microsoft SQL Server",
+    ),
     ("system.data.sqlclient.sqlexception", "Microsoft SQL Server"),
     ("ora-00933", "Oracle"),
     ("ora-01756", "Oracle"),
@@ -113,18 +119,17 @@ pub async fn run(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTe
             request(ctx, &false_url).await,
         );
         let bool_signal = match (&t_resp, &f_resp) {
-            (Some(t), Some(f)) => boolean_difference(
-                &base,
-                t,
-                f,
-                &baseline_value,
-                TRUE_PAYLOAD,
-                FALSE_PAYLOAD,
-            ),
+            (Some(t), Some(f)) => {
+                boolean_difference(&base, t, f, &baseline_value, TRUE_PAYLOAD, FALSE_PAYLOAD)
+            }
             _ => None,
         };
         if let Some(detail) = bool_signal {
-            let severity = if detail.strong { Severity::Critical } else { Severity::High };
+            let severity = if detail.strong {
+                Severity::Critical
+            } else {
+                Severity::High
+            };
             let confidence = if detail.strong { "CONFIRMED" } else { "LIKELY" };
             tests.push(RedTeamTest {
                 category: redteam_cat::SQLI.to_string(),
@@ -169,7 +174,9 @@ pub async fn run(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTe
 
         for t in tests {
             if !findings.iter().any(|f| {
-                f.parameter == t.parameter && f.technique == t.technique && f.target_url == t.target_url
+                f.parameter == t.parameter
+                    && f.technique == t.technique
+                    && f.target_url == t.target_url
             }) {
                 findings.push(t);
             }
@@ -325,7 +332,10 @@ pub fn structure_fingerprint(body: &str) -> Vec<u32> {
     const TOKENS: &[&str] = &[
         "<li", "<tr", "<td", "<option", "<p>", "<div", "{\"", "\":", "},{", "],", "\n", "<a ",
     ];
-    TOKENS.iter().map(|t| body.matches(t).count() as u32).collect()
+    TOKENS
+        .iter()
+        .map(|t| body.matches(t).count() as u32)
+        .collect()
 }
 
 /// True when two lengths are within 5% of each other.
@@ -451,7 +461,9 @@ async fn union_probe(
         let nulls = (0..n).map(|_| "NULL").collect::<Vec<_>>().join(",");
         let null_payload = format!("-1 UNION SELECT {nulls}");
         let url = inject(target, &null_payload);
-        let Some(r) = request(ctx, &url).await else { continue };
+        let Some(r) = request(ctx, &url).await else {
+            continue;
+        };
 
         // The response must have changed for a reason other than the
         // endpoint echoing the injected text back.
@@ -526,8 +538,14 @@ async fn time_based_probe(
     let dialects = [
         ("MySQL / MariaDB", format!("1 AND SLEEP({DELAY})")),
         ("PostgreSQL", format!("1 AND pg_sleep({DELAY})")),
-        ("Microsoft SQL Server", format!("1; WAITFOR DELAY '00:00:0{DELAY}'")),
-        ("Oracle", format!("1 AND dbms_pipe.receive_message('a', {DELAY})")),
+        (
+            "Microsoft SQL Server",
+            format!("1; WAITFOR DELAY '00:00:0{DELAY}'"),
+        ),
+        (
+            "Oracle",
+            format!("1 AND dbms_pipe.receive_message('a', {DELAY})"),
+        ),
     ];
 
     for (dbms, payload) in dialects {
@@ -535,7 +553,9 @@ async fn time_based_probe(
             break;
         }
         let url = inject(target, &payload);
-        let Some(r) = request(ctx, &url).await else { continue };
+        let Some(r) = request(ctx, &url).await else {
+            continue;
+        };
         let delay_ms = r.elapsed_ms as u64;
         if delay_ms >= base_ms + (DELAY as u64 * 1000 - 400) {
             return Some(RedTeamTest {
@@ -628,9 +648,7 @@ mod tests {
         let base = resp(200, "same");
         let t = resp(200, "same");
         let f = resp(200, "same");
-        assert!(
-            boolean_difference(&base, &t, &f, "test", "1 AND 1=1", "1 AND 1=2").is_none()
-        );
+        assert!(boolean_difference(&base, &t, &f, "test", "1 AND 1=1", "1 AND 1=2").is_none());
     }
 
     #[test]

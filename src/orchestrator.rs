@@ -228,7 +228,10 @@ async fn run_scan_inner(
                     "nc",
                     &format!("Model chat check failed — agent degraded: {}", e),
                 );
-                shared.log(format!("chat ping failed: {} — scan continues with evidence-based defaults", e));
+                shared.log(format!(
+                    "chat ping failed: {} — scan continues with evidence-based defaults",
+                    e
+                ));
             }
             Err(_) => shared.log("chat ping timed out — agent may be slow"),
         }
@@ -320,7 +323,9 @@ async fn run_scan_inner(
             }
         }
         for port in [443u16, 8443] {
-            if let Some((_subj, _issuer, sans, _until)) = modules::tls_capture::tls_identity(ip, port).await {
+            if let Some((_subj, _issuer, sans, _until)) =
+                modules::tls_capture::tls_identity(ip, port).await
+            {
                 for san in sans.iter().filter(|s| s.contains('.')) {
                     if !target.cert_domains.contains(san) {
                         target.cert_domains.push(san.clone());
@@ -360,11 +365,19 @@ async fn run_scan_inner(
     // Host identification enrichment: OS fingerprint, traceroute, geo/ASN
     let _ = modules::hostinfo::enrich_target(&mut target, &[], modules::ping::last_ttl()).await;
     if let Some(os) = &target.ttl_guess_os {
-        shared.log(format!("host fingerprint: {} (TTL {})", os, target.ttl_value.unwrap_or(0)));
+        shared.log(format!(
+            "host fingerprint: {} (TTL {})",
+            os,
+            target.ttl_value.unwrap_or(0)
+        ));
     }
     if alive {
         let rtt_s = rtt.map(|r| format!(" rtt {:.1}ms", r)).unwrap_or_default();
-        shared.signal(Severity::Info, "host", &format!("Host is up ({}){}", method, rtt_s));
+        shared.signal(
+            Severity::Info,
+            "host",
+            &format!("Host is up ({}){}", method, rtt_s),
+        );
         if let Some(os) = &target.ttl_guess_os {
             shared.signal(Severity::Info, "host", &format!("OS fingerprint: {}", os));
         }
@@ -404,7 +417,14 @@ async fn run_scan_inner(
                     geo.asn.clone().unwrap_or_default()
                 ),
             );
-            shared.done("Geo IP Location & Mapping", &format!("{} · {}", geo.city.unwrap_or_default(), geo.country.unwrap_or_default()));
+            shared.done(
+                "Geo IP Location & Mapping",
+                &format!(
+                    "{} · {}",
+                    geo.city.unwrap_or_default(),
+                    geo.country.unwrap_or_default()
+                ),
+            );
         }
         Err(e) => {
             shared.log(format!("geo lookup failed: {}", e));
@@ -433,7 +453,11 @@ async fn run_scan_inner(
                 "cert_domains": target.cert_domains,
                 "alive": target.alive,
             });
-            let decision = tokio::time::timeout(Duration::from_secs(240), agent::decide_port_strategy(client, &snap)).await;
+            let decision = tokio::time::timeout(
+                Duration::from_secs(240),
+                agent::decide_port_strategy(client, &snap),
+            )
+            .await;
             shared.thinking(false);
             match decision {
                 Ok(Ok(ps)) => {
@@ -465,7 +489,10 @@ async fn run_scan_inner(
             }
         }
         (_, _, Some(spec)) => {
-            shared.done("NightCrawler Port Strategy", &format!("fixed by CLI ({})", spec));
+            shared.done(
+                "NightCrawler Port Strategy",
+                &format!("fixed by CLI ({})", spec),
+            );
         }
         _ => {
             shared.skipped("NightCrawler Port Strategy", "no model — using top ports");
@@ -532,7 +559,10 @@ async fn run_scan_inner(
                     .join(","),
             }
         };
-        shared.log(format!("nmap available: running nmap -sV -O with NSE scripts (ports: {})…", spec));
+        shared.log(format!(
+            "nmap available: running nmap -sV -O with NSE scripts (ports: {})…",
+            spec
+        ));
         match modules::nmap::nmap_scan(ip, &host_header, &spec, 4).await {
             Ok(results) => {
                 open_ports = results.iter().filter(|p| p.open).map(|p| p.port).collect();
@@ -544,16 +574,29 @@ async fn run_scan_inner(
                     shared.signal(
                         Severity::Info,
                         "port",
-                        &format!("{}/{} {} — {} {} [nmap+NSE]", pr.port, pr.proto, pr.service,
+                        &format!(
+                            "{}/{} {} — {} {} [nmap+NSE]",
+                            pr.port,
+                            pr.proto,
+                            pr.service,
                             pr.product.clone().unwrap_or_default(),
-                            pr.version.clone().unwrap_or_default()),
+                            pr.version.clone().unwrap_or_default()
+                        ),
                     );
-                    g.relate("ip", &ip.to_string(), "exposes",
-                        "service", &format!("{}:{}", pr.port, pr.service));
+                    g.relate(
+                        "ip",
+                        &ip.to_string(),
+                        "exposes",
+                        "service",
+                        &format!("{}:{}", pr.port, pr.service),
+                    );
                 }
             }
             Err(e) => {
-                shared.log(format!("nmap failed ({}), falling back to built-in scanner", e));
+                shared.log(format!(
+                    "nmap failed ({}), falling back to built-in scanner",
+                    e
+                ));
                 open_ports = modules::portscan::scan_tcp(
                     ip,
                     &ports,
@@ -578,8 +621,12 @@ async fn run_scan_inner(
     shared.stat("open_ports", open_ports.len() as u64);
     shared.done(
         "Port Scan",
-        &format!("{} open / {} scanned{}", open_ports.len(), ports.len(),
-            if nmap_used { " [nmap+NSE]" } else { "" }),
+        &format!(
+            "{} open / {} scanned{}",
+            open_ports.len(),
+            ports.len(),
+            if nmap_used { " [nmap+NSE]" } else { "" }
+        ),
     );
     if !nmap_used {
         shared.log(format!("open ports: {:?}", open_ports));
@@ -589,8 +636,13 @@ async fn run_scan_inner(
                 "port",
                 &format!("{}/tcp open — {}", p, crate::config::service_for_port(*p)),
             );
-            g.relate("ip", &ip.to_string(), "exposes",
-                "service", &format!("{}:{}", p, crate::config::service_for_port(*p)));
+            g.relate(
+                "ip",
+                &ip.to_string(),
+                "exposes",
+                "service",
+                &format!("{}:{}", p, crate::config::service_for_port(*p)),
+            );
         }
     }
     shared.log(format!("open ports: {:?}", open_ports));
@@ -615,37 +667,37 @@ async fn run_scan_inner(
     if nmap_used {
         shared.done("Service & Version Detection", "nmap -sV + NSE (accurate)");
     } else {
-    shared.running("Service & Version Detection");
-    port_results = modules::banner::detect_services(
-        ip,
-        &host_header,
-        &open_ports,
-        scan_cfg.http_timeout_ms,
-    )
-    .await?;
-    for pr in &port_results {
-        let ver = pr
-            .version
-            .as_deref()
-            .map(|v| format!(" v{}", v))
-            .unwrap_or_default();
-        shared.signal(
-            Severity::Info,
-            "service",
-            &format!(
-                "{}/{} {} — {}{}",
-                pr.port,
-                pr.proto,
-                pr.service,
-                pr.product.clone().unwrap_or_else(|| "?".into()),
-                ver
-            ),
+        shared.running("Service & Version Detection");
+        port_results = modules::banner::detect_services(
+            ip,
+            &host_header,
+            &open_ports,
+            scan_cfg.http_timeout_ms,
+        )
+        .await?;
+        for pr in &port_results {
+            let ver = pr
+                .version
+                .as_deref()
+                .map(|v| format!(" v{}", v))
+                .unwrap_or_default();
+            shared.signal(
+                Severity::Info,
+                "service",
+                &format!(
+                    "{}/{} {} — {}{}",
+                    pr.port,
+                    pr.proto,
+                    pr.service,
+                    pr.product.clone().unwrap_or_else(|| "?".into()),
+                    ver
+                ),
+            );
+        }
+        shared.done(
+            "Service & Version Detection",
+            &format!("{} services fingerprinted", port_results.len()),
         );
-    }
-    shared.done(
-        "Service & Version Detection",
-        &format!("{} services fingerprinted", port_results.len()),
-    );
     } // end !nmap_used
 
     // HTTP probing for web ports (rich HttpInfo)
@@ -758,7 +810,8 @@ async fn run_scan_inner(
                     break;
                 }
                 probe_count += 1;
-                let probe = modules::service_probe::probe(ip, surface.port, surface.class, mode).await;
+                let probe =
+                    modules::service_probe::probe(ip, surface.port, surface.class, mode).await;
                 for w in &probe.weaknesses {
                     shared.finding(
                         Severity::from_label(&w.severity),
@@ -778,7 +831,10 @@ async fn run_scan_inner(
                     .push("native-rust-protocol-probe".into());
             }
             for f in probe_results.to_vuln_findings() {
-                if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                if vulns
+                    .iter()
+                    .any(|v| v.root_cause_key() == f.root_cause_key())
+                {
                     continue;
                 }
                 vulns.push(f);
@@ -802,8 +858,7 @@ async fn run_scan_inner(
                     if runs >= crate::modules::nse::NseBudget::default().max_surfaces {
                         break;
                     }
-                    let Some(category) =
-                        crate::modules::nse::NseCategory::for_class(surface.class)
+                    let Some(category) = crate::modules::nse::NseCategory::for_class(surface.class)
                     else {
                         continue;
                     };
@@ -822,7 +877,10 @@ async fn run_scan_inner(
                         ..Default::default()
                     };
                     for f in one.to_vuln_findings() {
-                        if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                        if vulns
+                            .iter()
+                            .any(|v| v.root_cause_key() == f.root_cause_key())
+                        {
                             continue;
                         }
                         shared.finding(f.severity.clone(), "nse", &f.title);
@@ -836,7 +894,10 @@ async fn run_scan_inner(
                         &format!(
                             "{} surface(s) scripted, {} script(s) refused by the safety policy",
                             nse.runs.len(),
-                            nse.runs.iter().map(|r| r.scripts_denied.len()).sum::<usize>()
+                            nse.runs
+                                .iter()
+                                .map(|r| r.scripts_denied.len())
+                                .sum::<usize>()
                         ),
                     );
                 } else {
@@ -920,7 +981,11 @@ async fn run_scan_inner(
             //
             // The unverified hits stay in `results_cves` and are rendered as
             // *candidate references*, not findings.
-            for e in results_cves.iter().filter(|e| e.id != "NVD-UNAVAILABLE").take(20) {
+            for e in results_cves
+                .iter()
+                .filter(|e| e.id != "NVD-UNAVAILABLE")
+                .take(20)
+            {
                 if !e.is_version_verified() {
                     shared.log(format!(
                         "CVE {} — keyword/mirror match with no observed product+version; kept as a candidate reference, not a finding",
@@ -928,7 +993,10 @@ async fn run_scan_inner(
                     ));
                     continue;
                 }
-                if vulns.iter().any(|v| v.cve.as_deref() == Some(e.id.as_str())) {
+                if vulns
+                    .iter()
+                    .any(|v| v.cve.as_deref() == Some(e.id.as_str()))
+                {
                     continue; // already reported by local fingerprint matching
                 }
                 let sev = if e.score >= 9.0 {
@@ -1006,7 +1074,8 @@ async fn run_scan_inner(
     // full host enrichment now that ports are known
     {
         let mut t = target.clone();
-        let _ = modules::hostinfo::enrich_target(&mut t, &open_ports, modules::ping::last_ttl()).await;
+        let _ =
+            modules::hostinfo::enrich_target(&mut t, &open_ports, modules::ping::last_ttl()).await;
         target = t;
     }
     if let Some(geo) = &target.geo {
@@ -1062,10 +1131,13 @@ async fn run_scan_inner(
         || open_ports.contains(&636)
         || open_ports.contains(&3268)
         || opts.ad_port.is_some();
-    let has_smb = open_ports.contains(&445) || open_ports.contains(&139) || open_ports.contains(&137);
+    let has_smb =
+        open_ports.contains(&445) || open_ports.contains(&139) || open_ports.contains(&137);
     let likely_snmp = true; // UDP probe is harmless; attempt when not opted out
 
-    if likely_snmp { selected_modules.push("snmp".into()); }
+    if likely_snmp {
+        selected_modules.push("snmp".into());
+    }
     if has_ldap {
         selected_modules.push("ldap".into());
         // The native AD enumeration is the directory-level follow-up to
@@ -1074,11 +1146,15 @@ async fn run_scan_inner(
         // "here is the path to Domain Admin".
         selected_modules.push("ad".into());
     }
-    if has_smb { selected_modules.push("netbios_smb".into()); }
+    if has_smb {
+        selected_modules.push("netbios_smb".into());
+    }
     // The local privilege-escalation surface is cheap, read-only and
     // answers the operator's "where do I go from this shell" question.
     selected_modules.push("privesc".into());
-    if has_web { selected_modules.push("subdirs".into()); }
+    if has_web {
+        selected_modules.push("subdirs".into());
+    }
     if working_domain.is_some() {
         selected_modules.push("deep_subdomain".into());
         selected_modules.push("dorking".into());
@@ -1142,9 +1218,12 @@ async fn run_scan_inner(
                 rejected_findings: Vec::new(),
                 coverage_gaps: Vec::new(),
                 completion_reason: String::new(),
+                evidence: Default::default(),
+                discovery_artifacts: Vec::new(),
             });
             let decision =
-                tokio::time::timeout(Duration::from_secs(300), agent::plan_modules(client, &snap)).await;
+                tokio::time::timeout(Duration::from_secs(300), agent::plan_modules(client, &snap))
+                    .await;
             shared.thinking(false);
             match decision {
                 Ok(Ok(plan)) => {
@@ -1181,7 +1260,11 @@ async fn run_scan_inner(
                     let tasks: Vec<(String, String)> = selected_modules
                         .iter()
                         .map(|m| (m.clone(), String::new()))
-                        .chain(plan.priorities.iter().map(|p| (p.clone(), "priority".into())))
+                        .chain(
+                            plan.priorities
+                                .iter()
+                                .map(|p| (p.clone(), "priority".into())),
+                        )
                         .collect();
                     shared.agent_tasks(tasks);
                     for p in &plan.priorities {
@@ -1200,17 +1283,27 @@ async fn run_scan_inner(
                 }
                 Ok(Err(e)) => {
                     shared.skipped("NightCrawler Planning", &format!("model error: {}", e));
-                    shared.log(format!("NightCrawler planning failed: {} — evidence-based selection", e));
+                    shared.log(format!(
+                        "NightCrawler planning failed: {} — evidence-based selection",
+                        e
+                    ));
                 }
                 Err(_) => {
-                    shared.skipped("NightCrawler Planning", "model timeout — evidence-based selection");
+                    shared.skipped(
+                        "NightCrawler Planning",
+                        "model timeout — evidence-based selection",
+                    );
                 }
             }
         }
         _ => {
             shared.skipped(
                 "NightCrawler Planning",
-                if !opts.enable_ai { "agent disabled" } else { "no model" },
+                if !opts.enable_ai {
+                    "agent disabled"
+                } else {
+                    "no model"
+                },
             );
         }
     }
@@ -1225,7 +1318,10 @@ async fn run_scan_inner(
         shared.running("DNS Recon");
         let dr = modules::dnsrecon::dns_recon(&resolver, &domain).await?;
         for r in &dr.records {
-            shared.log(format!("{} {} -> {} ({})", r.rtype, r.name, r.value, domain));
+            shared.log(format!(
+                "{} {} -> {} ({})",
+                r.rtype, r.name, r.value, domain
+            ));
             match r.rtype.as_str() {
                 "A" | "AAAA" => g.relate("domain", &r.name, "resolves-to", "ip", &r.value),
                 "MX" => {
@@ -1241,7 +1337,10 @@ async fn run_scan_inner(
                 _ => {}
             }
         }
-        shared.done("DNS Recon", &format!("{} records for {}", dr.records.len(), domain));
+        shared.done(
+            "DNS Recon",
+            &format!("{} records for {}", dr.records.len(), domain),
+        );
 
         shared.running("Zone Transfer (AXFR)");
         if dr.axfr_success {
@@ -1372,13 +1471,19 @@ async fn run_scan_inner(
                 let mut graph_urls = 0usize;
                 for d in &dirs {
                     let sev = if d.status == 200
-                        && (d.url.contains("admin") || d.url.contains("backup") || d.url.contains(".git"))
+                        && (d.url.contains("admin")
+                            || d.url.contains("backup")
+                            || d.url.contains(".git"))
                     {
                         Severity::Medium
                     } else {
                         Severity::Info
                     };
-                    shared.signal(sev, "web-path", &format!("{} ({} {})", d.url, d.status, d.note));
+                    shared.signal(
+                        sev,
+                        "web-path",
+                        &format!("{} ({} {})", d.url, d.status, d.note),
+                    );
                     // keep the graph meaningful: only notable paths become entities
                     let notable = d.status == 200
                         && (d.url.contains("admin")
@@ -1442,7 +1547,18 @@ async fn run_scan_inner(
                     }
                 }
                 webscan_results = scans;
-                shared.done("ZAP Web Scan", &format!("{} alerts ({} high / {} medium)", webscan_results.iter().map(|s| s.alerts.len()).sum::<usize>(), hi, med));
+                shared.done(
+                    "ZAP Web Scan",
+                    &format!(
+                        "{} alerts ({} high / {} medium)",
+                        webscan_results
+                            .iter()
+                            .map(|s| s.alerts.len())
+                            .sum::<usize>(),
+                        hi,
+                        med
+                    ),
+                );
             }
             Err(e) => shared.failed("ZAP Web Scan", &format!("{}", e)),
         }
@@ -1462,7 +1578,9 @@ async fn run_scan_inner(
             &port_results,
             &http_infos,
             Duration::from_secs(scan_cfg.http_timeout_ms),
-        ).await {
+        )
+        .await
+        {
             Ok(api_result) => {
                 shared.log(format!(
                     "API discovery: {} endpoints, {} specs, {} GraphQL, {} WebSocket",
@@ -1472,7 +1590,11 @@ async fn run_scan_inner(
                     api_result.websocket_endpoints.len()
                 ));
                 for ep in &api_result.endpoints {
-                    let sev = if ep.auth_required { Severity::Medium } else { Severity::Info };
+                    let sev = if ep.auth_required {
+                        Severity::Medium
+                    } else {
+                        Severity::Info
+                    };
                     shared.signal(
                         sev,
                         "api",
@@ -1480,7 +1602,10 @@ async fn run_scan_inner(
                     );
                     g.relate("url", &ep.url, "api-endpoint", "api", &ep.method);
                 }
-                shared.done("API Endpoint Discovery", &format!("{} endpoints found", api_result.endpoints.len()));
+                shared.done(
+                    "API Endpoint Discovery",
+                    &format!("{} endpoints found", api_result.endpoints.len()),
+                );
                 api_discovery_results = Some(api_result);
             }
             Err(e) => {
@@ -1643,7 +1768,9 @@ async fn run_scan_inner(
                     &format!(
                         "SNMP accessible with community '{}' ({})",
                         s.community,
-                        s.vendor_guess.clone().unwrap_or_else(|| "unknown vendor".into())
+                        s.vendor_guess
+                            .clone()
+                            .unwrap_or_else(|| "unknown vendor".into())
                     ),
                 );
                 if let Some(d) = &s.sysdescr {
@@ -1774,7 +1901,10 @@ async fn run_scan_inner(
                 // they carry real evidence and are defensible.
                 let mut promoted = 0usize;
                 for f in a.to_vuln_findings() {
-                    if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+                    if vulns
+                        .iter()
+                        .any(|v| v.root_cause_key() == f.root_cause_key())
+                    {
                         continue;
                     }
                     shared.finding(f.severity.clone(), "ad", &f.title);
@@ -1783,7 +1913,13 @@ async fn run_scan_inner(
                 }
 
                 for p in &a.escalation_paths {
-                    g.relate("ip", &ip.to_string(), "ad-principal", "principal", &p.principal);
+                    g.relate(
+                        "ip",
+                        &ip.to_string(),
+                        "ad-principal",
+                        "principal",
+                        &p.principal,
+                    );
                 }
                 if promoted > 0 {
                     shared.signal(
@@ -1835,7 +1971,10 @@ async fn run_scan_inner(
         // it by hand.
         let mut promoted = 0usize;
         for f in p.to_vuln_findings() {
-            if vulns.iter().any(|v| v.root_cause_key() == f.root_cause_key()) {
+            if vulns
+                .iter()
+                .any(|v| v.root_cause_key() == f.root_cause_key())
+            {
                 continue;
             }
             shared.finding(f.severity.clone(), "privesc", &f.title);
@@ -1873,7 +2012,11 @@ async fn run_scan_inner(
                     "netbios",
                     &format!(
                         "NetBIOS names: {} (MAC {})",
-                        nb.names.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "),
+                        nb.names
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         nb.mac_address
                     ),
                 );
@@ -1923,7 +2066,10 @@ async fn run_scan_inner(
                 if let Some(org) = &w.org {
                     g.relate("domain", &base_domain, "owned-by", "org", org);
                 }
-                shared.done("WHOIS", &format!("registrar: {}", w.registrar.clone().unwrap_or("?".into())));
+                shared.done(
+                    "WHOIS",
+                    &format!("registrar: {}", w.registrar.clone().unwrap_or("?".into())),
+                );
                 whois_res = Some(w);
             }
             Err(e) => shared.failed("WHOIS", &format!("{}", e)),
@@ -1935,7 +2081,10 @@ async fn run_scan_inner(
                 if let Some(org) = &w.org {
                     g.relate("ip", &ip.to_string(), "allocated-to", "org", org);
                 }
-                shared.done("WHOIS", &format!("netblock org: {}", w.org.clone().unwrap_or("?".into())));
+                shared.done(
+                    "WHOIS",
+                    &format!("netblock org: {}", w.org.clone().unwrap_or("?".into())),
+                );
                 whois_res = Some(w);
             }
             Err(e) => shared.failed("WHOIS", &format!("{}", e)),
@@ -1951,7 +2100,7 @@ async fn run_scan_inner(
     if let Some(domain) = working_domain.clone() {
         if want("dorking") {
             shared.agent_task_status("dorking", PhaseStatus::Running);
-        shared.running("OSINT Dorking");
+            shared.running("OSINT Dorking");
             let base = registrable(&domain);
             match modules::dork::run_dorks(&base, cfg, 10).await {
                 Ok(ds) => {
@@ -1976,7 +2125,7 @@ async fn run_scan_inner(
             }
         } else {
             shared.agent_task_status("dorking", PhaseStatus::Skipped("not selected".into()));
-        shared.skipped("OSINT Dorking", "not selected by plan");
+            shared.skipped("OSINT Dorking", "not selected by plan");
         }
     } else {
         shared.skipped("OSINT Dorking", "no domain");
@@ -2001,11 +2150,38 @@ async fn run_scan_inner(
         let mut rescan_done = false;
         'followup: loop {
             rounds += 1;
-            let inter = assemble_results(&cve_refs, &results_cves, &webscan_results, &started, &shared, nv.as_ref().map(|c| c.model.clone()), &target,
-                &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
-                &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, g.data(),
-                ai_plan.clone(), final_decisions.clone(), pivots.clone(),
-                &[], &[], &[], &ad_res, &privesc_res, &service_probes, &nse_results);
+            let inter = assemble_results(
+                &cve_refs,
+                &results_cves,
+                &webscan_results,
+                &started,
+                &shared,
+                nv.as_ref().map(|c| c.model.clone()),
+                &target,
+                &port_results,
+                &vulns,
+                &dns_results,
+                &subdomains,
+                &subdirs,
+                &http_infos,
+                &snmp_res,
+                &ldap_res,
+                &netbios_res,
+                &smb_res,
+                &whois_res,
+                &dorks,
+                g.data(),
+                ai_plan.clone(),
+                final_decisions.clone(),
+                pivots.clone(),
+                &[],
+                &[],
+                &[],
+                &ad_res,
+                &privesc_res,
+                &service_probes,
+                &nse_results,
+            );
             let mut snap = evidence_snapshot(&inter);
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert(
@@ -2027,8 +2203,11 @@ async fn run_scan_inner(
             }
 
             let client = nv.as_ref().unwrap();
-            let decision =
-                tokio::time::timeout(Duration::from_secs(300), agent::decide_followups(client, &snap)).await;
+            let decision = tokio::time::timeout(
+                Duration::from_secs(300),
+                agent::decide_followups(client, &snap),
+            )
+            .await;
             shared.thinking(false);
 
             let plan = match decision {
@@ -2058,7 +2237,11 @@ async fn run_scan_inner(
             shared.signal(
                 Severity::Info,
                 "nc",
-                &format!("Follow-up plan: [{}] — {}", action_names.join(", "), plan.reason),
+                &format!(
+                    "Follow-up plan: [{}] — {}",
+                    action_names.join(", "),
+                    plan.reason
+                ),
             );
             shared.agent_reason(&format!(
                 "Follow-ups → [{}] · because: {}",
@@ -2071,7 +2254,12 @@ async fn run_scan_inner(
                 rationale: plan.reason.clone(),
             });
 
-            if plan.actions.is_empty() || plan.actions.iter().any(|a| matches!(a, FollowUpAction::Finish)) {
+            if plan.actions.is_empty()
+                || plan
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, FollowUpAction::Finish))
+            {
                 if !plan.actions.is_empty() {
                     shared.done("NightCrawler Follow-up", "model chose finish");
                 }
@@ -2091,13 +2279,21 @@ async fn run_scan_inner(
                                 .cloned()
                                 .collect()
                         };
-                        let valid_bases = if valid_bases.is_empty() { web_bases.clone() } else { valid_bases };
+                        let valid_bases = if valid_bases.is_empty() {
+                            web_bases.clone()
+                        } else {
+                            valid_bases
+                        };
                         let words = sanitize_words(words);
                         if valid_bases.is_empty() || words.is_empty() {
                             shared.log("extend_dirs: nothing applicable");
                             continue;
                         }
-                        shared.log(format!("extend_dirs: {:?} words on {:?}", words.len(), valid_bases));
+                        shared.log(format!(
+                            "extend_dirs: {:?} words on {:?}",
+                            words.len(),
+                            valid_bases
+                        ));
                         if let Ok(mut found) =
                             modules::subdir::discover(&valid_bases, Some(words), 120, 12).await
                         {
@@ -2106,7 +2302,10 @@ async fn run_scan_inner(
                                     shared.signal(
                                         Severity::Info,
                                         "web-path",
-                                        &format!("{} ({} {}) [AI follow-up]", d.url, d.status, d.note),
+                                        &format!(
+                                            "{} ({} {}) [AI follow-up]",
+                                            d.url, d.status, d.note
+                                        ),
                                     );
                                     subdirs.push(d);
                                 }
@@ -2114,7 +2313,8 @@ async fn run_scan_inner(
                         }
                     }
                     FollowUpAction::ProbeWebRoots { hosts } => {
-                        let known: Vec<String> = subdomains.iter().map(|s| s.name.clone()).collect();
+                        let known: Vec<String> =
+                            subdomains.iter().map(|s| s.name.clone()).collect();
                         let valid: Vec<String> = hosts
                             .iter()
                             .filter(|h| known.contains(h) || **h == host_header)
@@ -2140,7 +2340,10 @@ async fn run_scan_inner(
                                             "{} → {} ({})",
                                             url,
                                             info.status,
-                                            info.title.clone().unwrap_or_else(|| info.server.clone().unwrap_or_default())
+                                            info.title.clone().unwrap_or_else(|| info
+                                                .server
+                                                .clone()
+                                                .unwrap_or_default())
                                         ),
                                     );
                                     g.relate("subdomain", h, "web-root", "url", &url);
@@ -2151,11 +2354,38 @@ async fn run_scan_inner(
                     }
                     FollowUpAction::PivotDomains { domains } => {
                         let candidates = pivot_candidates(
-                            &assemble_results(&cve_refs, &results_cves, &webscan_results, &started, &shared, nv.as_ref().map(|c| c.model.clone()), &target,
-                                &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
-                                &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, g.data(),
-                                ai_plan.clone(), final_decisions.clone(), pivots.clone(),
-                                &[], &[], &[], &ad_res, &privesc_res, &service_probes, &nse_results),
+                            &assemble_results(
+                                &cve_refs,
+                                &results_cves,
+                                &webscan_results,
+                                &started,
+                                &shared,
+                                nv.as_ref().map(|c| c.model.clone()),
+                                &target,
+                                &port_results,
+                                &vulns,
+                                &dns_results,
+                                &subdomains,
+                                &subdirs,
+                                &http_infos,
+                                &snmp_res,
+                                &ldap_res,
+                                &netbios_res,
+                                &smb_res,
+                                &whois_res,
+                                &dorks,
+                                g.data(),
+                                ai_plan.clone(),
+                                final_decisions.clone(),
+                                pivots.clone(),
+                                &[],
+                                &[],
+                                &[],
+                                &ad_res,
+                                &privesc_res,
+                                &service_probes,
+                                &nse_results,
+                            ),
                             &working_domain,
                         );
                         let valid: Vec<String> = domains
@@ -2187,16 +2417,18 @@ async fn run_scan_inner(
                                     // Critical finding that exists only in
                                     // the feed is not a finding.
                                     if let Some(v) = axfr_vuln(&d, &dr) {
-                                        if !vulns.iter().any(|e| {
-                                            e.title == v.title && e.affected == v.affected
-                                        }) {
+                                        if !vulns
+                                            .iter()
+                                            .any(|e| e.title == v.title && e.affected == v.affected)
+                                        {
                                             vulns.push(v);
                                         }
                                     }
                                 }
                                 pd.dns = Some(dr);
                             }
-                            if let Ok(ds) = modules::dork::run_dorks(&registrable(&d), cfg, 8).await {
+                            if let Ok(ds) = modules::dork::run_dorks(&registrable(&d), cfg, 8).await
+                            {
                                 pd.dorks = ds;
                             }
                             g.relate("domain", &registrable(&d), "pivot-of", "domain", &d);
@@ -2241,7 +2473,12 @@ async fn run_scan_inner(
                                         shared.signal(
                                             Severity::Info,
                                             "port",
-                                            &format!("NightCrawler rescan found {}/tcp {} — {}", pr.port, pr.service, pr.product.clone().unwrap_or_default()),
+                                            &format!(
+                                                "NightCrawler rescan found {}/tcp {} — {}",
+                                                pr.port,
+                                                pr.service,
+                                                pr.product.clone().unwrap_or_default()
+                                            ),
                                         );
                                         port_results.push(pr);
                                     }
@@ -2381,7 +2618,7 @@ async fn run_scan_inner(
                 "port": p.port, "service": p.service, "product": p.product, "version": p.version
             })).collect::<Vec<_>>(),
             "vulns": vulns.iter().map(|v| serde_json::json!({
-                "title": v.title, "severity": v.severity, "confidence": v.confidence, 
+                "title": v.title, "severity": v.severity, "confidence": v.confidence,
                 "cve": v.cve, "affected": v.affected, "evidence": v.evidence
             })).collect::<Vec<_>>(),
             "api_endpoints": api_discovery_results.as_ref().map(|r| r.endpoints.iter().map(|e| serde_json::json!({
@@ -2397,7 +2634,12 @@ async fn run_scan_inner(
             })).collect::<Vec<_>>(),
         });
         if let Some(client) = nv.as_ref() {
-            if let Ok(Ok(paths)) = tokio::time::timeout(Duration::from_secs(300), crate::agent::generate_attack_paths(client, &attack_snap)).await {
+            if let Ok(Ok(paths)) = tokio::time::timeout(
+                Duration::from_secs(300),
+                crate::agent::generate_attack_paths(client, &attack_snap),
+            )
+            .await
+            {
                 attack_paths = paths;
                 shared.log(format!("Generated {} attack paths", attack_paths.len()));
             }
@@ -2426,16 +2668,15 @@ async fn run_scan_inner(
             );
         }
         shared.thinking(false);
-        shared.done("Attack Path Generation", &format!("{} paths", attack_paths.len()));
+        shared.done(
+            "Attack Path Generation",
+            &format!("{} paths", attack_paths.len()),
+        );
     } else {
         // No model configured: still produce evidence-grounded intelligence.
         shared.running("Attack Path Generation");
-        attack_paths = crate::agent::deterministic_attack_paths(
-            &target,
-            &port_results,
-            &vulns,
-            &web_bases,
-        );
+        attack_paths =
+            crate::agent::deterministic_attack_paths(&target, &port_results, &vulns, &web_bases);
         shared.log(format!(
             "Generated {} deterministic evidence-based attack paths (no model)",
             attack_paths.len()
@@ -2447,7 +2688,10 @@ async fn run_scan_inner(
                 &format!("{} — {}", path.name, path.description),
             );
         }
-        shared.done("Attack Path Generation", &format!("{} paths", attack_paths.len()));
+        shared.done(
+            "Attack Path Generation",
+            &format!("{} paths", attack_paths.len()),
+        );
     }
 
     // ------------------------------------------------------------------
@@ -2509,12 +2753,41 @@ async fn run_scan_inner(
         );
     }
 
-    let mut results = assemble_results(&cve_refs, &results_cves, &webscan_results, &started, &shared, nv.as_ref().map(|c| c.model.clone()), &target,
-        &port_results, &vulns, &dns_results, &subdomains, &subdirs, &http_infos,
-        &snmp_res, &ldap_res, &netbios_res, &smb_res, &whois_res, &dorks, graph.clone(),
-        ai_plan.clone(), final_decisions, pivots,
-        &api_discovery_results.as_ref().map(|r| r.endpoints.clone()).unwrap_or_default(), &attack_paths, &exploitation_recommendations,
-        &ad_res, &privesc_res, &service_probes, &nse_results);
+    let mut results = assemble_results(
+        &cve_refs,
+        &results_cves,
+        &webscan_results,
+        &started,
+        &shared,
+        nv.as_ref().map(|c| c.model.clone()),
+        &target,
+        &port_results,
+        &vulns,
+        &dns_results,
+        &subdomains,
+        &subdirs,
+        &http_infos,
+        &snmp_res,
+        &ldap_res,
+        &netbios_res,
+        &smb_res,
+        &whois_res,
+        &dorks,
+        graph.clone(),
+        ai_plan.clone(),
+        final_decisions,
+        pivots,
+        &api_discovery_results
+            .as_ref()
+            .map(|r| r.endpoints.clone())
+            .unwrap_or_default(),
+        &attack_paths,
+        &exploitation_recommendations,
+        &ad_res,
+        &privesc_res,
+        &service_probes,
+        &nse_results,
+    );
     results.graph = graph;
     results.attack_paths = attack_paths;
     results.exploitation_recommendations = exploitation_recommendations;
@@ -2548,8 +2821,10 @@ async fn run_scan_inner(
             shared.log("writing the assessment — this can take a few minutes on the free tier");
             shared.thinking(true);
             let json = serde_json::to_string_pretty(&slim_results_json(&results))?;
-            let decision =
-                tokio::time::timeout(Duration::from_secs(700), crate::agent::analyze_report(client, &json, &results.target.input));
+            let decision = tokio::time::timeout(
+                Duration::from_secs(700),
+                crate::agent::analyze_report(client, &json, &results.target.input),
+            );
             shared.thinking(false);
             match decision.await {
                 Ok(Ok(md)) => {
@@ -2682,8 +2957,7 @@ pub(crate) fn axfr_vuln(domain: &str, dr: &DnsResults) -> Option<VulnFinding> {
             "Restrict AXFR to the legitimate secondary nameservers via an allow-transfer ACL \
              (named.conf / BIND / PowerDNS)."
                 .to_string(),
-            "Ensure the nameserver refuses AXFR from the internet entirely."
-                .to_string(),
+            "Ensure the nameserver refuses AXFR from the internet entirely.".to_string(),
             "Audit what the leaked zone revealed — internal hostnames become a reconnaissance \
              map for the next stage of the attack chain."
                 .to_string(),
@@ -2709,7 +2983,9 @@ fn pivot_candidates(results: &ReconResults, working_domain: &Option<String>) -> 
         for r in &dns.records {
             if r.rtype == "CNAME" || r.rtype == "MX" {
                 let target = r.value.split(' ').last().unwrap_or(&r.value);
-                let t = strip_domain(target).trim_end_matches('.').to_ascii_lowercase();
+                let t = strip_domain(target)
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if t.ends_with(&main) && t != main {
                     cands.push(t);
                 }
@@ -2729,7 +3005,9 @@ fn sanitize_words(words: &[String]) -> Vec<String> {
         if w.is_empty() || w.len() > 40 {
             continue;
         }
-        let ok = w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~".contains(c));
+        let ok = w
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.~".contains(c));
         if ok && !out.contains(&w.to_string()) {
             out.push(w.to_string());
         }
@@ -2746,8 +3024,8 @@ fn registrable(domain: &str) -> String {
     let parts: Vec<&str> = d.split('.').collect();
     if parts.len() >= 2 {
         let two_part = [
-            "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz",
-            "com.br", "com.cn", "com.tw", "co.in", "co.jp", "com.mx", "co.za",
+            "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "com.br",
+            "com.cn", "com.tw", "co.in", "co.jp", "com.mx", "co.za",
         ];
         let last_two = parts[parts.len() - 2..].join(".");
         if two_part.contains(&last_two.as_str()) && parts.len() >= 3 {
@@ -2829,7 +3107,8 @@ fn merge_redteam_results(into: &mut RedTeamResults, from: RedTeamResults) {
     }
 }
 
-fn assemble_results(    cve_refs: &[DorkResult],
+fn assemble_results(
+    cve_refs: &[DorkResult],
     cves: &[CveEntry],
     webscan: &[WebScanResult],
     started: &Instant,
@@ -2940,10 +3219,14 @@ fn assemble_results(    cve_refs: &[DorkResult],
         // empty rather than absent so the renderer can rely on them.
         coverage_gaps: Vec::new(),
         completion_reason: String::new(),
+        evidence: Default::default(),
+        discovery_artifacts: Vec::new(),
     }
 }
 
-pub async fn send_probe() -> Result<()> { Ok(()) }
+pub async fn send_probe() -> Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod send_tests {
@@ -3011,7 +3294,10 @@ mod axfr_tests {
         assert_eq!(v.severity, Severity::Critical);
         assert_eq!(v.confidence, "CONFIRMED");
         assert_eq!(v.affected, "example.com");
-        assert!(v.evidence.contains("ns1.example.com"), "evidence names the server");
+        assert!(
+            v.evidence.contains("ns1.example.com"),
+            "evidence names the server"
+        );
         assert!(
             v.evidence.contains("2 record(s) returned"),
             "evidence states the measured impact: {}",

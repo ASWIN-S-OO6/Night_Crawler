@@ -81,7 +81,9 @@ fn passive_checks(http: &crate::types::HttpInfo, base: &str, alerts: &mut Vec<We
             confidence: "High".into(),
             url: base.into(),
             detail: "The response does not enforce HSTS, allowing downgrade/interception.".into(),
-            solution: "Serve `Strict-Transport-Security: max-age=31536000; includeSubDomains` over HTTPS.".into(),
+            solution:
+                "Serve `Strict-Transport-Security: max-age=31536000; includeSubDomains` over HTTPS."
+                    .into(),
             reference: None,
         });
     }
@@ -106,7 +108,8 @@ fn passive_checks(http: &crate::types::HttpInfo, base: &str, alerts: &mut Vec<We
                 confidence: "High".into(),
                 url: base.into(),
                 detail: format!("Server header reveals software: `{server}`."),
-                solution: "Minimize the banner (`ServerTokens Prod` for Apache) or remove it.".into(),
+                solution: "Minimize the banner (`ServerTokens Prod` for Apache) or remove it."
+                    .into(),
                 reference: None,
             });
         }
@@ -114,7 +117,11 @@ fn passive_checks(http: &crate::types::HttpInfo, base: &str, alerts: &mut Vec<We
     // cookie flags
     for c in &http.cookies {
         let l = c.to_ascii_lowercase();
-        if l.contains("sessionid") || l.contains("phpsessid") || l.contains("sess") || l.contains("token") {
+        if l.contains("sessionid")
+            || l.contains("phpsessid")
+            || l.contains("sess")
+            || l.contains("token")
+        {
             let secure = l.contains("secure");
             let httponly = l.contains("httponly");
             if !secure || !httponly {
@@ -125,11 +132,17 @@ fn passive_checks(http: &crate::types::HttpInfo, base: &str, alerts: &mut Vec<We
                     url: base.into(),
                     detail: format!(
                         "Session cookie `{}` missing {}{}.",
-                        c.split(';').next().unwrap_or("").split('=').next().unwrap_or(""),
+                        c.split(';')
+                            .next()
+                            .unwrap_or("")
+                            .split('=')
+                            .next()
+                            .unwrap_or(""),
                         if secure { "" } else { "Secure " },
                         if httponly { "" } else { "HttpOnly" }
                     ),
-                    solution: "Set both `Secure` and `HttpOnly` attributes on session cookies.".into(),
+                    solution: "Set both `Secure` and `HttpOnly` attributes on session cookies."
+                        .into(),
                     reference: None,
                 });
             }
@@ -152,7 +165,10 @@ fn passive_checks(http: &crate::types::HttpInfo, base: &str, alerts: &mut Vec<We
 async fn xss_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
     // reflect a benign marker via a common parameter on the root
     let marker = "ncxss7f9a";
-    let url = format!("{}/?q=<script>{}()</script>&search=<b>{}</b>&id=<i>{}</i>", base, marker, marker, marker);
+    let url = format!(
+        "{}/?q=<script>{}()</script>&search=<b>{}</b>&id=<i>{}</i>",
+        base, marker, marker, marker
+    );
     let resp = client.get(&url).send().await.ok()?;
     let status = resp.status().as_u16();
     let resp_len = resp
@@ -192,7 +208,12 @@ async fn xss_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
 
 async fn sqli_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
     let normal = client.get(base).send().await.ok()?;
-    let normal_len = normal.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let normal_len = normal
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     let normal_body = normal.text().await.unwrap_or_default();
 
     let url = format!("{}/?id=1%27%20OR%20%271%27%3D%271&cat=2%27&user=3%27", base);
@@ -256,7 +277,10 @@ async fn sqli_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
 }
 
 async fn traversal_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
-    let url = format!("{}/?file=../../../../etc/passwd&page=..%2f..%2f..%2fetc%2fpasswd", base);
+    let url = format!(
+        "{}/?file=../../../../etc/passwd&page=..%2f..%2f..%2fetc%2fpasswd",
+        base
+    );
     let resp = client.get(&url).send().await.ok()?;
     let body = resp.text().await.ok()?;
     if body.contains("root:x:0:0:") {
@@ -274,7 +298,11 @@ async fn traversal_probe(client: &reqwest::Client, base: &str) -> Option<WebAler
 }
 
 async fn trace_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
-    let resp = client.request(reqwest::Method::TRACE, base).send().await.ok()?;
+    let resp = client
+        .request(reqwest::Method::TRACE, base)
+        .send()
+        .await
+        .ok()?;
     if resp.status().is_success() {
         let body = resp.text().await.ok()?;
         if body.contains("TRACE") {
@@ -293,7 +321,11 @@ async fn trace_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
 }
 
 async fn options_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
-    let resp = client.request(reqwest::Method::OPTIONS, base).send().await.ok()?;
+    let resp = client
+        .request(reqwest::Method::OPTIONS, base)
+        .send()
+        .await
+        .ok()?;
     let allow = resp
         .headers()
         .get("allow")
@@ -301,11 +333,20 @@ async fn options_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert>
         .unwrap_or("")
         .to_string();
     let risky = ["PUT", "DELETE", "TRACE", "CONNECT", "PATCH"];
-    let found: Vec<&str> = risky.iter().copied().filter(|m| allow.contains(m)).collect();
+    let found: Vec<&str> = risky
+        .iter()
+        .copied()
+        .filter(|m| allow.contains(m))
+        .collect();
     if !found.is_empty() {
         return Some(WebAlert {
             plugin: "20002 Dangerous HTTP Methods Enabled".into(),
-            risk: if found.contains(&"PUT") { "Medium" } else { "Low" }.into(),
+            risk: if found.contains(&"PUT") {
+                "Medium"
+            } else {
+                "Low"
+            }
+            .into(),
             confidence: "High".into(),
             url: base.into(),
             detail: format!("OPTIONS discloses risky methods: {}.", found.join(", ")),
@@ -342,15 +383,14 @@ async fn redirect_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert
 
 async fn host_header_probe(client: &reqwest::Client, base: &str) -> Option<WebAlert> {
     let evil = "evil.example.org";
-    let resp = client
-        .get(base)
-        .header("Host", evil)
-        .send()
-        .await
-        .ok()?;
+    let resp = client.get(base).header("Host", evil).send().await.ok()?;
     let status = resp.status().as_u16();
     let body = resp.text().await.ok()?;
-    if status == 200 && (body.contains(evil) || body.contains(&format!("//{}", evil)) || body.contains(&format!("http://{}", evil))) {
+    if status == 200
+        && (body.contains(evil)
+            || body.contains(&format!("//{}", evil))
+            || body.contains(&format!("http://{}", evil)))
+    {
         return Some(WebAlert {
             plugin: "40027 Host Header Injection".into(),
             risk: "Medium".into(),

@@ -455,10 +455,7 @@ mod log_stream_tests {
         // A second drain with the same cursor must return nothing: the
         // lines were already delivered.
         let second = shared.drain_log_stream(&mut cursor);
-        assert!(
-            second.is_empty(),
-            "lines were replayed: {second:?}"
-        );
+        assert!(second.is_empty(), "lines were replayed: {second:?}");
     }
 
     /// A consumer that polls incrementally must see only the new lines.

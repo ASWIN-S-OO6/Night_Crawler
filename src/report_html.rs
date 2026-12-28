@@ -4,8 +4,8 @@
 //! (inline CSS + D3.js v7 + Leaflet.js + hand-rolled SVG charts), so the file
 //! renders offline in any browser.
 
-use crate::types::{PortResult, ReconResults, Severity, VulnFinding};
 use crate::modules::api_discovery::ApiType;
+use crate::types::{PortResult, ReconResults, Severity, VulnFinding};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -265,7 +265,8 @@ fn header_block(results: &ReconResults) -> String {
     let risk_score = compute_risk_score(results);
     let css = format!("{}{}", CSS_STYLES, crate::report_dashboard::DASHBOARD_CSS);
 
-    format!(r###"
+    format!(
+        r###"
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -319,20 +320,41 @@ fn conclusion_block(results: &ReconResults) -> String {
     // conclusion must not disagree with the findings table or the risk
     // score.
     let findings = crate::report_view::defensible_findings(results);
-    let crit = findings.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
-    let high = findings.iter().filter(|v| matches!(v.severity, Severity::High)).count();
-    let med = findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
+    let crit = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical))
+        .count();
+    let high = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::High))
+        .count();
+    let med = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Medium))
+        .count();
     let open = results.ports.iter().filter(|p| p.open).count();
     let score = compute_risk_score(results);
 
     let verdict = if crit > 0 {
         ("CRITICAL", "Immediate action required", "#ef4444")
     } else if high > 0 {
-        ("HIGH", "Remediation required before the next exposure window", "#f97316")
+        (
+            "HIGH",
+            "Remediation required before the next exposure window",
+            "#f97316",
+        )
     } else if med > 0 {
-        ("MEDIUM", "Schedule remediation and re-test after the cycle", "#fbbf24")
+        (
+            "MEDIUM",
+            "Schedule remediation and re-test after the cycle",
+            "#fbbf24",
+        )
     } else {
-        ("LOW", "No significant exposure identified — maintain monitoring", "#22d3ee")
+        (
+            "LOW",
+            "No significant exposure identified — maintain monitoring",
+            "#22d3ee",
+        )
     };
 
     h.push_str(&format!(
@@ -634,14 +656,29 @@ fn stats_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Scan Statistics", "📊"));
     h.push_str("<div class='stats-grid'>");
-    
+
     let findings = crate::report_view::defensible_findings(results);
-    let critical = findings.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
-    let high = findings.iter().filter(|v| matches!(v.severity, Severity::High)).count();
-    let medium = findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
-    let low = findings.iter().filter(|v| matches!(v.severity, Severity::Low)).count();
-    let info = findings.iter().filter(|v| matches!(v.severity, Severity::Info)).count();
-    
+    let critical = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical))
+        .count();
+    let high = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::High))
+        .count();
+    let medium = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Medium))
+        .count();
+    let low = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Low))
+        .count();
+    let info = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Info))
+        .count();
+
     h.push_str(&format!(r###"<div class="stat-card critical"><div class="label">Critical</div><div class="value">{}</div></div>"###, critical));
     h.push_str(&format!(r###"<div class="stat-card high"><div class="label">High</div><div class="value">{}</div></div>"###, high));
     h.push_str(&format!(r###"<div class="stat-card medium"><div class="label">Medium</div><div class="value">{}</div></div>"###, medium));
@@ -655,7 +692,7 @@ fn stats_block(results: &ReconResults) -> String {
     h.push_str(&format!(r###"<div class="stat-card"><div class="label">Exploit Chains</div><div class="value">{}</div></div>"###, results.exploitation_recommendations.len()));
     // No credentials field in ReconResults
     // h.push_str(&format!(r###"<div class="stat-card"><div class="label">Credentials</div><div class="value">{}</div></div>"###, results.credentials.len()));
-    
+
     h.push_str("</div>");
     h.push_str(&section_close());
     h
@@ -665,19 +702,19 @@ fn charts_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Visual Overview", "📈"));
     h.push_str("<div class='charts-grid'>");
-    
+
     // Port distribution chart
     h.push_str(&port_dist_chart(results));
-    
+
     // Severity pie chart
     h.push_str(&severity_pie_chart(results));
-    
+
     // Service breakdown
     h.push_str(&service_breakdown_chart(results));
-    
+
     // Subdomain discovery sources
     h.push_str(&subdomain_sources_chart(results));
-    
+
     h.push_str("</div>");
     h.push_str(&section_close());
     h
@@ -686,22 +723,32 @@ fn charts_block(results: &ReconResults) -> String {
 fn host_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Target Host Information", "🎯"));
-    
+
     if let Some(ip) = &results.target.ip {
-        h.push_str(&format!("<p><b>IP:</b> {}</p>", html_escape(&ip.to_string())));
+        h.push_str(&format!(
+            "<p><b>IP:</b> {}</p>",
+            html_escape(&ip.to_string())
+        ));
     }
     if let Some(hostname) = &results.target.hostname {
-        h.push_str(&format!("<p><b>Hostname:</b> {}</p>", html_escape(hostname)));
+        h.push_str(&format!(
+            "<p><b>Hostname:</b> {}</p>",
+            html_escape(hostname)
+        ));
     }
     if let Some(geo) = &results.target.geo {
-        h.push_str(&format!("<p><b>Location:</b> {}, {} ({})</p>", 
+        h.push_str(&format!(
+            "<p><b>Location:</b> {}, {} ({})</p>",
             html_escape(geo.city.as_deref().unwrap_or("")),
             html_escape(geo.country.as_deref().unwrap_or("")),
             html_escape(geo.isp.as_deref().unwrap_or(""))
         ));
-        h.push_str(&format!("<p><b>ASN:</b> {}</p>", html_escape(geo.asn.as_deref().unwrap_or(""))));
+        h.push_str(&format!(
+            "<p><b>ASN:</b> {}</p>",
+            html_escape(geo.asn.as_deref().unwrap_or(""))
+        ));
     }
-    
+
     h.push_str(&section_close());
     h
 }
@@ -717,11 +764,12 @@ fn port_dist_chart(results: &ReconResults) -> String {
             *ports_by_service.entry(p.service.clone()).or_insert(0) += 1;
         }
     }
-    
+
     let labels: Vec<String> = ports_by_service.keys().cloned().collect();
     let data: Vec<usize> = ports_by_service.values().cloned().collect();
-    
-    format!(r###"
+
+    format!(
+        r###"
 <div class="chart-card">
   <h3>Open Ports by Service</h3>
   <canvas id="port-chart"></canvas>
@@ -738,7 +786,7 @@ fn port_dist_chart(results: &ReconResults) -> String {
     }}
   </script>
 </div>
-"###, 
+"###,
         labels = js_json(&labels),
         data = js_json(&data)
     )
@@ -746,13 +794,29 @@ fn port_dist_chart(results: &ReconResults) -> String {
 
 fn severity_pie_chart(results: &ReconResults) -> String {
     let findings = crate::report_view::defensible_findings(results);
-    let critical = findings.iter().filter(|v| matches!(v.severity, Severity::Critical)).count();
-    let high = findings.iter().filter(|v| matches!(v.severity, Severity::High)).count();
-    let medium = findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).count();
-    let low = findings.iter().filter(|v| matches!(v.severity, Severity::Low)).count();
-    let info = findings.iter().filter(|v| matches!(v.severity, Severity::Info)).count();
-    
-    format!(r###"
+    let critical = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical))
+        .count();
+    let high = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::High))
+        .count();
+    let medium = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Medium))
+        .count();
+    let low = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Low))
+        .count();
+    let info = findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Info))
+        .count();
+
+    format!(
+        r###"
 <div class="chart-card">
   <h3>Vulnerabilities by Severity</h3>
   <canvas id="severity-chart"></canvas>
@@ -772,8 +836,12 @@ fn severity_pie_chart(results: &ReconResults) -> String {
     }}
   </script>
 </div>
-"###, 
-        critical = critical, high = high, medium = medium, low = low, info = info
+"###,
+        critical = critical,
+        high = high,
+        medium = medium,
+        low = low,
+        info = info
     )
 }
 
@@ -781,15 +849,20 @@ fn service_breakdown_chart(results: &ReconResults) -> String {
     let mut services: HashMap<String, usize> = HashMap::new();
     for p in &results.ports {
         if p.open {
-            let key = format!("{} ({})", p.service, p.product.as_deref().unwrap_or("unknown"));
+            let key = format!(
+                "{} ({})",
+                p.service,
+                p.product.as_deref().unwrap_or("unknown")
+            );
             *services.entry(key).or_insert(0) += 1;
         }
     }
-    
+
     let labels: Vec<String> = services.keys().cloned().collect();
     let data: Vec<usize> = services.values().cloned().collect();
-    
-    format!(r###"
+
+    format!(
+        r###"
 <div class="chart-card">
   <h3>Service Breakdown</h3>
   <canvas id="service-chart"></canvas>
@@ -807,7 +880,7 @@ fn service_breakdown_chart(results: &ReconResults) -> String {
     }}
   </script>
 </div>
-"###, 
+"###,
         labels = js_json(&labels),
         data = js_json(&data)
     )
@@ -818,11 +891,12 @@ fn subdomain_sources_chart(results: &ReconResults) -> String {
     for s in &results.subdomains {
         *sources.entry(s.source.clone()).or_insert(0) += 1;
     }
-    
+
     let labels: Vec<String> = sources.keys().cloned().collect();
     let data: Vec<usize> = sources.values().cloned().collect();
-    
-    format!(r###"
+
+    format!(
+        r###"
 <div class="chart-card">
   <h3>Subdomain Discovery Sources</h3>
   <canvas id="subdomain-chart"></canvas>
@@ -840,7 +914,7 @@ fn subdomain_sources_chart(results: &ReconResults) -> String {
     }}
   </script>
 </div>
-"###, 
+"###,
         labels = js_json(&labels),
         data = js_json(&data)
     )
@@ -854,27 +928,31 @@ fn attack_surface_map_block(results: &ReconResults) -> String {
     let nodes_json = js_json(&build_attack_surface_nodes(results));
     let links_json = js_json(&build_attack_surface_links(results));
     let target_label = html_escape(&results.target.input);
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Attack Surface Map (Interactive)", "🗺️"));
-    h.push_str(r###"<div class="viz-controls">
+    h.push_str(
+        r###"<div class="viz-controls">
   <label class="viz-btn" onclick="filterAttackSurface('all')">All</label>
   <label class="viz-btn" onclick="filterAttackSurface('web')">Web</label>
   <label class="viz-btn" onclick="filterAttackSurface('api')">API</label>
   <label class="viz-btn" onclick="filterAttackSurface('infra')">Infra</label>
   <label class="viz-btn" onclick="filterAttackSurface('cred')">Credentials</label>
   <label class="viz-btn" onclick="filterAttackSurface('vuln')">Vulnerabilities</label>
-</div>"###);
-    h.push_str(r###"<div id="attack-surface-map" class="viz-container" style="height:600px;"></div>"###);
+</div>"###,
+    );
+    h.push_str(
+        r###"<div id="attack-surface-map" class="viz-container" style="height:600px;"></div>"###,
+    );
     h.push_str(&section_close());
-    
+
     // JavaScript code - using string replacement
     let js_code = ATTACK_SURFACE_MAP_JS
         .replace("NODES_JSON", &nodes_json)
         .replace("LINKS_JSON", &links_json)
         .replace("TARGET_LABEL", &target_label);
     h.push_str(&js_code);
-    
+
     h
 }
 
@@ -1027,12 +1105,14 @@ window.initAttackSurfaceMap = initAttackSurfaceMap;
 
 fn kill_chain_graph_block(results: &ReconResults) -> String {
     let phases_json = js_json(&build_kill_chain_phases(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Kill Chain Graph (Animated)", "⚔️"));
-    h.push_str(r###"<div id="kill-chain-graph" class="viz-container" style="height:300px;"></div>"###);
+    h.push_str(
+        r###"<div id="kill-chain-graph" class="viz-container" style="height:300px;"></div>"###,
+    );
     h.push_str(&section_close());
-    
+
     let js_code = KILL_CHAIN_GRAPH_JS.replace("PHASES_JSON", &phases_json);
     h.push_str(&js_code);
     h
@@ -1135,12 +1215,17 @@ window.initKillChainGraph = initKillChainGraph;
 
 fn attack_paths_graph_block(results: &ReconResults) -> String {
     let paths_json = js_json(&results.attack_paths);
-    
+
     let mut h = String::new();
-    h.push_str(&section_open("Attack Path Graphs (Existence-Proof Chains)", "🛤️"));
-    h.push_str(r###"<div id="attack-path-graph" class="viz-container" style="height:500px;"></div>"###);
+    h.push_str(&section_open(
+        "Attack Path Graphs (Existence-Proof Chains)",
+        "🛤️",
+    ));
+    h.push_str(
+        r###"<div id="attack-path-graph" class="viz-container" style="height:500px;"></div>"###,
+    );
     h.push_str(&section_close());
-    
+
     let js_code = ATTACK_PATHS_GRAPH_JS.replace("PATHS_JSON", &paths_json);
     h.push_str(&js_code);
     h
@@ -1306,10 +1391,11 @@ window.initAttackPathGraph = initAttackPathGraph;
 
 fn vulnerability_heatmap_block(results: &ReconResults) -> String {
     let vulns_json = js_json(&build_vuln_heatmap_data(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Vulnerability Heatmap", "🔥"));
-    h.push_str(r###"<div class="viz-controls">
+    h.push_str(
+        r###"<div class="viz-controls">
   <select class="viz-btn vuln-filter-sev" onchange="filterVulnHeatmap()">
     <option value="all">All Severities</option>
     <option value="critical">Critical</option>
@@ -1328,10 +1414,11 @@ fn vulnerability_heatmap_block(results: &ReconResults) -> String {
     <option value="credential">Credentials</option>
     <option value="config">Misconfiguration</option>
   </select>
-</div>"###);
+</div>"###,
+    );
     h.push_str(r###"<div id="vuln-heatmap" class="viz-container" style="height:500px;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = VULN_HEATMAP_JS.replace("VULNS_JSON", &vulns_json);
     h.push_str(&js_code);
     h
@@ -1451,7 +1538,9 @@ fn credential_map_block(_results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Credential Map — NOT EXERCISED", "🔑"));
     h.push_str(r###"<div class="callout">No credential-discovery module is implemented in this build. This surface was <strong>not examined</strong> — it is a coverage gap, not a clean result.</div>"###);
-    h.push_str(r###"<div id="credential-map" class="viz-container" style="height:500px;"></div>"###);
+    h.push_str(
+        r###"<div id="credential-map" class="viz-container" style="height:500px;"></div>"###,
+    );
     h.push_str(&section_close());
 
     let js_code = CREDENTIAL_MAP_JS.replace("CREDS_JSON", &creds_json);
@@ -1558,12 +1647,14 @@ window.initCredentialMap = initCredentialMap;
 
 fn network_topology_block(results: &ReconResults) -> String {
     let topo_json = js_json(&build_network_topology_data(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Network Topology", "🌐"));
-    h.push_str(r###"<div id="network-topology" class="viz-container" style="height:500px;"></div>"###);
+    h.push_str(
+        r###"<div id="network-topology" class="viz-container" style="height:500px;"></div>"###,
+    );
     h.push_str(&section_close());
-    
+
     let js_code = NETWORK_TOPOLOGY_JS.replace("TOPO_JSON", &topo_json);
     h.push_str(&js_code);
     h
@@ -1665,9 +1756,14 @@ fn credential_heatmap_block(_results: &ReconResults) -> String {
     let heatmap_json = "[]".to_string();
 
     let mut h = String::new();
-    h.push_str(&section_open("Credential Reuse Heatmap — NOT EXERCISED", "🔐"));
+    h.push_str(&section_open(
+        "Credential Reuse Heatmap — NOT EXERCISED",
+        "🔐",
+    ));
     h.push_str(r###"<div class="callout">No credential-discovery module is implemented in this build, so credential reuse was <strong>not examined</strong> — a coverage gap, not a clean result.</div>"###);
-    h.push_str(r###"<div id="credential-heatmap" class="viz-container" style="height:400px;"></div>"###);
+    h.push_str(
+        r###"<div id="credential-heatmap" class="viz-container" style="height:400px;"></div>"###,
+    );
     h.push_str(&section_close());
 
     let js_code = CREDENTIAL_HEATMAP_JS.replace("HEATMAP_JSON", &heatmap_json);
@@ -1798,7 +1894,7 @@ fn build_interactive_paths(results: &ReconResults) -> Vec<InteractivePath> {
 
 fn attack_paths_graph_block_interactive(results: &ReconResults) -> String {
     let paths_json = js_json(&build_interactive_paths(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Interactive Attack Paths", "🎮"));
     h.push_str(r###"<div class="viz-controls">
@@ -1812,7 +1908,7 @@ fn attack_paths_graph_block_interactive(results: &ReconResults) -> String {
 </div>"###);
     h.push_str(r###"<div id="attack-paths-interactive" class="viz-container" style="height:500px;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = ATTACK_PATHS_INTERACTIVE_JS.replace("PATHS_JSON", &paths_json);
     h.push_str(&js_code);
     h
@@ -1910,10 +2006,11 @@ window.initAttackPathGraphInteractive = initAttackPathGraphInteractive;
 
 fn vulnerability_timeline_block(results: &ReconResults) -> String {
     let timeline_json = js_json(&build_vuln_timeline_data(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Vulnerability Discovery Timeline", "⏱️"));
-    h.push_str(r###"<div class="viz-controls">
+    h.push_str(
+        r###"<div class="viz-controls">
   <select class="viz-btn timeline-filter-phase" onchange="filterVulnTimeline()">
     <option value="all">All Phases</option>
     <option value="recon">Reconnaissance</option>
@@ -1922,10 +2019,11 @@ fn vulnerability_timeline_block(results: &ReconResults) -> String {
     <option value="persist">Persistence</option>
     <option value="impact">Impact</option>
   </select>
-</div>"###);
+</div>"###,
+    );
     h.push_str(r###"<div id="vuln-timeline" class="viz-container" style="height:500px;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = VULN_TIMELINE_JS.replace("TIMELINE_JSON", &timeline_json);
     h.push_str(&js_code);
     h
@@ -2016,10 +2114,11 @@ window.initVulnTimeline = initVulnTimeline;
 
 fn mitre_attack_heatmap_block(results: &ReconResults) -> String {
     let mitre_json = js_json(&build_mitre_heatmap_data(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("MITRE ATT&CK Coverage Heatmap", "🎯"));
-    h.push_str(r###"<div class="viz-controls">
+    h.push_str(
+        r###"<div class="viz-controls">
   <select class="viz-btn mitre-filter-tactic" onchange="filterMitreHeatmap()">
     <option value="all">All Tactics</option>
     <option value="reconnaissance">Reconnaissance</option>
@@ -2037,10 +2136,11 @@ fn mitre_attack_heatmap_block(results: &ReconResults) -> String {
     <option value="exfiltration">Exfiltration</option>
     <option value="impact">Impact</option>
   </select>
-</div>"###);
+</div>"###,
+    );
     h.push_str(r###"<div id="mitre-heatmap" class="viz-container" style="height:500px;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = MITRE_HEATMAP_JS.replace("MITRE_JSON", &mitre_json);
     h.push_str(&js_code);
     h
@@ -2256,12 +2356,12 @@ window.resetRemediation = resetRemediation;
 
 fn remediation_priority_block(results: &ReconResults) -> String {
     let rem_json = js_json(&build_remediation_data(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Remediation Priority Matrix", "✅"));
     h.push_str(r###"<div id="remediation-matrix"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = REMEDIATION_MATRIX_JS.replace("REM_JSON", &rem_json);
     h.push_str(&js_code);
     h
@@ -2309,13 +2409,13 @@ window.initRemediationMatrix = initRemediationMatrix;
 
 fn evidence_explorer_block(results: &ReconResults) -> String {
     let evidence_json = js_json(&build_evidence_data(results));
-    
+
     let mut h = String::new();
     h.push_str(&section_open("Raw Evidence Explorer", "🔍"));
     h.push_str(r###"<input type="text" id="evidence-search" placeholder="Search evidence... (type to filter)">"###);
     h.push_str(r###"<div id="evidence-explorer" class="viz-container" style="height:400px; max-height: 400px; overflow-y: auto;"></div>"###);
     h.push_str(&section_close());
-    
+
     let js_code = EVIDENCE_EXPLORER_JS.replace("EVIDENCE_JSON", &evidence_json);
     h.push_str(&js_code);
     h
@@ -2377,7 +2477,10 @@ window.initEvidenceExplorer = initEvidenceExplorer;
 
 fn attack_paths_block(results: &ReconResults) -> String {
     let mut h = String::new();
-    h.push_str(&section_open("Attack Paths — Vulnerability Existence Proofs", "🛤️"));
+    h.push_str(&section_open(
+        "Attack Paths — Vulnerability Existence Proofs",
+        "🛤️",
+    ));
 
     h.push_str(
         "<p class='muted'>Each path below is an <b>existence proof</b>: an ordered chain of \
@@ -2391,7 +2494,11 @@ fn attack_paths_block(results: &ReconResults) -> String {
         h.push_str("<p class='muted'>No attack paths generated.</p>");
     } else {
         for (i, path) in results.attack_paths.iter().enumerate() {
-            h.push_str(&format!("<div class='finding'><h3>Path {}: {}</h3>", i + 1, html_escape(&path.name)));
+            h.push_str(&format!(
+                "<div class='finding'><h3>Path {}: {}</h3>",
+                i + 1,
+                html_escape(&path.name)
+            ));
             h.push_str(&format!(
                 "<div class='meta'>Severity: {:?} | Steps: {} | Purpose: {} | Confidence: {}</div>",
                 path.severity,
@@ -2574,7 +2681,11 @@ fn redteam_block(results: &ReconResults) -> String {
                 None => t.target_url.clone(),
             };
             let refs = match (&t.cwe, &t.mitre) {
-                (Some(c), Some(m)) => format!("<br><span class='muted'>{} · {}</span>", html_escape(c), html_escape(m)),
+                (Some(c), Some(m)) => format!(
+                    "<br><span class='muted'>{} · {}</span>",
+                    html_escape(c),
+                    html_escape(m)
+                ),
                 (Some(c), None) => format!("<br><span class='muted'>{}</span>", html_escape(c)),
                 (None, Some(m)) => format!("<br><span class='muted'>{}</span>", html_escape(m)),
                 (None, None) => String::new(),
@@ -2645,12 +2756,22 @@ fn exploitation_recommendations_block(results: &ReconResults) -> String {
         h.push_str("<p class='muted'>No exploitation recommendations.</p>");
     } else {
         for rec in &results.exploitation_recommendations {
-            h.push_str(&format!("<div class='finding'><h3>{}</h3>", html_escape(&rec.title)));
-            h.push_str(&format!("<div class='meta'>Priority: {} | Risk: {}</div>", rec.priority, html_escape(&rec.risk)));
+            h.push_str(&format!(
+                "<div class='finding'><h3>{}</h3>",
+                html_escape(&rec.title)
+            ));
+            h.push_str(&format!(
+                "<div class='meta'>Priority: {} | Risk: {}</div>",
+                rec.priority,
+                html_escape(&rec.risk)
+            ));
             h.push_str(&format!("<p>{}</p>", html_escape(&rec.description)));
             h.push_str(&format!("<p><b>Tool:</b> {}</p>", html_escape(&rec.tool)));
             h.push_str(&format!("<pre>{}</pre>", html_escape(&rec.command)));
-            h.push_str(&format!("<p><b>Validates:</b> {}</p>", html_escape(&rec.validates)));
+            h.push_str(&format!(
+                "<p><b>Validates:</b> {}</p>",
+                html_escape(&rec.validates)
+            ));
             if !rec.evidence.is_empty() {
                 h.push_str("<p><b>Evidence:</b></p><ul>");
                 for ev in &rec.evidence {
@@ -2989,14 +3110,8 @@ fn ad_block(results: &ReconResults) -> String {
     h.push_str("<table><tbody>");
     let identity: Vec<(&str, String)> = vec![
         ("Server", ad.server.clone()),
-        (
-            "Domain",
-            ad.domain.clone().unwrap_or_else(|| "—".into()),
-        ),
-        (
-            "Forest",
-            ad.forest.clone().unwrap_or_else(|| "—".into()),
-        ),
+        ("Domain", ad.domain.clone().unwrap_or_else(|| "—".into())),
+        ("Forest", ad.forest.clone().unwrap_or_else(|| "—".into())),
         (
             "NetBIOS name",
             ad.netbios_domain.clone().unwrap_or_else(|| "—".into()),
@@ -3059,9 +3174,11 @@ fn ad_block(results: &ReconResults) -> String {
              fact — exercising it is the operator's step.</b></p>",
             ad.escalation_paths.len()
         ));
-        h.push_str("<table><thead><tr><th>Severity</th><th>Weakness</th><th>Principal</th>\
+        h.push_str(
+            "<table><thead><tr><th>Severity</th><th>Weakness</th><th>Principal</th>\
                     <th>Object</th><th>Right granted</th><th>Confidence</th><th>MITRE</th>\
-                    </tr></thead><tbody>");
+                    </tr></thead><tbody>",
+        );
         for p in &ad.escalation_paths {
             h.push_str(&format!(
                 "<tr><td><span style='color:{};'>{}</span></td><td>{}</td>\
@@ -3093,8 +3210,10 @@ fn ad_block(results: &ReconResults) -> String {
     // ---- group nesting ----------------------------------------------------
     if !ad.group_paths.is_empty() {
         h.push_str("<h3>Group nesting into privileged groups</h3>");
-        h.push_str("<table><thead><tr><th>Severity</th><th>Principal</th>\
-                    <th>Path</th><th>Target group</th></tr></thead><tbody>");
+        h.push_str(
+            "<table><thead><tr><th>Severity</th><th>Principal</th>\
+                    <th>Path</th><th>Target group</th></tr></thead><tbody>",
+        );
         for gp in &ad.group_paths {
             let chain = gp.path.join(" → ");
             h.push_str(&format!(
@@ -3112,7 +3231,11 @@ fn ad_block(results: &ReconResults) -> String {
 
     // ---- roastable / delegation candidates --------------------------------
     let candidates: Vec<(&str, &Vec<String>, &str)> = vec![
-        ("Kerberoasting candidates (servicePrincipalName)", &ad.spn_accounts, "SPN"),
+        (
+            "Kerberoasting candidates (servicePrincipalName)",
+            &ad.spn_accounts,
+            "SPN",
+        ),
         (
             "AS-REP roasting candidates (no pre-authentication)",
             &ad.asrep_roastable,
@@ -3123,19 +3246,17 @@ fn ad_block(results: &ReconResults) -> String {
             &ad.unconstrained_delegation,
             "DELEG",
         ),
-        (
-            "Constrained delegation",
-            &ad.constrained_delegation,
-            "CDEL",
-        ),
+        ("Constrained delegation", &ad.constrained_delegation, "CDEL"),
     ];
     let any_candidates = candidates.iter().any(|(_, v, _)| !v.is_empty());
     if any_candidates {
         h.push_str("<h3>Credential and delegation candidates</h3>");
-        h.push_str("<p class='meta'>These accounts carry a property that makes a \
+        h.push_str(
+            "<p class='meta'>These accounts carry a property that makes a \
                      credential recoverable <i>offline</i>, without touching the \
                      account's failed-login counter. The property was read from the \
-                     directory; the recovery was not attempted.</p>");
+                     directory; the recovery was not attempted.</p>",
+        );
         for (label, list, tag) in &candidates {
             if list.is_empty() {
                 continue;
@@ -3168,7 +3289,9 @@ fn ad_block(results: &ReconResults) -> String {
         let rows: Vec<(&str, String)> = vec![
             (
                 "Minimum password length",
-                pp.min_length.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
+                pp.min_length
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "—".into()),
             ),
             (
                 "Complexity required",
@@ -3212,8 +3335,10 @@ fn ad_block(results: &ReconResults) -> String {
     // ---- trusts -----------------------------------------------------------
     if !ad.trusts.is_empty() {
         h.push_str("<h3>Trust relationships</h3>");
-        h.push_str("<table><thead><tr><th>Partner domain</th><th>Direction</th>\
-                    <th>Transitive</th></tr></thead><tbody>");
+        h.push_str(
+            "<table><thead><tr><th>Partner domain</th><th>Direction</th>\
+                    <th>Transitive</th></tr></thead><tbody>",
+        );
         for t in &ad.trusts {
             h.push_str(&format!(
                 "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
@@ -3295,10 +3420,14 @@ fn privesc_block(results: &ReconResults) -> String {
 
     if !p.findings.is_empty() {
         h.push_str("<h3>Escalation paths</h3>");
-        h.push_str("<p class='meta'>Each row was read from the running host's own \
-                     configuration. <b>No exploitation was performed.</b></p>");
-        h.push_str("<table><thead><tr><th>Severity</th><th>Finding</th><th>Category</th>\
-                    <th>Evidence</th><th>Confidence</th><th>MITRE</th></tr></thead><tbody>");
+        h.push_str(
+            "<p class='meta'>Each row was read from the running host's own \
+                     configuration. <b>No exploitation was performed.</b></p>",
+        );
+        h.push_str(
+            "<table><thead><tr><th>Severity</th><th>Finding</th><th>Category</th>\
+                    <th>Evidence</th><th>Confidence</th><th>MITRE</th></tr></thead><tbody>",
+        );
         for f in &p.findings {
             h.push_str(&format!(
                 "<tr><td><span style='color:{};'>{}</span></td><td>{}</td><td>{}</td>\
@@ -3350,7 +3479,10 @@ fn privesc_block(results: &ReconResults) -> String {
 /// imply otherwise.
 fn surface_probe_block(results: &ReconResults) -> String {
     let mut h = String::new();
-    h.push_str(&section_open("Observed Service Probes & NSE Script Families", "🔬"));
+    h.push_str(&section_open(
+        "Observed Service Probes & NSE Script Families",
+        "🔬",
+    ));
 
     let probes = results.service_probes.as_ref();
     let nse = results.nse.as_ref();
@@ -3470,8 +3602,7 @@ fn surface_probe_block(results: &ReconResults) -> String {
             if !run.scripts_selected.is_empty() {
                 h.push_str("<p><b>Selected:</b> ");
                 h.push_str(
-                    &run
-                        .scripts_selected
+                    &run.scripts_selected
                         .iter()
                         .map(|s| format!("<code>{}</code>", html_escape(s)))
                         .collect::<Vec<_>>()
@@ -3496,9 +3627,7 @@ fn surface_probe_block(results: &ReconResults) -> String {
                 h.push_str("</ul>");
             }
             if !run.results.is_empty() {
-                h.push_str(
-                    "<table><thead><tr><th>Script</th><th>Output</th></tr></thead><tbody>",
-                );
+                h.push_str("<table><thead><tr><th>Script</th><th>Output</th></tr></thead><tbody>");
                 for r in &run.results {
                     h.push_str(&format!(
                         "<tr><td><code>{}</code></td><td><code>{}</code></td></tr>",
@@ -3515,8 +3644,7 @@ fn surface_probe_block(results: &ReconResults) -> String {
                      family above: ",
                 );
                 h.push_str(
-                    &run
-                        .nmap_automatic
+                    &run.nmap_automatic
                         .iter()
                         .map(|r| format!("<code>{}</code>", html_escape(&r.id)))
                         .collect::<Vec<_>>()
@@ -3577,7 +3705,11 @@ fn cdn_block(results: &ReconResults) -> String {
     h.push_str(&format!(
         "<p>The target answered through <b>{}</b>. The addresses it answered on were \
          <code>{}</code>.</p>",
-        html_escape(if c.edge.is_empty() { "a CDN / WAF edge" } else { &c.edge }),
+        html_escape(if c.edge.is_empty() {
+            "a CDN / WAF edge"
+        } else {
+            &c.edge
+        }),
         if c.edge_addresses.is_empty() {
             "<span class='muted'>not recorded</span>".to_string()
         } else {
@@ -3676,7 +3808,6 @@ fn cdn_block(results: &ReconResults) -> String {
 
 fn findings_block(results: &ReconResults) -> String {
     use crate::report_view;
-
 
     let mut h = String::new();
     h.push_str(&section_open("All Findings", "📋"));
@@ -4273,7 +4404,11 @@ fn ai_decisions_block(results: &ReconResults) -> String {
             } else {
                 ("fixed pipeline", "#cbd5e1")
             };
-            h.push_str(&format!("<li style='margin-bottom: 12px;'><b>{}</b> — {}</li>", html_escape(&d.decision), html_escape(&d.rationale)));
+            h.push_str(&format!(
+                "<li style='margin-bottom: 12px;'><b>{}</b> — {}</li>",
+                html_escape(&d.decision),
+                html_escape(&d.rationale)
+            ));
             h.push_str(&format!(
                 "<div class='meta'>Stage: {} · selected by: <span style='color:{};'>{}</span></div>",
                 html_escape(&d.stage),
@@ -4550,7 +4685,10 @@ fn subagents_block(results: &ReconResults) -> String {
 /// *how* each verdict was reached, not just read it.
 fn adjudication_block(results: &ReconResults) -> String {
     let mut h = String::new();
-    h.push_str(&section_open("Finding Adjudication (Prosecutor · Defender · Judge)", "⚖️"));
+    h.push_str(&section_open(
+        "Finding Adjudication (Prosecutor · Defender · Judge)",
+        "⚖️",
+    ));
 
     h.push_str(
         "<p class='muted'>Before a candidate is reported as a vulnerability it is argued down. \
@@ -4581,7 +4719,9 @@ fn adjudication_block(results: &ReconResults) -> String {
     ));
 
     if !adj.upheld.is_empty() {
-        h.push_str("<h3 style='margin-top:18px;font-size:14px;color:#86efac;'>Upheld findings</h3>");
+        h.push_str(
+            "<h3 style='margin-top:18px;font-size:14px;color:#86efac;'>Upheld findings</h3>",
+        );
         h.push_str("<table style='width:100%;border-collapse:collapse;'>");
         h.push_str(
             "<tr><th style='text-align:left;padding:6px;'>Finding</th>\
@@ -4659,7 +4799,9 @@ fn adjudication_block(results: &ReconResults) -> String {
     }
 
     if !adj.rejected.is_empty() {
-        h.push_str("<h3 style='margin-top:18px;font-size:14px;color:#f87171;'>Rejected findings</h3>");
+        h.push_str(
+            "<h3 style='margin-top:18px;font-size:14px;color:#f87171;'>Rejected findings</h3>",
+        );
         h.push_str(
             "<p class='muted'>These candidates were claimed and did not survive the gate. They \
              are kept, not deleted: the operator is entitled to see what was asserted and why it \
@@ -4688,7 +4830,10 @@ fn adjudication_block(results: &ReconResults) -> String {
                 ));
             }
             if !r.defence.is_empty() {
-                h.push_str(&format!("<p><b>Defence:</b> {}</p>", html_escape(&r.defence)));
+                h.push_str(&format!(
+                    "<p><b>Defence:</b> {}</p>",
+                    html_escape(&r.defence)
+                ));
             }
             h.push_str("</div>");
         }
@@ -4701,15 +4846,21 @@ fn adjudication_block(results: &ReconResults) -> String {
 fn pivot_log_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Pivot Log", "🔄"));
-    
+
     if results.pivots.is_empty() {
         h.push_str("<p class='muted'>No pivots performed.</p>");
     } else {
         h.push_str("<ol style='padding-left: 20px;'>");
         for p in &results.pivots {
-            h.push_str(&format!("<li style='margin-bottom: 8px;'><b>Pivot to:</b> {} (Domain)</li>", html_escape(&p.domain)));
+            h.push_str(&format!(
+                "<li style='margin-bottom: 8px;'><b>Pivot to:</b> {} (Domain)</li>",
+                html_escape(&p.domain)
+            ));
             if let Some(dns) = &p.dns {
-                h.push_str(&format!("<div class='meta'>DNS records: {}</div>", dns.records.len()));
+                h.push_str(&format!(
+                    "<div class='meta'>DNS records: {}</div>",
+                    dns.records.len()
+                ));
             }
             if !p.dorks.is_empty() {
                 h.push_str(&format!("<div class='meta'>Dorks: {}</div>", p.dorks.len()));
@@ -5086,7 +5237,9 @@ fn scope_denial_summary(denials: &[String]) -> String {
     // The host breakdown is the part an operator acts on — it names the
     // third-party hosts the target tried to pull the engagement into.
     if by_host.len() > 1 || by_host.values().any(|c| *c > 1) {
-        h.push_str("<table><thead><tr><th>Refused host</th><th>Refused requests</th></tr></thead><tbody>");
+        h.push_str(
+            "<table><thead><tr><th>Refused host</th><th>Refused requests</th></tr></thead><tbody>",
+        );
         for (host, count) in &by_host {
             h.push_str(&format!(
                 "<tr><td><code>{}</code></td><td>{}</td></tr>",
@@ -5194,7 +5347,8 @@ fn methodology_block() -> String {
 fn limitations_block(results: &ReconResults) -> String {
     let mut h = String::new();
     h.push_str(&section_open("Limitations", "⚠️"));
-    h.push_str(r###"
+    h.push_str(
+        r###"
 <ul style="padding-left: 20px;">
 <li>Simulation only — no actual exploitation or data exfiltration performed</li>
 <li>Passive/active reconnaissance limited to authorized scope</li>
@@ -5203,7 +5357,8 @@ fn limitations_block(results: &ReconResults) -> String {
 <li>Zero-day vulnerabilities not covered (signature-based detection only)</li>
 <li>Encrypted traffic analysis limited to certificate metadata</li>
 <li>Results represent point-in-time assessment</li>
-"###);
+"###,
+    );
 
     // The agent's own limits belong in the limitations section. If the
     // NVIDIA endpoint was unreachable, the deterministic planner drove the
@@ -5239,7 +5394,9 @@ fn limitations_block(results: &ReconResults) -> String {
     if !results.completion_reason.trim().is_empty() {
         let reason = html_escape(&results.completion_reason);
         let incomplete = results.completion_reason.contains("INCOMPLETE")
-            || results.completion_reason.contains("coverage gaps still open");
+            || results
+                .completion_reason
+                .contains("coverage gaps still open");
         let label = if incomplete {
             "The assessment is <b>INCOMPLETE</b>"
         } else {
@@ -5349,7 +5506,7 @@ struct AttackSurfaceLink {
 
 fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> {
     let mut nodes = Vec::new();
-    
+
     // Target node
     nodes.push(AttackSurfaceNode {
         id: "target".to_string(),
@@ -5371,7 +5528,7 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
         url: None,
         degree: 0,
     });
-    
+
     // Subdomains
     for (i, sub) in results.subdomains.iter().enumerate() {
         nodes.push(AttackSurfaceNode {
@@ -5395,7 +5552,7 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
             degree: 0,
         });
     }
-    
+
     // Open ports / services
     for p in &results.ports {
         if p.open {
@@ -5409,12 +5566,17 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
                 22 | 3389 | 5900 | 5901 => "remote",
                 _ => "service",
             };
-            
+
             nodes.push(AttackSurfaceNode {
                 id: format!("port-{}", p.port),
                 label: format!("{}/{}", p.port, p.service),
                 kind: kind.to_string(),
-                label_full: format!("{} ({}:{})", p.service, p.product.as_deref().unwrap_or("?"), p.version.as_deref().unwrap_or("?")),
+                label_full: format!(
+                    "{} ({}:{})",
+                    p.service,
+                    p.product.as_deref().unwrap_or("?"),
+                    p.version.as_deref().unwrap_or("?")
+                ),
                 port: Some(p.port),
                 service: Some(p.service.clone()),
                 severity: None,
@@ -5432,9 +5594,12 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
             });
         }
     }
-    
+
     // Vulnerabilities
-    for (i, v) in crate::report_view::defensible_findings(results).iter().enumerate() {
+    for (i, v) in crate::report_view::defensible_findings(results)
+        .iter()
+        .enumerate()
+    {
         nodes.push(AttackSurfaceNode {
             id: format!("vuln-{}", i),
             label: truncate_chars(&v.title, 22),
@@ -5456,14 +5621,19 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
             degree: 0,
         });
     }
-    
+
     // API endpoints
     for (i, ep) in results.api_endpoints.iter().enumerate() {
         nodes.push(AttackSurfaceNode {
             id: format!("api-{}", i),
             label: format!("{} {}", ep.method, ep.path),
             kind: "api".to_string(),
-            label_full: format!("{} {} ({})", ep.method, ep.path, api_type_label(&ep.api_type)),
+            label_full: format!(
+                "{} {} ({})",
+                ep.method,
+                ep.path,
+                api_type_label(&ep.api_type)
+            ),
             port: None,
             service: None,
             severity: None,
@@ -5480,13 +5650,13 @@ fn build_attack_surface_nodes(results: &ReconResults) -> Vec<AttackSurfaceNode> 
             degree: 0,
         });
     }
-    
+
     nodes
 }
 
 fn build_attack_surface_links(results: &ReconResults) -> Vec<AttackSurfaceLink> {
     let mut links = Vec::new();
-    
+
     // Target -> Subdomains
     for i in 0..results.subdomains.len() {
         links.push(AttackSurfaceLink {
@@ -5495,9 +5665,12 @@ fn build_attack_surface_links(results: &ReconResults) -> Vec<AttackSurfaceLink> 
             link_type: "recon".to_string(),
         });
     }
-    
+
     // Vulnerabilities -> Affected services
-    for (i, v) in crate::report_view::defensible_findings(results).iter().enumerate() {
+    for (i, v) in crate::report_view::defensible_findings(results)
+        .iter()
+        .enumerate()
+    {
         for p in &results.ports {
             if p.open && v.affected.contains(&p.port.to_string()) {
                 links.push(AttackSurfaceLink {
@@ -5508,7 +5681,7 @@ fn build_attack_surface_links(results: &ReconResults) -> Vec<AttackSurfaceLink> 
             }
         }
     }
-    
+
     links
 }
 
@@ -5653,7 +5826,10 @@ struct VulnHeatmapItem {
 fn build_vuln_heatmap_data(results: &ReconResults) -> Vec<VulnHeatmapItem> {
     let mut items = Vec::new();
 
-    for (idx, v) in crate::report_view::defensible_findings(results).iter().enumerate() {
+    for (idx, v) in crate::report_view::defensible_findings(results)
+        .iter()
+        .enumerate()
+    {
         let vuln_type = categorize_vuln(results, v);
         items.push(VulnHeatmapItem {
             asset: v.affected.clone(),
@@ -5730,7 +5906,7 @@ fn build_network_topology_data(results: &ReconResults) -> NetworkTopologyData {
     let dashboard_findings = crate::report_dashboard::dashboard_findings(results);
     let mut nodes = Vec::new();
     let mut links = Vec::new();
-    
+
     // Target
     nodes.push(NetworkNode {
         id: "target".to_string(),
@@ -5738,9 +5914,12 @@ fn build_network_topology_data(results: &ReconResults) -> NetworkTopologyData {
         kind: "target".to_string(),
         ip: results.target.ip.as_ref().map(|ip| ip.to_string()),
         ports: None,
-        fids: crate::report_dashboard::findings_for_label(&dashboard_findings, &results.target.input),
+        fids: crate::report_dashboard::findings_for_label(
+            &dashboard_findings,
+            &results.target.input,
+        ),
     });
-    
+
     // Subdomains
     for (i, sub) in results.subdomains.iter().enumerate() {
         let id = format!("sub-{}", i);
@@ -5752,9 +5931,12 @@ fn build_network_topology_data(results: &ReconResults) -> NetworkTopologyData {
             ports: None,
             fids: crate::report_dashboard::findings_for_label(&dashboard_findings, &sub.name),
         });
-        links.push(NetworkLink { source: "target".to_string(), target: id });
+        links.push(NetworkLink {
+            source: "target".to_string(),
+            target: id,
+        });
     }
-    
+
     // Services
     for p in &results.ports {
         if p.open {
@@ -5769,13 +5951,19 @@ fn build_network_topology_data(results: &ReconResults) -> NetworkTopologyData {
                 fids: crate::report_dashboard::findings_for_label(&dashboard_findings, &label),
             });
             if !results.subdomains.is_empty() {
-                links.push(NetworkLink { source: "sub-0".to_string(), target: id });
+                links.push(NetworkLink {
+                    source: "sub-0".to_string(),
+                    target: id,
+                });
             } else {
-                links.push(NetworkLink { source: "target".to_string(), target: id });
+                links.push(NetworkLink {
+                    source: "target".to_string(),
+                    target: id,
+                });
             }
         }
     }
-    
+
     NetworkTopologyData { nodes, links }
 }
 
@@ -5798,8 +5986,9 @@ struct VulnTimelineItem {
 fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
     let mut items = Vec::new();
     // Parse started_at as base time
-    let base_time = chrono::DateTime::parse_from_rfc3339(&results.meta.started_at).unwrap_or_else(|_| chrono::Utc::now().into());
-    
+    let base_time = chrono::DateTime::parse_from_rfc3339(&results.meta.started_at)
+        .unwrap_or_else(|_| chrono::Utc::now().into());
+
     let findings = crate::report_view::defensible_findings(results);
 
     // A finding that shares an attack path with another finding is
@@ -5840,7 +6029,7 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
             "identity" | "local" => "privilege-escalation",
             _ => "exploit",
         };
-        
+
         items.push(VulnTimelineItem {
             timestamp: (base_time + chrono::Duration::seconds(i as i64 * 30)).to_rfc3339(),
             title: v.title.clone(),
@@ -5851,7 +6040,7 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
             details: Some(v.description.clone()),
         });
     }
-    
+
     // Add attack path steps
     for (pi, path) in results.attack_paths.iter().enumerate() {
         // A path step is bound to the findings the chain proves, so the
@@ -5865,7 +6054,9 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
             .collect();
         for (si, step) in path.steps.iter().enumerate() {
             items.push(VulnTimelineItem {
-                timestamp: (base_time + chrono::Duration::seconds((findings.len() * 30 + pi * 10 + si) as i64)).to_rfc3339(),
+                timestamp: (base_time
+                    + chrono::Duration::seconds((findings.len() * 30 + pi * 10 + si) as i64))
+                .to_rfc3339(),
                 title: format!("Path {}: {}", pi + 1, step.title),
                 phase: step.tool.as_deref().unwrap_or("exploit").to_string(),
                 severity: "medium".to_string(),
@@ -5875,7 +6066,7 @@ fn build_vuln_timeline_data(results: &ReconResults) -> Vec<VulnTimelineItem> {
             });
         }
     }
-    
+
     items
 }
 
@@ -5892,25 +6083,95 @@ struct MitreHeatmapItem {
 fn build_mitre_heatmap_data(results: &ReconResults) -> Vec<MitreHeatmapItem> {
     let mut items = Vec::new();
     let findings = crate::report_view::defensible_findings(results);
-    
+
     let techniques = vec![
-        ("reconnaissance", "T1590", "Active Scanning", results.ports.iter().any(|p| p.open)),
+        (
+            "reconnaissance",
+            "T1590",
+            "Active Scanning",
+            results.ports.iter().any(|p| p.open),
+        ),
         ("reconnaissance", "T1598", "Phishing for Information", false),
-        ("initial-access", "T1190", "Exploit Public-Facing Application", findings.iter().any(|v| matches!(v.severity, Severity::Critical | Severity::High))),
+        (
+            "initial-access",
+            "T1190",
+            "Exploit Public-Facing Application",
+            findings
+                .iter()
+                .any(|v| matches!(v.severity, Severity::Critical | Severity::High)),
+        ),
         ("initial-access", "T1078", "Valid Accounts", false), // No credentials field
-        ("execution", "T1059", "Command and Scripting Interpreter", findings.iter().any(|v| v.title.to_lowercase().contains("rce") || v.title.to_lowercase().contains("command"))),
+        (
+            "execution",
+            "T1059",
+            "Command and Scripting Interpreter",
+            findings.iter().any(|v| {
+                v.title.to_lowercase().contains("rce") || v.title.to_lowercase().contains("command")
+            }),
+        ),
         ("persistence", "T1505", "Server Software Component", false),
-        ("privilege-escalation", "T1068", "Exploitation for Privilege Escalation", results.attack_paths.iter().any(|p| p.steps.iter().any(|s| s.tool.as_deref().unwrap_or("").to_lowercase().contains("priv") || s.title.to_lowercase().contains("privilege")))),
+        (
+            "privilege-escalation",
+            "T1068",
+            "Exploitation for Privilege Escalation",
+            results.attack_paths.iter().any(|p| {
+                p.steps.iter().any(|s| {
+                    s.tool
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains("priv")
+                        || s.title.to_lowercase().contains("privilege")
+                })
+            }),
+        ),
         ("defense-evasion", "T1070", "Indicator Removal", false),
         ("credential-access", "T1003", "OS Credential Dumping", false), // No credentials field
-        ("discovery", "T1087", "Account Discovery", !results.subdomains.is_empty()),
-        ("lateral-movement", "T1021", "Remote Services", results.attack_paths.iter().any(|p| p.steps.iter().any(|s| s.tool.as_deref().unwrap_or("").to_lowercase().contains("lateral") || s.title.to_lowercase().contains("lateral")))),
+        (
+            "discovery",
+            "T1087",
+            "Account Discovery",
+            !results.subdomains.is_empty(),
+        ),
+        (
+            "lateral-movement",
+            "T1021",
+            "Remote Services",
+            results.attack_paths.iter().any(|p| {
+                p.steps.iter().any(|s| {
+                    s.tool
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains("lateral")
+                        || s.title.to_lowercase().contains("lateral")
+                })
+            }),
+        ),
         ("collection", "T1005", "Data from Local System", false),
-        ("command-and-control", "T1071", "Application Layer Protocol", !results.api_endpoints.is_empty()),
-        ("exfiltration", "T1041", "Exfiltration Over C2 Channel", false),
-        ("impact", "T1486", "Data Encrypted for Impact", results.exploitation_recommendations.iter().any(|r| r.title.to_lowercase().contains("ransom"))),
+        (
+            "command-and-control",
+            "T1071",
+            "Application Layer Protocol",
+            !results.api_endpoints.is_empty(),
+        ),
+        (
+            "exfiltration",
+            "T1041",
+            "Exfiltration Over C2 Channel",
+            false,
+        ),
+        (
+            "impact",
+            "T1486",
+            "Data Encrypted for Impact",
+            results
+                .exploitation_recommendations
+                .iter()
+                .any(|r| r.title.to_lowercase().contains("ransom")),
+        ),
     ];
-    
+
     for (tactic, technique_id, technique_name, covered) in techniques {
         items.push(MitreHeatmapItem {
             tactic: tactic.to_string(),
@@ -5920,7 +6181,7 @@ fn build_mitre_heatmap_data(results: &ReconResults) -> Vec<MitreHeatmapItem> {
             details: None,
         });
     }
-    
+
     items
 }
 
@@ -5967,27 +6228,72 @@ fn build_remediation_data(results: &ReconResults) -> Vec<RemediationItem> {
             description: v.description.clone(),
         });
     };
-    
+
     // Critical vulns first
-    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Critical)) {
-        push(&mut items, &mut seen, v, "critical", "High", "Patch immediately / apply workaround");
+    for v in findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Critical))
+    {
+        push(
+            &mut items,
+            &mut seen,
+            v,
+            "critical",
+            "High",
+            "Patch immediately / apply workaround",
+        );
     }
-    
+
     // High vulns
-    for v in findings.iter().filter(|v| matches!(v.severity, Severity::High)) {
-        push(&mut items, &mut seen, v, "high", "Medium", "Patch within 7 days");
+    for v in findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::High))
+    {
+        push(
+            &mut items,
+            &mut seen,
+            v,
+            "high",
+            "Medium",
+            "Patch within 7 days",
+        );
     }
-    
+
     // Medium vulns
-    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Medium)).take(10) {
-        push(&mut items, &mut seen, v, "medium", "Medium", "Patch within 30 days");
+    for v in findings
+        .iter()
+        .filter(|v| matches!(v.severity, Severity::Medium))
+        .take(10)
+    {
+        push(
+            &mut items,
+            &mut seen,
+            v,
+            "medium",
+            "Medium",
+            "Patch within 30 days",
+        );
     }
-    
+
     // Misconfigurations
-    for v in findings.iter().filter(|v| matches!(v.severity, Severity::Low | Severity::Info) && categorize_vuln(results, v) == "config").take(5) {
-        push(&mut items, &mut seen, v, "low", "Low", "Harden configuration");
+    for v in findings
+        .iter()
+        .filter(|v| {
+            matches!(v.severity, Severity::Low | Severity::Info)
+                && categorize_vuln(results, v) == "config"
+        })
+        .take(5)
+    {
+        push(
+            &mut items,
+            &mut seen,
+            v,
+            "low",
+            "Low",
+            "Harden configuration",
+        );
     }
-    
+
     items
 }
 
@@ -6001,18 +6307,25 @@ struct EvidenceItem {
 
 fn build_evidence_data(results: &ReconResults) -> Vec<EvidenceItem> {
     let mut items = Vec::new();
-    
+
     // Port evidence
     for p in &results.ports {
         if p.open {
             items.push(EvidenceItem {
                 category: "Port".to_string(),
-                content: format!("{}/{} - {} {} {}", p.port, p.service, p.product.as_deref().unwrap_or(""), p.version.as_deref().unwrap_or(""), p.notes.first().map(|s| s.as_str()).unwrap_or("")),
+                content: format!(
+                    "{}/{} - {} {} {}",
+                    p.port,
+                    p.service,
+                    p.product.as_deref().unwrap_or(""),
+                    p.version.as_deref().unwrap_or(""),
+                    p.notes.first().map(|s| s.as_str()).unwrap_or("")
+                ),
                 source: Some("port_scan".to_string()),
             });
         }
     }
-    
+
     // Subdomain evidence
     for s in &results.subdomains {
         items.push(EvidenceItem {
@@ -6021,7 +6334,7 @@ fn build_evidence_data(results: &ReconResults) -> Vec<EvidenceItem> {
             source: Some("subdomain_enum".to_string()),
         });
     }
-    
+
     // Vulnerability evidence
     for v in crate::report_view::defensible_findings(results) {
         items.push(EvidenceItem {
@@ -6041,7 +6354,7 @@ fn build_evidence_data(results: &ReconResults) -> Vec<EvidenceItem> {
             source: Some("redteam".to_string()),
         });
     }
-    
+
     // Directory evidence
     for d in &results.subdirs {
         items.push(EvidenceItem {
@@ -6050,16 +6363,21 @@ fn build_evidence_data(results: &ReconResults) -> Vec<EvidenceItem> {
             source: Some("dir_enum".to_string()),
         });
     }
-    
+
     // API endpoint evidence
     for ep in &results.api_endpoints {
         items.push(EvidenceItem {
             category: "API".to_string(),
-            content: format!("{} {} ({})", ep.method, ep.path, api_type_label(&ep.api_type)),
+            content: format!(
+                "{} {} ({})",
+                ep.method,
+                ep.path,
+                api_type_label(&ep.api_type)
+            ),
             source: Some("api_discovery".to_string()),
         });
     }
-    
+
     // AI decisions
     for d in &results.ai_decisions {
         items.push(EvidenceItem {
@@ -6068,7 +6386,7 @@ fn build_evidence_data(results: &ReconResults) -> Vec<EvidenceItem> {
             source: Some("ai_agent".to_string()),
         });
     }
-    
+
     items
 }
 
@@ -6080,11 +6398,14 @@ fn md_to_html(md: &str) -> String {
     let mut html = String::new();
     let mut in_code = false;
     let mut code_buffer = String::new();
-    
+
     for line in md.lines() {
         if line.starts_with("```") {
             if in_code {
-                html.push_str(&format!("<pre><code>{}</code></pre>", html_escape(&code_buffer)));
+                html.push_str(&format!(
+                    "<pre><code>{}</code></pre>",
+                    html_escape(&code_buffer)
+                ));
                 code_buffer.clear();
                 in_code = false;
             } else {
@@ -6107,14 +6428,16 @@ fn md_to_html(md: &str) -> String {
             html.push_str(&format!("<p>{}</p>", html_escape(line)));
         }
     }
-    
+
     if in_code {
-        html.push_str(&format!("<pre><code>{}</code></pre>", html_escape(&code_buffer)));
+        html.push_str(&format!(
+            "<pre><code>{}</code></pre>",
+            html_escape(&code_buffer)
+        ));
     }
-    
+
     html
 }
-
 
 /// The remediation text for a `VulnFinding`.
 ///
@@ -6226,7 +6549,10 @@ fn rt_sub(title: &str, icon: &str, note: &str) -> String {
 /// A "nothing was established" statement — used when a sub-section has no
 /// data, so the heading is never silently blank.
 fn rt_empty(msg: &str) -> String {
-    format!("<p class='muted' style='font-style:italic;'>{}</p>", html_escape(msg))
+    format!(
+        "<p class='muted' style='font-style:italic;'>{}</p>",
+        html_escape(msg)
+    )
 }
 
 /// The §27.16 red-team assessment block.
@@ -6275,8 +6601,14 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         ) {
             entry_points.push((
                 format!("{}:{}", results.target.input, p.port),
-                format!("Exposed {} service ({})", svc, p.product.as_deref().unwrap_or("version unknown")),
-                p.banner.clone().unwrap_or_else(|| "no banner captured".into()),
+                format!(
+                    "Exposed {} service ({})",
+                    svc,
+                    p.product.as_deref().unwrap_or("version unknown")
+                ),
+                p.banner
+                    .clone()
+                    .unwrap_or_else(|| "no banner captured".into()),
             ));
         }
     }
@@ -6438,7 +6770,9 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
                 "<span class='chip' style='background:#64748b;color:#fff'>THEORETICAL</span>"
             };
             h.push_str(&format!(
-                "<div class='finding'><h3>{} {}</h3>", badge, html_escape(&p.name)
+                "<div class='finding'><h3>{} {}</h3>",
+                badge,
+                html_escape(&p.name)
             ));
             h.push_str(&format!(
                 "<div class='meta'>Severity: {} | Confidence: {}</div>",
@@ -6461,10 +6795,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
                 ));
             }
             h.push_str("</ol>");
-            h.push_str(&format!(
-                "<p><b>Impact:</b> {}</p>",
-                html_escape(&p.impact)
-            ));
+            h.push_str(&format!("<p><b>Impact:</b> {}</p>", html_escape(&p.impact)));
             h.push_str("</div>");
         }
     }
@@ -6507,7 +6838,9 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             };
             h.push_str(&format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                html_escape(name), count, outcome
+                html_escape(name),
+                count,
+                outcome
             ));
         }
         h.push_str("</tbody></table>");
@@ -6523,7 +6856,9 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         h.push_str("<h4>API surface</h4>");
         let api_summary = summarise_api_surface(results);
         if api_summary.distinct_routes == 0 {
-            h.push_str(&rt_empty("No API endpoint was discovered in this engagement."));
+            h.push_str(&rt_empty(
+                "No API endpoint was discovered in this engagement.",
+            ));
         } else {
             h.push_str(&format!(
                 "<p>{} distinct API route(s) across {} host(s), from {} raw discovery \
@@ -6565,7 +6900,11 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         ));
         identity_html.push_str(&format!(
             "<p>Anonymous bind: <b>{}</b> · Naming context: <code>{}</code></p>",
-            if ldap.anonymous_bind { "ACCEPTED" } else { "refused" },
+            if ldap.anonymous_bind {
+                "ACCEPTED"
+            } else {
+                "refused"
+            },
             html_escape(ldap.naming_context.as_deref().unwrap_or("unknown"))
         ));
         identity_html.push_str(&format!(
@@ -6575,10 +6914,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             ldap.computers.len()
         ));
         if !ldap.note.trim().is_empty() {
-            identity_html.push_str(&format!(
-                "<p class='muted'>{}</p>",
-                html_escape(&ldap.note)
-            ));
+            identity_html.push_str(&format!("<p class='muted'>{}</p>", html_escape(&ldap.note)));
         }
     }
     if let Some(smb) = &results.smb {
@@ -6779,7 +7115,11 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
                  policy · unpatched privilege-escalation CVE on the observed build</td></tr>",
                 html_escape(&results.target.input),
                 p.port,
-                html_escape(if p.service.is_empty() { &p.proto } else { &p.service })
+                html_escape(if p.service.is_empty() {
+                    &p.proto
+                } else {
+                    &p.service
+                })
             ));
         }
         h.push_str("</tbody></table>");
@@ -7006,10 +7346,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
                 if cloud_assets.is_empty() {
                     String::new()
                 } else {
-                    format!(
-                        ", affecting {} distinct asset(s)",
-                        cloud_assets.len()
-                    )
+                    format!(", affecting {} distinct asset(s)", cloud_assets.len())
                 }
             ));
             h.push_str(
@@ -7056,13 +7393,7 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
         .attack_paths
         .iter()
         .filter(|p| {
-            let hay = format!(
-                "{} {} {}",
-                p.name,
-                p.description,
-                p.impact
-            )
-            .to_ascii_lowercase();
+            let hay = format!("{} {} {}", p.name, p.description, p.impact).to_ascii_lowercase();
             hay.contains("lateral")
                 || hay.contains("pivot")
                 || hay.contains("pass-the")
@@ -7116,7 +7447,11 @@ fn red_team_assessment_block(results: &ReconResults) -> String {
             // not *what* was found. Re-printing the finding title in this
             // column gave the operator the same titles for the fourth
             // time; the asset is the part this axis adds.
-            mitre.push((m.to_string(), "finding (category-derived)".into(), v.affected.clone()));
+            mitre.push((
+                m.to_string(),
+                "finding (category-derived)".into(),
+                v.affected.clone(),
+            ));
         }
     }
     for t in crate::report_view::substantive_observations(results) {
@@ -7616,6 +7951,8 @@ mod tests {
             rejected_findings: Vec::new(),
             coverage_gaps: Vec::new(),
             completion_reason: String::new(),
+            evidence: Default::default(),
+            discovery_artifacts: Vec::new(),
         }
     }
 
@@ -7898,7 +8235,10 @@ mod tests {
         let mut cursor = 0usize;
         while let Some(rel) = block[cursor..].find("<h3>") {
             let abs = cursor + rel;
-            let line_end = block[abs..].find("</h3>").map(|p| abs + p + 5).unwrap_or(abs);
+            let line_end = block[abs..]
+                .find("</h3>")
+                .map(|p| abs + p + 5)
+                .unwrap_or(abs);
             heads.push((abs, block[abs..line_end].to_string()));
             cursor = line_end;
         }
@@ -7910,10 +8250,7 @@ mod tests {
 
         for (i, (pos, head)) in heads.iter().enumerate() {
             let body_start = pos + head.len();
-            let body_end = heads
-                .get(i + 1)
-                .map(|(p, _)| *p)
-                .unwrap_or(block.len());
+            let body_end = heads.get(i + 1).map(|(p, _)| *p).unwrap_or(block.len());
             let body = &block[body_start..body_end];
             // Strip the explanatory <p class='muted'> note that immediately
             // follows the heading, then require real content.
@@ -7951,7 +8288,10 @@ mod tests {
             .find("<h2>🏁 Conclusion</h2>")
             .expect("Conclusion h2 missing");
 
-        assert!(ops < rta, "Red Team Assessment must follow Red Team Operations");
+        assert!(
+            ops < rta,
+            "Red Team Assessment must follow Red Team Operations"
+        );
         assert!(rta < lim, "Red Team Assessment must precede Limitations");
         assert!(lim < con, "Limitations must precede Conclusion");
     }
@@ -8207,23 +8547,27 @@ mod tests {
         let mut results = sample_results();
         // A CORS wildcard: Access-Control-Allow-Origin: * with no
         // credentials. Real, worth recording, not a finding.
-        results.redteam.access_control.push(crate::types::RedTeamTest {
-            category: crate::types::redteam_cat::HARDENING_NOTE.into(),
-            technique: "CORS wildcard policy".into(),
-            target_url: "http://example.test/".into(),
-            parameter: None,
-            payload: String::new(),
-            severity: Severity::Low,
-            confidence: "CONFIRMED".into(),
-            evidence: "Access-Control-Allow-Origin: * | Access-Control-Allow-Credentials: absent"
-                .into(),
-            description: "The server returns Access-Control-Allow-Origin: * with no credentials."
-                .into(),
-            remediation: "Restrict the allowed origins.".into(),
-            mitre: None,
-            cwe: None,
-            cvss: None,
-        });
+        results
+            .redteam
+            .access_control
+            .push(crate::types::RedTeamTest {
+                category: crate::types::redteam_cat::HARDENING_NOTE.into(),
+                technique: "CORS wildcard policy".into(),
+                target_url: "http://example.test/".into(),
+                parameter: None,
+                payload: String::new(),
+                severity: Severity::Low,
+                confidence: "CONFIRMED".into(),
+                evidence:
+                    "Access-Control-Allow-Origin: * | Access-Control-Allow-Credentials: absent"
+                        .into(),
+                description:
+                    "The server returns Access-Control-Allow-Origin: * with no credentials.".into(),
+                remediation: "Restrict the allowed origins.".into(),
+                mitre: None,
+                cwe: None,
+                cvss: None,
+            });
 
         let html = build_html(&results);
 
@@ -8264,10 +8608,7 @@ mod tests {
     fn an_unreached_kill_chain_stage_is_not_reached_not_pending() {
         let results = sample_results();
         let phases = build_kill_chain_phases(&results);
-        assert!(
-            !phases.is_empty(),
-            "the kill chain must have stages"
-        );
+        assert!(!phases.is_empty(), "the kill chain must have stages");
         for p in &phases {
             assert!(
                 matches!(

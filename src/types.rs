@@ -915,10 +915,7 @@ impl GraphData {
         to_label: &str,
     ) {
         let mut node_id = |nodes: &mut Vec<GNode>, kind: &str, label: &str| -> usize {
-            if let Some(n) = nodes
-                .iter()
-                .find(|n| n.kind == kind && n.label == label)
-            {
+            if let Some(n) = nodes.iter().find(|n| n.kind == kind && n.label == label) {
                 return n.id;
             }
             let id = nodes.len();
@@ -1163,6 +1160,15 @@ pub struct ReconResults {
     /// budget ran out with high-severity gaps still open"*.
     #[serde(default)]
     pub completion_reason: String,
+    /// Typed evidence and activity provenance. This is the authority for
+    /// goal completion: a model can cite a finding here, but cannot promote
+    /// an assertion into an observed fact without a matching activity.
+    #[serde(default)]
+    pub evidence: crate::evidence::EvidenceStore,
+    /// The five-part route-discovery proofs. A route space is not exhausted
+    /// merely because a wordlist returned 404s.
+    #[serde(default)]
+    pub discovery_artifacts: Vec<crate::discovery::DiscoveryArtifact>,
 }
 
 /// How the engagement's action sequence was actually driven.
@@ -1525,7 +1531,12 @@ impl RedTeamTest {
             },
             evidence: self.evidence.clone(),
             description: self.description.clone(),
-            reference: self.cwe.as_ref().map(|c| format!("https://cwe.mitre.org/data/definitions/{}.html", c.trim_start_matches("CWE-"))),
+            reference: self.cwe.as_ref().map(|c| {
+                format!(
+                    "https://cwe.mitre.org/data/definitions/{}.html",
+                    c.trim_start_matches("CWE-")
+                )
+            }),
             exploit_available: None,
             exploit_sources: Vec::new(),
             remediation_priority: Some(match self.severity {
@@ -1548,6 +1559,7 @@ pub struct RedTeamResults {
     pub access_control: Vec<RedTeamTest>,
     pub enumeration: Vec<RedTeamTest>,
     pub injection: Vec<RedTeamTest>,
+    pub exploit: Vec<RedTeamTest>,
     /// Number of distinct endpoints that were probed.
     pub endpoints_tested: usize,
     /// Number of distinct parameters that were probed.
@@ -1568,6 +1580,9 @@ pub struct RedTeamResults {
     /// Per-host request counters (`scheme://host:port` -> requests sent).
     #[serde(default)]
     pub egress_hosts: Vec<(String, u64)>,
+    /// State-changing requests refused by the per-host mutation lease.
+    #[serde(default)]
+    pub mutation_denials: Vec<String>,
 }
 
 impl RedTeamResults {
@@ -1579,6 +1594,7 @@ impl RedTeamResults {
             .chain(self.access_control.iter())
             .chain(self.enumeration.iter())
             .chain(self.injection.iter())
+            .chain(self.exploit.iter())
             .collect()
     }
 
@@ -1589,6 +1605,7 @@ impl RedTeamResults {
             + self.access_control.len()
             + self.enumeration.len()
             + self.injection.len()
+            + self.exploit.len()
     }
 
     /// True when at least one category produced a finding.
@@ -1681,7 +1698,12 @@ mod findings_register_tests {
     #[test]
     fn merge_keeps_the_strongest_severity_and_confidence() {
         let mut vulns = vec![
-            finding("Shared root cause", "http://target:80", Severity::Low, "POSSIBLE"),
+            finding(
+                "Shared root cause",
+                "http://target:80",
+                Severity::Low,
+                "POSSIBLE",
+            ),
             finding(
                 "Shared root cause",
                 "http://target:443",
@@ -1700,9 +1722,24 @@ mod findings_register_tests {
     #[test]
     fn dedupe_is_order_preserving() {
         let mut vulns = vec![
-            finding("First root cause", "http://target:80", Severity::Low, "LIKELY"),
-            finding("Second root cause", "http://target:80", Severity::Low, "LIKELY"),
-            finding("First root cause", "http://target:443", Severity::Low, "LIKELY"),
+            finding(
+                "First root cause",
+                "http://target:80",
+                Severity::Low,
+                "LIKELY",
+            ),
+            finding(
+                "Second root cause",
+                "http://target:80",
+                Severity::Low,
+                "LIKELY",
+            ),
+            finding(
+                "First root cause",
+                "http://target:443",
+                Severity::Low,
+                "LIKELY",
+            ),
         ];
         dedupe_findings(&mut vulns);
         assert_eq!(vulns.len(), 2);

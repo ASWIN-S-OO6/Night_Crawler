@@ -68,7 +68,10 @@ pub struct DashboardFinding {
 /// across every view in the document.
 pub fn dashboard_findings(results: &ReconResults) -> Vec<DashboardFinding> {
     let mut out = Vec::new();
-    for (idx, v) in crate::report_view::defensible_findings(results).iter().enumerate() {
+    for (idx, v) in crate::report_view::defensible_findings(results)
+        .iter()
+        .enumerate()
+    {
         let kind = categorize_vuln(results, v);
         let proof = crate::report_view::proof_basis(results, v);
         let text = format!(
@@ -188,7 +191,9 @@ pub fn findings_for_label(findings: &[DashboardFinding], label: &str) -> Vec<Str
     // weak an anchor (it matches every `https://host:443/...`), so the
     // service nodes match on the port **and** the product.
     let (product, port) = match label.rsplit_once(':') {
-        Some((p, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => (Some(p.to_lowercase()), pt.to_string()),
+        Some((p, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => {
+            (Some(p.to_lowercase()), pt.to_string())
+        }
         _ => (None, String::new()),
     };
     let mut out = Vec::new();
@@ -484,9 +489,11 @@ pub fn filter_bar_html(payload: &DashboardPayload) -> String {
         .collect();
 
     let mut h = String::new();
-    h.push_str(r###"<div class="nc-filterbar" id="nc-filterbar">
+    h.push_str(
+        r###"<div class="nc-filterbar" id="nc-filterbar">
   <div class="nc-filter-row">
-    <span class="nc-filter-label">Severity</span>"###);
+    <span class="nc-filter-label">Severity</span>"###,
+    );
     for (sev, n) in &sev_counts {
         h.push_str(&format!(
             "<button type=\"button\" class=\"nc-sev-chip nc-sev-{sev}\" data-sev=\"{sev}\" onclick=\"ncToggleSev('{sev}')\" title=\"Filter to {sev}\"><span class=\"nc-dot\"></span>{label} <b data-count=\"{sev}\">{n}</b></button>",
@@ -495,11 +502,13 @@ pub fn filter_bar_html(payload: &DashboardPayload) -> String {
             n = n,
         ));
     }
-    h.push_str(r###"</div>
+    h.push_str(
+        r###"</div>
   <div class="nc-filter-row">
     <span class="nc-filter-label">Weakness family</span>
     <select id="nc-filter-kind" class="nc-select" onchange="ncSetKind(this.value)">
-      <option value="">All families</option>"###);
+      <option value="">All families</option>"###,
+    );
     for (kind, n) in &kind_counts {
         h.push_str(&format!(
             "<option value=\"{kind}\">{label} ({n})</option>",
@@ -508,10 +517,12 @@ pub fn filter_bar_html(payload: &DashboardPayload) -> String {
             n = n,
         ));
     }
-    h.push_str(r###"</select>
+    h.push_str(
+        r###"</select>
     <span class="nc-filter-label">Asset</span>
     <select id="nc-filter-asset" class="nc-select" onchange="ncSetAsset(this.value)">
-      <option value="">All assets</option>"###);
+      <option value="">All assets</option>"###,
+    );
     for asset in &payload.assets {
         h.push_str(&format!(
             "<option value=\"{asset}\">{asset}</option>",
@@ -691,7 +702,11 @@ pub fn section_summary(results: &ReconResults, key: &str) -> String {
                      without the edge's headers. That is the edge's protection not covering them. \
                      {candidates} candidate host(s) were considered and {out_of_scope} \
                      address(es) outside the authorised perimeter were deliberately not contacted.",
-                    if c.edge.is_empty() { "a CDN / WAF edge" } else { &c.edge }
+                    if c.edge.is_empty() {
+                        "a CDN / WAF edge"
+                    } else {
+                        &c.edge
+                    }
                 )
             } else {
                 format!(
@@ -700,7 +715,11 @@ pub fn section_summary(results: &ReconResults, key: &str) -> String {
                      unresolved question, not a clean result: the names this engagement could \
                      resolve all point at the edge. {out_of_scope} address(es) outside the \
                      authorised perimeter were deliberately not contacted.",
-                    if c.edge.is_empty() { "a CDN / WAF edge" } else { &c.edge }
+                    if c.edge.is_empty() {
+                        "a CDN / WAF edge"
+                    } else {
+                        &c.edge
+                    }
                 )
             }
         }
@@ -710,15 +729,16 @@ pub fn section_summary(results: &ReconResults, key: &str) -> String {
                 .as_ref()
                 .map(|p| p.probes.len())
                 .unwrap_or(0);
-            let families = results
-                .nse
-                .as_ref()
-                .map(|n| n.runs.len())
-                .unwrap_or(0);
+            let families = results.nse.as_ref().map(|n| n.runs.len()).unwrap_or(0);
             let scripts = results
                 .nse
                 .as_ref()
-                .map(|n| n.runs.iter().map(|r| r.scripts_selected.len()).sum::<usize>())
+                .map(|n| {
+                    n.runs
+                        .iter()
+                        .map(|r| r.scripts_selected.len())
+                        .sum::<usize>()
+                })
                 .unwrap_or(0);
             if probes == 0 && families == 0 {
                 "No service was interrogated below the application layer in this engagement. The \
@@ -777,7 +797,7 @@ pub fn section_summary(results: &ReconResults, key: &str) -> String {
         "credential-heatmap" => "Credential reuse was **not exercised** in this build. The \
              matrix is empty because the question was never asked, not because the answer was \
              no."
-            .to_string(),
+        .to_string(),
         "attack-paths-interactive" => format!(
             "The same {} chain(s) in a readable form, with the command for each step. These \
              commands were **not** run against the target — they are the operator's sequence, \
@@ -844,7 +864,11 @@ pub fn section_summary(results: &ReconResults, key: &str) -> String {
             )
         }
         "cves" => {
-            let verified = results.cves.iter().filter(|c| c.is_version_verified()).count();
+            let verified = results
+                .cves
+                .iter()
+                .filter(|c| c.is_version_verified())
+                .count();
             let candidates = results.cves.len() - verified;
             format!(
                 "{verified} version-verified advisory match(es) and {candidates} unverified \
@@ -1427,6 +1451,8 @@ mod tests {
             rejected_findings: Vec::new(),
             coverage_gaps: Vec::new(),
             completion_reason: String::new(),
+            evidence: Default::default(),
+            discovery_artifacts: Vec::new(),
         }
     }
 
@@ -1598,7 +1624,22 @@ mod tests {
             // A `/` starts a regex only where a value is expected. The
             // dashboard's own source uses `/` for division and for regex
             // tests alike, so the preceding significant character decides.
-            if c == '/' && matches!(prev_significant, None | Some('(') | Some(',') | Some('=') | Some(':') | Some('[') | Some('!') | Some('&') | Some('|') | Some('?') | Some('{') | Some(';')) {
+            if c == '/'
+                && matches!(
+                    prev_significant,
+                    None | Some('(')
+                        | Some(',')
+                        | Some('=')
+                        | Some(':')
+                        | Some('[')
+                        | Some('!')
+                        | Some('&')
+                        | Some('|')
+                        | Some('?')
+                        | Some('{')
+                        | Some(';')
+                )
+            {
                 let start = i;
                 i += 1;
                 let mut in_class = false;
@@ -1639,14 +1680,9 @@ mod tests {
                     match stack.pop() {
                         Some((open, _)) if open == expected => {}
                         Some((open, at)) => {
-                            return Some((
-                                at,
-                                format!("`{}` closed by `{}`", open, c),
-                            ))
+                            return Some((at, format!("`{}` closed by `{}`", open, c)))
                         }
-                        None => {
-                            return Some((i, format!("`{}` with nothing open", c)))
-                        }
+                        None => return Some((i, format!("`{}` with nothing open", c))),
                     }
                 }
                 _ => {}
@@ -1665,7 +1701,10 @@ mod tests {
     #[test]
     fn the_dashboard_script_is_structurally_balanced() {
         if let Some((pos, what)) = js_balance_error(DASHBOARD_JS) {
-            panic!("the dashboard script is unbalanced at offset {}: {}", pos, what);
+            panic!(
+                "the dashboard script is unbalanced at offset {}: {}",
+                pos, what
+            );
         }
     }
 
@@ -1714,8 +1753,16 @@ mod tests {
         // "does nothing" with no error. Every id in every link list must
         // resolve against the canonical finding list.
         let mut r = results_with(vec![
-            finding("SQL Injection", "https://x.test/search?q=1", Severity::Critical),
-            finding("Cross-Site Scripting", "https://x.test/search?q=1", Severity::High),
+            finding(
+                "SQL Injection",
+                "https://x.test/search?q=1",
+                Severity::Critical,
+            ),
+            finding(
+                "Cross-Site Scripting",
+                "https://x.test/search?q=1",
+                Severity::High,
+            ),
         ]);
         r.attack_paths = vec![path_for("SQL Injection")];
 
@@ -1755,13 +1802,24 @@ mod tests {
         // scheme can drift, so the contract is asserted against the
         // rendered document rather than against either builder alone.
         let mut r = results_with(vec![
-            finding("SQL Injection", "https://x.test/search?q=1", Severity::Critical),
-            finding("Cross-Site Scripting", "https://x.test/search?q=1", Severity::High),
+            finding(
+                "SQL Injection",
+                "https://x.test/search?q=1",
+                Severity::Critical,
+            ),
+            finding(
+                "Cross-Site Scripting",
+                "https://x.test/search?q=1",
+                Severity::High,
+            ),
         ]);
         r.attack_paths = vec![path_for("SQL Injection")];
         let html = crate::report_html::build_html(&r);
 
-        let known: Vec<String> = dashboard_findings(&r).iter().map(|f| f.id.clone()).collect();
+        let known: Vec<String> = dashboard_findings(&r)
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
         for marker in [
             "vulnHeatmapData = ",
             "vulnTimelineData = ",

@@ -37,7 +37,14 @@ impl GraphBuilder {
         });
     }
 
-    pub fn relate(&mut self, from_kind: &str, from_label: &str, edge: &str, to_kind: &str, to_label: &str) {
+    pub fn relate(
+        &mut self,
+        from_kind: &str,
+        from_label: &str,
+        edge: &str,
+        to_kind: &str,
+        to_label: &str,
+    ) {
         let f = self.add_node(from_kind, from_label);
         let t = self.add_node(to_kind, to_label);
         self.add_edge(f, t, edge);
@@ -98,7 +105,11 @@ impl GraphBuilder {
                 .map(|n| (n.id, degree.get(&n.id).copied().unwrap_or(0)))
                 .collect();
             ranked.sort_by(|a, b| b.1.cmp(&a.1));
-            ranked.into_iter().map(|(id, _)| id).take(max_nodes).collect()
+            ranked
+                .into_iter()
+                .map(|(id, _)| id)
+                .take(max_nodes)
+                .collect()
         };
         chosen.sort();
 

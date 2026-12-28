@@ -33,15 +33,25 @@ fn axfr_zone_transfer_success() {
     let records = night_crawler::modules::dnsrecon::try_axfr(IP, 15301, "example.com")
         .expect("axfr should succeed against the test server");
 
-    assert!(records.len() >= 6, "expected >=6 records, got {}", records.len());
+    assert!(
+        records.len() >= 6,
+        "expected >=6 records, got {}",
+        records.len()
+    );
     let a_www = records
         .iter()
         .find(|r| r.name == "www.example.com" && r.rtype == "A")
         .expect("www A record missing");
     assert_eq!(a_www.value, "192.0.2.10");
-    let mx = records.iter().find(|r| r.rtype == "MX").expect("MX missing");
+    let mx = records
+        .iter()
+        .find(|r| r.rtype == "MX")
+        .expect("MX missing");
     assert!(mx.value.contains("mail.example.com"), "mx: {}", mx.value);
-    let txt = records.iter().find(|r| r.rtype == "TXT").expect("TXT missing");
+    let txt = records
+        .iter()
+        .find(|r| r.rtype == "TXT")
+        .expect("TXT missing");
     assert!(txt.value.contains("v=spf1"), "txt: {}", txt.value);
     let soas = records.iter().filter(|r| r.rtype == "SOA").count();
     assert_eq!(soas, 2, "expected 2 SOAs (start+end), got {}", soas);

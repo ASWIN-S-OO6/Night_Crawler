@@ -20,7 +20,13 @@ pub fn os_from_ttl(ttl: u32) -> &'static str {
 /// Run traceroute (system binary if present) and parse the hops.
 pub async fn traceroute(ip: &str) -> Vec<TraceHop> {
     let out = tokio::process::Command::new("sh")
-        .args(["-c", &format!("command -v traceroute >/dev/null 2>&1 && traceroute -n -w 1 -q 1 -m 12 {}", ip)])
+        .args([
+            "-c",
+            &format!(
+                "command -v traceroute >/dev/null 2>&1 && traceroute -n -w 1 -q 1 -m 12 {}",
+                ip
+            ),
+        ])
         .output()
         .await;
     let stdout = match out {
@@ -58,7 +64,10 @@ pub async fn traceroute(ip: &str) -> Vec<TraceHop> {
 
 /// Geo/ASN/ISP lookup via the free ip-api.com endpoint.
 pub async fn geo_lookup(ip: &str) -> Option<GeoInfo> {
-    let url = format!("http://ip-api.com/json/{}?fields=status,country,regionName,city,isp,org,as,query", ip);
+    let url = format!(
+        "http://ip-api.com/json/{}?fields=status,country,regionName,city,isp,org,as,query",
+        ip
+    );
     let resp = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
@@ -91,7 +100,11 @@ pub async fn geo_lookup(ip: &str) -> Option<GeoInfo> {
 }
 
 /// Fill the enriched-host fields on TargetInfo (OS, traceroute, geo, ports).
-pub async fn enrich_target(target: &mut TargetInfo, open_ports: &[u16], ping_ttl: Option<u32>) -> Result<()> {
+pub async fn enrich_target(
+    target: &mut TargetInfo,
+    open_ports: &[u16],
+    ping_ttl: Option<u32>,
+) -> Result<()> {
     // OS fingerprint from TTL
     if let Some(ttl) = ping_ttl {
         target.ttl_guess_os = Some(os_from_ttl(ttl).to_string());

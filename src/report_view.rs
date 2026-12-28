@@ -19,7 +19,7 @@
 //! never a record of something the engagement executed, and every piece of
 //! it carries that distinction explicitly.
 
-use crate::types::{CveEntry, ReconResults, RedTeamTest, VulnFinding};
+use crate::types::{CveEntry, ReconResults, RedTeamResults, RedTeamTest, VulnFinding};
 use serde::Serialize;
 
 // =============================================================================
@@ -64,7 +64,12 @@ pub fn is_hardening_finding(v: &VulnFinding) -> bool {
 /// section, where it cannot inflate the risk score or the remediation
 /// tracker.
 pub fn hardening_notes(results: &ReconResults) -> Vec<&RedTeamTest> {
-    results.redteam.all().into_iter().filter(|t| t.is_hardening_note()).collect()
+    results
+        .redteam
+        .all()
+        .into_iter()
+        .filter(|t| t.is_hardening_note())
+        .collect()
 }
 
 /// Red-team observations that are **not** hardening notes.
@@ -81,7 +86,11 @@ pub fn substantive_observations(results: &ReconResults) -> Vec<&RedTeamTest> {
 ///
 /// These are the only CVE entries that may back a finding.
 pub fn verified_cves(results: &ReconResults) -> Vec<&CveEntry> {
-    results.cves.iter().filter(|c| c.is_version_verified()).collect()
+    results
+        .cves
+        .iter()
+        .filter(|c| c.is_version_verified())
+        .collect()
 }
 
 /// CVE references that are only keyword or mirror hits.
@@ -92,7 +101,11 @@ pub fn verified_cves(results: &ReconResults) -> Vec<&CveEntry> {
 /// reference* and nothing more. It is shown in its own section with that
 /// label, and it never reaches the findings table.
 pub fn unverified_cves(results: &ReconResults) -> Vec<&CveEntry> {
-    results.cves.iter().filter(|c| !c.is_version_verified()).collect()
+    results
+        .cves
+        .iter()
+        .filter(|c| !c.is_version_verified())
+        .collect()
 }
 
 // =============================================================================
@@ -107,10 +120,21 @@ pub fn unverified_cves(results: &ReconResults) -> Vec<&CveEntry> {
 /// technique name, and attributing a finding to the wrong probe would put
 /// the wrong payload in the reproduction box.
 pub fn origin_probe<'a>(results: &'a ReconResults, v: &VulnFinding) -> Option<&'a RedTeamTest> {
-    let all = results.redteam.all();
-    if let Some(t) = all.iter().find(|t| {
-        !t.is_hardening_note() && v.title == format!("{} — {}", t.category, t.technique)
-    }) {
+    origin_probe_in(&results.redteam, v)
+}
+
+/// The red-team probe a finding came from, without requiring the whole
+/// result set. This lets the recursive agent use the same attribution before
+/// its final results are assembled.
+pub fn origin_probe_in<'a>(
+    redteam: &'a RedTeamResults,
+    v: &VulnFinding,
+) -> Option<&'a RedTeamTest> {
+    let all = redteam.all();
+    if let Some(t) = all
+        .iter()
+        .find(|t| !t.is_hardening_note() && v.title == format!("{} — {}", t.category, t.technique))
+    {
         return Some(t);
     }
     all.iter()
@@ -176,7 +200,7 @@ pub fn proof_basis(results: &ReconResults, v: &VulnFinding) -> ProofBasis {
     // by the module that read the target, so it cannot be lost when a
     // title is reworded.
     if let Some(kind) = stable_family_id(results, v) {
-        if (is_ad_id(&kind) || PrivEscWeakness::is_privesc_id(&kind))
+        if (is_ad_family_id(&kind) || PrivEscWeakness::is_privesc_id(&kind))
             && !v.evidence.trim().is_empty()
         {
             return ProofBasis::ExecutedLive;
@@ -199,19 +223,22 @@ pub fn proof_basis(results: &ReconResults, v: &VulnFinding) -> ProofBasis {
 /// entries were persisted alongside the finding, but it is never the
 /// primary signal — an evidence string is prose, and prose is editable.
 fn is_static_cve_conclusion(results: &ReconResults, v: &VulnFinding) -> bool {
+    is_static_cve_conclusion_in(&results.cves, v)
+}
+
+/// The version-match check without the whole result set. The CVE register
+/// remains the authority; the prose prefix is only the legacy fallback.
+pub fn is_static_cve_conclusion_in(cves: &[CveEntry], v: &VulnFinding) -> bool {
     let cve_id = match v.cve.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => id,
         None => return false,
     };
-    // The register is the authority.
-    if results
-        .cves
+    if cves
         .iter()
         .any(|c| c.id.eq_ignore_ascii_case(cve_id) && c.is_version_verified())
     {
         return true;
     }
-    // Fallback for a finding promoted before its CVE entry was persisted.
     v.evidence.starts_with("NVD product/version match")
 }
 
@@ -399,7 +426,8 @@ impl PrivEscWeakness {
             "sudo_nopasswd" => PrivEscWeakness::SudoNoPasswd,
             "suid_inventory" | "suid_root" => PrivEscWeakness::SuidRoot,
             "sgid_inventory" => PrivEscWeakness::SgidInventory,
-            "cron_writable_target" | "cron_world_writable_target"
+            "cron_writable_target"
+            | "cron_world_writable_target"
             | "cron_dangerous_world_writable_arg" => PrivEscWeakness::CronWritableTarget,
             "systemd_writable_exec" | "systemd_writable_unit" => {
                 PrivEscWeakness::SystemdWritableExec
@@ -466,7 +494,11 @@ pub fn classify(results: &ReconResults, v: &VulnFinding, probe: Option<&RedTeamT
         }
     }
 
-    let hay = format!("{} {} {} {}", v.title, v.description, v.evidence, v.affected).to_ascii_lowercase();
+    let hay = format!(
+        "{} {} {} {}",
+        v.title, v.description, v.evidence, v.affected
+    )
+    .to_ascii_lowercase();
 
     if v.cve.is_some() {
         return Weakness::Cve;
@@ -481,7 +513,7 @@ pub fn classify(results: &ReconResults, v: &VulnFinding, probe: Option<&RedTeamT
     // fallback for registers written before the ids were persisted.
     let stable = stable_family_id(results, v);
     let stable_kind = stable.as_deref().unwrap_or("");
-    if is_ad_finding(&hay) || is_ad_id(stable_kind) {
+    if is_ad_finding(&hay) || is_ad_family_id(stable_kind) {
         return Weakness::ActiveDirectory;
     }
     if is_privesc_finding(&hay) || PrivEscWeakness::is_privesc_id(stable_kind) {
@@ -587,7 +619,7 @@ fn is_privesc_finding(hay: &str) -> bool {
 /// The identifiers are the `kind` strings the AD module assigns to an
 /// escalation path, and they are the authority: a title that no longer
 /// contains the marker word still names a directory finding.
-fn is_ad_id(id: &str) -> bool {
+pub fn is_ad_family_id(id: &str) -> bool {
     const IDS: &[&str] = &[
         "dcsync_get_changes",
         "dcsync_get_changes_all",
@@ -660,7 +692,17 @@ pub fn native_attack_mapping(
 /// The lookup is by title because the register entry is the projection of
 /// the path, and the title is what the projection carries.
 pub fn stable_family_id(results: &ReconResults, v: &VulnFinding) -> Option<String> {
-    if let Some(ad) = results.ad.as_ref() {
+    stable_family_id_in(results.ad.as_ref(), results.privesc.as_ref(), v)
+}
+
+/// The stable identifier lookup without the whole result set. Native AD and
+/// local-privilege modules use this during both planning and rendering.
+pub fn stable_family_id_in(
+    ad: Option<&crate::types::AdResults>,
+    privesc: Option<&crate::types::PrivEscResults>,
+    v: &VulnFinding,
+) -> Option<String> {
+    if let Some(ad) = ad {
         if let Some(p) = ad
             .escalation_paths
             .iter()
@@ -669,7 +711,7 @@ pub fn stable_family_id(results: &ReconResults, v: &VulnFinding) -> Option<Strin
             return Some(p.kind.clone());
         }
     }
-    if let Some(pe) = results.privesc.as_ref() {
+    if let Some(pe) = privesc {
         if let Some(f) = pe.findings.iter().find(|f| f.title == v.title) {
             return Some(f.id.clone());
         }
@@ -735,7 +777,12 @@ fn no_exec_rail(extra: &str) -> String {
     )
 }
 
-fn sqli_guidance(asset: &str, param: Option<&str>, payload: &str, v: &VulnFinding) -> ExploitGuidance {
+fn sqli_guidance(
+    asset: &str,
+    param: Option<&str>,
+    payload: &str,
+    v: &VulnFinding,
+) -> ExploitGuidance {
     let p = param.unwrap_or("id");
     let mut commands = Vec::new();
     commands.push(format!(
@@ -762,8 +809,7 @@ fn sqli_guidance(asset: &str, param: Option<&str>, payload: &str, v: &VulnFindin
         preconditions: vec![
             "The parameter is reachable without authentication (as observed in this engagement)."
                 .to_string(),
-            "The application's database account can read the tables the query touches."
-                .to_string(),
+            "The application's database account can read the tables the query touches.".to_string(),
             "No WAF or input filter blocks the differential — the engagement's baseline \
              comparison already proved the behaviour differs from unmodified input."
                 .to_string(),
@@ -772,13 +818,11 @@ fn sqli_guidance(asset: &str, param: Option<&str>, payload: &str, v: &VulnFindin
             "Re-establish the differential: replay the boolean pair from the evidence \
              block and confirm the true and false branches still diverge."
                 .to_string(),
-            "Determine the injectable position and column count with ORDER BY probes."
-                .to_string(),
+            "Determine the injectable position and column count with ORDER BY probes.".to_string(),
             "Enumerate the database schema, then the tables reachable from the injected \
              query."
                 .to_string(),
-            "Extract only what proves impact — one row, one column — and record it."
-                .to_string(),
+            "Extract only what proves impact — one row, one column — and record it.".to_string(),
             "Stop. Do not dump bulk data, do not write, and do not escalate to file or \
              command access without a separate authorization."
                 .to_string(),
@@ -792,7 +836,12 @@ fn sqli_guidance(asset: &str, param: Option<&str>, payload: &str, v: &VulnFindin
     .with_confidence_note(v)
 }
 
-fn xss_guidance(asset: &str, param: Option<&str>, payload: &str, v: &VulnFinding) -> ExploitGuidance {
+fn xss_guidance(
+    asset: &str,
+    param: Option<&str>,
+    payload: &str,
+    v: &VulnFinding,
+) -> ExploitGuidance {
     let p = param.unwrap_or("q");
     let mut commands = Vec::new();
     if !payload.is_empty() {
@@ -904,8 +953,7 @@ fn object_guidance(
             "Compare the two responses field by field. A different record returned under \
              the same status code is the finding."
                 .to_string(),
-            "Stop after the confirmation. Do not enumerate the whole table."
-                .to_string(),
+            "Stop after the confirmation. Do not enumerate the whole table.".to_string(),
         ],
         commands,
         safety: no_exec_rail(
@@ -932,8 +980,7 @@ fn cors_guidance(asset: &str, v: &VulnFinding) -> ExploitGuidance {
             "The browser attaches the session cookie to the cross-origin request — the \
              cookie must not be `SameSite=Strict` for the request to carry it."
                 .to_string(),
-            "The endpoint's response contains data the attacker should not read."
-                .to_string(),
+            "The endpoint's response contains data the attacker should not read.".to_string(),
         ],
         steps: vec![
             "Send the request with an attacker `Origin` and read both `Access-Control-\
@@ -995,10 +1042,8 @@ fn ssti_guidance(asset: &str, param: Option<&str>, payload: &str) -> ExploitGuid
         steps: vec![
             "Identify the template engine from its error text or its evaluation syntax."
                 .to_string(),
-            "Confirm evaluation with arithmetic (the engagement already did this)."
-                .to_string(),
-            "Enumerate the reachable object graph read-only — string builtins first."
-                .to_string(),
+            "Confirm evaluation with arithmetic (the engagement already did this).".to_string(),
+            "Enumerate the reachable object graph read-only — string builtins first.".to_string(),
             "Escalate to command execution only in a lab with a disposable container; it \
              is a different authorization than reading data."
                 .to_string(),
@@ -1033,8 +1078,7 @@ fn header_guidance(asset: &str, param: Option<&str>, payload: &str) -> ExploitGu
             p, asset
         ),
         preconditions: vec![
-            "The parameter's value is placed into a header without stripping CR/LF."
-                .to_string(),
+            "The parameter's value is placed into a header without stripping CR/LF.".to_string(),
             "The response passes through a cache, a CDN or a reverse proxy that honours \
              the injected header — this is what turns the primitive into cache \
              poisoning."
@@ -1073,12 +1117,11 @@ fn disclosure_guidance(asset: &str, payload: &str, v: &VulnFinding) -> ExploitGu
         asset
     ));
     ExploitGuidance {
-        summary:
-            "A file or resource that should not be public was served with content \
+        summary: "A file or resource that should not be public was served with content \
              distinct from the site's own pages. The engagement confirmed the \
              difference against the baseline, so this is a real disclosure rather than \
              a catch-all route answering 200."
-                .to_string(),
+            .to_string(),
         preconditions: vec![
             "The resource is reachable without authentication.".to_string(),
             "The content is meaningful to an attacker — a source archive, a credential \
@@ -1116,8 +1159,9 @@ fn cve_guidance(v: &VulnFinding) -> ExploitGuidance {
          #    (the version shown in the evidence block was observed on the target)"
             .to_string(),
     );
-    commands
-        .push("# 3. Reproduce the vendor's proof-of-concept in a lab, then against staging".to_string());
+    commands.push(
+        "# 3. Reproduce the vendor's proof-of-concept in a lab, then against staging".to_string(),
+    );
     ExploitGuidance {
         summary: format!(
             "The target runs a product and version that fall inside the published \
@@ -1178,15 +1222,13 @@ fn service_guidance(asset: &str, v: &VulnFinding) -> ExploitGuidance {
             "The service must be reachable from the attacker's position — an exposed \
              port on a perimeter host is, a port behind an internal perimeter is not."
                 .to_string(),
-            "The service's authentication must be weak, absent, or bypassable."
-                .to_string(),
+            "The service's authentication must be weak, absent, or bypassable.".to_string(),
         ],
         steps: vec![
             "Establish what the service requires: banner, version, and whether \
              authentication is enforced before any action."
                 .to_string(),
-            "Review the service's known weaknesses for the confirmed version."
-                .to_string(),
+            "Review the service's known weaknesses for the confirmed version.".to_string(),
             "Do not attempt credential attacks — doctrine forbids spraying and stuffing. \
              A single test credential supplied by the operator is in bounds."
                 .to_string(),
@@ -1214,7 +1256,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
     // persisted alongside the findings.
     let hay = format!("{} {}", v.title, v.evidence).to_ascii_lowercase();
     let sub = match stable_family_id(results, v) {
-        Some(kind) if is_ad_id(&kind) => AdWeakness::from_kind(&kind),
+        Some(kind) if is_ad_family_id(&kind) => AdWeakness::from_kind(&kind),
         _ => AdWeakness::from_text(&hay),
     };
 
@@ -1291,8 +1333,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the principal that holds the grant."
-                    .to_string(),
+                "The attacker must control the principal that holds the grant.".to_string(),
                 "The target object must be one where GenericAll is materially \
                  dangerous — the domain object, an OU, a Group Policy container, a \
                  user or a computer."
@@ -1340,8 +1381,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the principal that holds the grant."
-                    .to_string(),
+                "The attacker must control the principal that holds the grant.".to_string(),
                 "The target object must be a directory object whose DACL is the \
                  control being bypassed."
                     .to_string(),
@@ -1429,14 +1469,11 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 "The attacker must be able to send an AS-REQ for the account to a \
                  domain controller."
                     .to_string(),
-                "The account's password must be weak enough to recover offline."
-                    .to_string(),
+                "The account's password must be weak enough to recover offline.".to_string(),
             ],
             vec![
-                "Confirm the account's `DONT_REQ_PREAUTH` bit is still set."
-                    .to_string(),
-                "Request the AS-REP and crack it offline."
-                    .to_string(),
+                "Confirm the account's `DONT_REQ_PREAUTH` bit is still set.".to_string(),
+                "Request the AS-REP and crack it offline.".to_string(),
                 "Check the recovered credential's memberships before treating it as \
                  a privilege path."
                     .to_string(),
@@ -1507,10 +1544,8 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the delegated account."
-                    .to_string(),
-                "The delegated service must accept S4U2Self or S4U2Proxy tickets."
-                    .to_string(),
+                "The attacker must control the delegated account.".to_string(),
+                "The delegated service must accept S4U2Self or S4U2Proxy tickets.".to_string(),
             ],
             vec![
                 "Read the `msDS-AllowedToDelegateTo` value and confirm the target \
@@ -1519,8 +1554,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 "Determine whether the target service is fronted by a web server that \
                  accepts Kerberos — that is where the delegated ticket lands."
                     .to_string(),
-                "Establish the account's privilege before assessing the chain."
-                    .to_string(),
+                "Establish the account's privilege before assessing the chain.".to_string(),
             ],
             vec![
                 "# 1. Read the constrained-delegation configuration\n\
@@ -1599,8 +1633,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                     .to_string(),
             ],
             vec![
-                "Read the effective `domainPasswordPolicy` and any per-OU overrides."
-                    .to_string(),
+                "Read the effective `domainPasswordPolicy` and any per-OU overrides.".to_string(),
                 "Compare the policy against the accounts that actually exist and \
                  are privileged."
                     .to_string(),
@@ -1632,8 +1665,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the principal that holds the grant."
-                    .to_string(),
+                "The attacker must control the principal that holds the grant.".to_string(),
                 "The grant must be on an object where extended rights are meaningful — \
                  on the domain object it is a replication grant."
                     .to_string(),
@@ -1672,16 +1704,14 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the owning principal."
-                    .to_string(),
+                "The attacker must control the owning principal.".to_string(),
                 "The target object must be one where the owner can make a material \
                  change — the domain object, an OU, a Group Policy container, a user \
                  or a computer."
                     .to_string(),
             ],
             vec![
-                "Read the object's owner and record it before any change."
-                    .to_string(),
+                "Read the object's owner and record it before any change.".to_string(),
                 "Determine what the owner can change — on a Group Policy container, \
                  that is the policy itself, which is the path to every host the policy \
                  applies to."
@@ -1711,8 +1741,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the principal that holds the grant."
-                    .to_string(),
+                "The attacker must control the principal that holds the grant.".to_string(),
                 "The target group must be one whose membership carries privilege — a \
                  group named 'Domain Admins' in a non-production domain is not the \
                  same thing."
@@ -1722,16 +1751,14 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                     .to_string(),
             ],
             vec![
-                "Read the group's current `member` list and record it."
-                    .to_string(),
+                "Read the group's current `member` list and record it.".to_string(),
                 "Confirm the group's effective privilege — what it can do, not what it \
                  is called."
                     .to_string(),
                 "Add the test principal and confirm the membership change took effect. \
                  That is the proof; the group's privileges are the impact."
                     .to_string(),
-                "Remove the test principal again."
-                    .to_string(),
+                "Remove the test principal again.".to_string(),
             ],
             vec![
                 "# 1. Read the group's membership (read-only)\n\
@@ -1759,8 +1786,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the principal that holds the grant."
-                    .to_string(),
+                "The attacker must control the principal that holds the grant.".to_string(),
                 "The target must be an account whose credential is worth taking — a \
                  privileged user, a service account, or a computer account."
                     .to_string(),
@@ -1805,17 +1831,14 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The attacker must control the principal that holds the grant."
-                    .to_string(),
+                "The attacker must control the principal that holds the grant.".to_string(),
                 "The target account must be one whose credential is weak enough to \
                  recover offline."
                     .to_string(),
             ],
             vec![
-                "Confirm the write grant on the target account's security descriptor."
-                    .to_string(),
-                "Record the account's current SPNs so the before-state is on record."
-                    .to_string(),
+                "Confirm the write grant on the target account's security descriptor.".to_string(),
+                "Record the account's current SPNs so the before-state is on record.".to_string(),
                 "Add the SPN on a disposable account you own, request the service \
                  ticket, and crack it offline. That is the measurable proof."
                     .to_string(),
@@ -1855,10 +1878,8 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                  absent or null — a null DACL and an absent DACL are different \
                  conditions with the same effect."
                     .to_string(),
-                "Determine what an unprivileged write on this object reaches."
-                    .to_string(),
-                "Restore a restrictive DACL and confirm the descriptor changes."
-                    .to_string(),
+                "Determine what an unprivileged write on this object reaches.".to_string(),
+                "Restore a restrictive DACL and confirm the descriptor changes.".to_string(),
             ],
             vec![
                 "# 1. Read the object's descriptor (read-only)\n\
@@ -1887,17 +1908,14 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                  attribute on the target — commonly because the account is \
                  low-privilege but its own DACL permits the write."
                     .to_string(),
-                "The target service must accept S4U2Self or S4U2Proxy tickets."
-                    .to_string(),
+                "The target service must accept S4U2Self or S4U2Proxy tickets.".to_string(),
             ],
             vec![
-                "Read the delegation configuration on the target account."
-                    .to_string(),
+                "Read the delegation configuration on the target account.".to_string(),
                 "Confirm the attacker can write it — the grant that makes this \
                  exploitable is the real finding, not the delegation itself."
                     .to_string(),
-                "Establish what the target service's identity is worth."
-                    .to_string(),
+                "Establish what the target service's identity is worth.".to_string(),
             ],
             vec![
                 "# 1. Read the delegation configuration (read-only)\n\
@@ -1924,8 +1942,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                 principal
             ),
             vec![
-                "The account must still be enabled and still able to authenticate."
-                    .to_string(),
+                "The account must still be enabled and still able to authenticate.".to_string(),
                 "The credential must still be its original credential — a stale \
                  `pwdLastSet` on a disabled account is not a finding."
                     .to_string(),
@@ -1938,8 +1955,7 @@ fn ad_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> ExploitG
                  to have long-lived credentials, and the fix is rotation rather than \
                  expiry."
                     .to_string(),
-                "Confirm the account's privilege before treating age as impact."
-                    .to_string(),
+                "Confirm the account's privilege before treating age as impact.".to_string(),
             ],
             vec![
                 "# 1. Read the credential state and age (read-only)\n\
@@ -2032,8 +2048,7 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                     .to_string(),
             ],
             vec![
-                "# 1. Confirm the rule and its exact scope\nsudo -l"
-                    .to_string(),
+                "# 1. Confirm the rule and its exact scope\nsudo -l".to_string(),
                 "# 2. Test the permitted command with no password (read-only proof)\n\
                  sudo -n <PERMITTED_COMMAND> --version"
                     .to_string(),
@@ -2051,16 +2066,14 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
              location is a route to root."
                 .to_string(),
             vec![
-                "The current user must be able to execute the binary."
-                    .to_string(),
+                "The current user must be able to execute the binary.".to_string(),
                 "The binary must have a known privilege-escalation behaviour \
                  (GTFOBins-style), or must load a library or configuration the \
                  attacker can influence."
                     .to_string(),
             ],
             vec![
-                "Confirm the SUID bit and the owner with `ls -l` and `stat`."
-                    .to_string(),
+                "Confirm the SUID bit and the owner with `ls -l` and `stat`.".to_string(),
                 "Identify the binary and check it against the known escalation list — \
                  not every SUID binary is exploitable."
                     .to_string(),
@@ -2094,15 +2107,13 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                 "The task must actually be scheduled and active — a commented-out \
                  line in a crontab file is not a route."
                     .to_string(),
-                "The rewrite must survive until the next run."
-                    .to_string(),
+                "The rewrite must survive until the next run.".to_string(),
             ],
             vec![
                 "Read the crontab and the system cron directories to confirm which \
                  entry runs the writable target."
                     .to_string(),
-                "Confirm the task's schedule and the user it runs as."
-                    .to_string(),
+                "Confirm the task's schedule and the user it runs as.".to_string(),
                 "Prove the write permission without changing the file's content — \
                  `test -w` and the file's mode are enough."
                     .to_string(),
@@ -2134,17 +2145,14 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                 "The unit must be enabled or running — an inactive unit is a \
                  latent route."
                     .to_string(),
-                "The writable path must be the one the unit actually executes."
-                    .to_string(),
+                "The writable path must be the one the unit actually executes.".to_string(),
             ],
             vec![
-                "List the units and read the `ExecStart` line of each."
-                    .to_string(),
+                "List the units and read the `ExecStart` line of each.".to_string(),
                 "Check the writability of the unit file and of every path in \
                  `ExecStart`."
                     .to_string(),
-                "Establish the identity the unit runs as before assessing the impact."
-                    .to_string(),
+                "Establish the identity the unit runs as before assessing the impact.".to_string(),
             ],
             vec![
                 "# 1. Read the units and their ExecStart lines (read-only)\n\
@@ -2171,15 +2179,13 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                 "A privileged or different-identity process must actually invoke a \
                  bare command name that resolves through this PATH."
                     .to_string(),
-                "The writable directory must precede the legitimate one in the PATH."
-                    .to_string(),
+                "The writable directory must precede the legitimate one in the PATH.".to_string(),
             ],
             vec![
                 "Print the PATH of the identity that would run the command, not just \
                  the current shell's."
                     .to_string(),
-                "Enumerate the writable directories on that PATH and their order."
-                    .to_string(),
+                "Enumerate the writable directories on that PATH and their order.".to_string(),
                 "Find which commands are invoked by bare name — a script's shebang, a \
                  cron entry, or a service unit."
                     .to_string(),
@@ -2207,8 +2213,7 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
              started with the host's filesystem mounted."
                 .to_string(),
             vec![
-                "The Docker daemon must be reachable through that socket."
-                    .to_string(),
+                "The Docker daemon must be reachable through that socket.".to_string(),
                 "The host must allow the mount the attack would use — a rootless or \
                  restricted daemon does not."
                     .to_string(),
@@ -2217,8 +2222,7 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                 "Confirm the socket's permissions and that the current user can talk \
                  to the daemon."
                     .to_string(),
-                "List the existing containers and their privilege level — read-only."
-                    .to_string(),
+                "List the existing containers and their privilege level — read-only.".to_string(),
                 "Establish the daemon's configuration before assessing whether a \
                  host mount is permitted."
                     .to_string(),
@@ -2253,13 +2257,11 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                     .to_string(),
             ],
             vec![
-                "Read the include directives in the active sudoers configuration."
-                    .to_string(),
+                "Read the include directives in the active sudoers configuration.".to_string(),
                 "Confirm the included file is writable and check the ownership — sudo \
                  ignores files that are world-writable."
                     .to_string(),
-                "Establish whether the daemon also honours the included file."
-                    .to_string(),
+                "Establish whether the daemon also honours the included file.".to_string(),
             ],
             vec![
                 "# 1. Read the include directives (read-only)\n\
@@ -2289,8 +2291,7 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                     .to_string(),
             ],
             vec![
-                "Confirm the file's mode, owner and group."
-                    .to_string(),
+                "Confirm the file's mode, owner and group.".to_string(),
                 "Find the privileged process that reads it — a config file for a \
                  service, a library path, a script's include."
                     .to_string(),
@@ -2403,8 +2404,7 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                     .to_string(),
             ],
             vec![
-                "Read the namespace sysctls and record their values."
-                    .to_string(),
+                "Read the namespace sysctls and record their values.".to_string(),
                 "Determine whether a namespace can actually be created by the \
                  current user."
                     .to_string(),
@@ -2476,20 +2476,17 @@ fn privesc_guidance(results: &ReconResults, asset: &str, v: &VulnFinding) -> Exp
                     .to_string(),
             ],
             vec![
-                "Re-read the evidence and confirm the permission by hand."
-                    .to_string(),
+                "Re-read the evidence and confirm the permission by hand.".to_string(),
                 "Identify the privileged process that consumes the file, binary or \
                  configuration involved."
                     .to_string(),
-                "Establish the identity that process runs as."
-                    .to_string(),
+                "Establish the identity that process runs as.".to_string(),
             ],
             vec![
                 "# 1. Re-read the recorded condition (read-only)\n\
                  ls -l <PATH_FROM_EVIDENCE>"
                     .to_string(),
-                "# 2. Confirm the effective identity of the current user\nid"
-                    .to_string(),
+                "# 2. Confirm the effective identity of the current user\nid".to_string(),
             ],
             "Confirm the condition read-only first. Escalation demonstrations that \
              write to the host are in bounds only with explicit authorisation.",
@@ -2528,8 +2525,7 @@ fn generic_guidance(asset: &str, v: &VulnFinding) -> ExploitGuidance {
             "Reproduce the recorded request and confirm the response still differs from \
              the unmodified baseline."
                 .to_string(),
-            "Identify the control that was bypassed and the boundary it protects."
-                .to_string(),
+            "Identify the control that was bypassed and the boundary it protects.".to_string(),
             "Establish the attacker's outcome concretely — what an attacker gets that \
              they should not have."
                 .to_string(),
@@ -2628,7 +2624,8 @@ pub fn build_finding_details(results: &ReconResults) -> Vec<FindingDetail> {
         let adj = results.adjudication.as_ref().and_then(|a| {
             a.upheld.iter().find(|j| {
                 j.finding == v.title
-                    && (j.confidence == v.confidence || j.confidence.eq_ignore_ascii_case(v.confidence.trim()))
+                    && (j.confidence == v.confidence
+                        || j.confidence.eq_ignore_ascii_case(v.confidence.trim()))
             })
         });
 
@@ -2669,7 +2666,11 @@ pub fn build_finding_details(results: &ReconResults) -> Vec<FindingDetail> {
             exploitation: exploit_guidance(results, v),
             remediation: v.next_steps.clone(),
             adjudication: adj.map(|j| AdjudicationDetail {
-                verdict: if j.upheld { "UPHELD".into() } else { "REJECTED".into() },
+                verdict: if j.upheld {
+                    "UPHELD".into()
+                } else {
+                    "REJECTED".into()
+                },
                 // The decider is read from the authority that recorded it,
                 // never re-derived from the presence of a citation: a
                 // verdict the citation gate took back still carries the
@@ -2755,6 +2756,8 @@ mod tests {
             rejected_findings: Vec::new(),
             coverage_gaps: Vec::new(),
             completion_reason: String::new(),
+            evidence: Default::default(),
+            discovery_artifacts: Vec::new(),
         }
     }
 

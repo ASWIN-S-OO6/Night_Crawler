@@ -5,21 +5,27 @@ pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     let s = s.trim();
     let digits: String = s
         .chars()
-        .map(|c| if c.is_ascii_digit() || c == '.' { c } else { ' ' })
+        .map(|c| {
+            if c.is_ascii_digit() || c == '.' {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let mut parts = digits.split_whitespace().flat_map(|p| p.split('.'));
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().unwrap_or(0);
-    let patch = parts
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .unwrap_or(0);
+    let patch = parts.next().unwrap_or("0").parse().unwrap_or(0);
     Some((major, minor, patch))
 }
 
 /// Is `ver` in [min, max]? (inclusive bounds, None = unbounded)
-pub fn version_in(ver: (u64, u64, u64), min: Option<(u64, u64, u64)>, max: Option<(u64, u64, u64)>) -> bool {
+pub fn version_in(
+    ver: (u64, u64, u64),
+    min: Option<(u64, u64, u64)>,
+    max: Option<(u64, u64, u64)>,
+) -> bool {
     if let Some(m) = min {
         if ver < m {
             return false;
@@ -158,17 +164,13 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
 /// are listed, and anything unknown falls back to the last two labels.
 const MULTI_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "sch.uk", "ltd.uk", "plc.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au", "id.au",
-    "co.nz", "net.nz", "org.nz", "govt.nz",
-    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-    "com.br", "net.br", "org.br", "gov.br",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
-    "com.tw", "net.tw", "org.tw", "gov.tw", "edu.tw",
-    "co.in", "net.in", "org.in", "gov.in", "ac.in", "edu.in",
-    "com.mx", "com.ar", "com.co", "com.pe", "com.tr", "com.ua", "com.pl",
-    "co.za", "org.za", "net.za", "gov.za",
-    "com.sg", "com.hk", "com.my", "com.vn", "com.ph", "com.sa", "com.eg",
-    "com.pk", "com.bd", "com.ng", "com.ke", "com.gh",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "id.au", "co.nz", "net.nz", "org.nz",
+    "govt.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.br", "net.br", "org.br", "gov.br",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "com.tw", "net.tw", "org.tw",
+    "gov.tw", "edu.tw", "co.in", "net.in", "org.in", "gov.in", "ac.in", "edu.in", "com.mx",
+    "com.ar", "com.co", "com.pe", "com.tr", "com.ua", "com.pl", "co.za", "org.za", "net.za",
+    "gov.za", "com.sg", "com.hk", "com.my", "com.vn", "com.ph", "com.sa", "com.eg", "com.pk",
+    "com.bd", "com.ng", "com.ke", "com.gh",
 ];
 
 /// Best-effort "registrable domain" (eTLD+1) for a hostname.
@@ -265,8 +267,16 @@ pub fn split_host_port(input: &str) -> (String, Option<u16>) {
 /// The comparison is label-aligned, so `example.com.evil.com` is **not**
 /// treated as a subdomain of `example.com`.
 pub fn host_in_scope(host: &str, root: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
-    let r = root.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    let r = root
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if h.is_empty() || r.is_empty() {
         return false;
     }

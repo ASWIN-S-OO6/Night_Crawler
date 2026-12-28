@@ -33,15 +33,16 @@
 pub mod access_control;
 pub mod discovery;
 pub mod enumeration;
+pub mod exploit;
 pub mod injection;
 pub mod sqli;
 pub mod xss;
 
 use crate::coverage::{risk_class, CoverageEntry, CoverageLedger, CoverageOutcome};
-use crate::egress::{EgressGovernor, EgressProfile, EgressPermit};
+use crate::egress::{EgressGovernor, EgressPermit, EgressProfile};
 use crate::modules::api_discovery::ApiEndpoint;
 use crate::scope::ScopePolicy;
-use crate::types::{HttpInfo, RedTeamResults, RedTeamTest};
+use crate::types::{HttpInfo, RedTeamResults, RedTeamTest, Severity};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -190,6 +191,11 @@ pub struct RedTeamContext {
     pub egress: Arc<EgressGovernor>,
     /// Per-(surface, risk class) probe accounting.
     pub probes: Mutex<HashMap<(String, String), ProbeStats>>,
+    /// Exclusive per-host mutation leases. Read-only probes can run in
+    /// parallel; two state-changing operations on one host cannot.
+    pub mutations: Arc<crate::mutation::MutationLeaseBook>,
+    /// Competing mutations refused by the lease book.
+    pub mutation_denials: Mutex<Vec<String>>,
     /// The risk class the currently-running suite covers.
     pub current_risk: Mutex<String>,
 }
@@ -213,9 +219,11 @@ impl RedTeamContext {
             .with_user_agent(opts.user_agent.clone());
 
         let client = reqwest::Client::builder()
-            .user_agent(opts.user_agent.clone().unwrap_or_else(|| {
-                "NightCrawler/RedTeam".to_string()
-            }))
+            .user_agent(
+                opts.user_agent
+                    .clone()
+                    .unwrap_or_else(|| "NightCrawler/RedTeam".to_string()),
+            )
             .danger_accept_invalid_certs(true)
             // Redirects are re-checked against the scope gate: an in-scope
             // host must not be able to bounce the scanner to a third party.
@@ -241,6 +249,8 @@ impl RedTeamContext {
             scope,
             egress: Arc::new(EgressGovernor::new(profile)),
             probes: Mutex::new(HashMap::new()),
+            mutations: crate::mutation::MutationLeaseBook::new(Duration::from_secs(120)),
+            mutation_denials: Mutex::new(Vec::new()),
             current_risk: Mutex::new(String::new()),
         })
     }
@@ -342,6 +352,41 @@ impl RedTeamContext {
         body: Option<(String, String)>,
         headers: &[(&str, &str)],
     ) -> Option<(reqwest::Response, EgressPermit)> {
+        let key = EgressGovernor::host_key(url);
+        // Mutation arbitration happens **before** budget accounting: a
+        // competing state-changing request was never admitted and must not
+        // consume the operator's request budget. The lease is dropped on
+        // every early return below, so an out-of-scope or failed request
+        // cannot hold the host forever.
+        let mutation_lease = if crate::mutation::classify_http(&method, body.is_some())
+            == crate::mutation::RequestClass::Mutating
+        {
+            let owner = {
+                let risk = self.current_risk();
+                if risk.is_empty() {
+                    "redteam".to_string()
+                } else {
+                    risk
+                }
+            };
+            match self
+                .mutations
+                .acquire(&key, &owner, "state-changing request")
+            {
+                Ok(lease) => Some(lease),
+                Err(conflict) => {
+                    let message = conflict.to_string();
+                    match self.mutation_denials.lock() {
+                        Ok(mut denials) => denials.push(message),
+                        Err(poison) => poison.into_inner().push(message),
+                    }
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+
         if !self.count_request() {
             return None;
         }
@@ -352,9 +397,11 @@ impl RedTeamContext {
             return None;
         }
 
-        let key = EgressGovernor::host_key(url);
         self.egress.wait(&key).await;
-        let permit = self.egress.acquire(&key).await?;
+        let mut permit = self.egress.acquire(&key).await?;
+        if let Some(lease) = mutation_lease {
+            permit.attach_mutation(lease);
+        }
 
         let mut req = self.client.request(method, url);
         for (name, value) in headers {
@@ -369,7 +416,8 @@ impl RedTeamContext {
         // permit — it is about to go on the wire. Count it as issued here,
         // at the last possible moment before the dial, so the reported
         // number can never include a request that was refused upstream.
-        self.dialed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.dialed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match req.send().await {
             Ok(resp) => Some((resp, permit)),
             Err(_) => None,
@@ -395,10 +443,7 @@ impl RedTeamContext {
         self.send(
             reqwest::Method::POST,
             url,
-            Some((
-                "application/x-www-form-urlencoded".to_string(),
-                body,
-            )),
+            Some(("application/x-www-form-urlencoded".to_string(), body)),
         )
         .await
     }
@@ -414,10 +459,7 @@ impl RedTeamContext {
             Ok(p) => p,
             Err(p) => p.into_inner(),
         };
-        probes
-            .entry((surface, risk))
-            .or_default()
-            .requests += 1;
+        probes.entry((surface, risk)).or_default().requests += 1;
     }
 
     /// Note that a finding was produced on a surface.
@@ -469,6 +511,14 @@ impl RedTeamContext {
             .collect()
     }
 
+    /// Competing mutations refused by the per-host lease book.
+    pub fn mutation_denials(&self) -> Vec<String> {
+        match self.mutation_denials.lock() {
+            Ok(denials) => denials.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        }
+    }
+
     /// The egress profile in force.
     pub fn egress_profile(&self) -> String {
         self.egress.profile_name().to_string()
@@ -485,10 +535,7 @@ pub fn surface_key(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(u) => {
             let host = u.host_str().unwrap_or("");
-            let port = u
-                .port()
-                .map(|p| format!(":{p}"))
-                .unwrap_or_default();
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
             let path = if u.path().is_empty() { "/" } else { u.path() };
             format!("{}://{}{}{}", u.scheme(), host, port, path)
         }
@@ -511,7 +558,6 @@ fn form_urlencode(s: &str) -> String {
     out
 }
 
-
 /// A parameterised URL discovered by the discovery module.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParamTarget {
@@ -533,6 +579,8 @@ pub enum Suite {
     AccessControl,
     Enumeration,
     Injection,
+    /// Exploitation: actually break into targets and extract data.
+    Exploit,
 }
 
 impl Suite {
@@ -545,6 +593,7 @@ impl Suite {
             "bac" | "access_control" | "idor" | "bola" => Some(Suite::AccessControl),
             "enum" | "enumeration" => Some(Suite::Enumeration),
             "injection" | "ssti" | "ssrf" => Some(Suite::Injection),
+            "exploit" | "exploitation" | "pwn" => Some(Suite::Exploit),
             _ => None,
         }
     }
@@ -558,6 +607,7 @@ impl Suite {
             Suite::AccessControl => "access_control",
             Suite::Enumeration => "enumeration",
             Suite::Injection => "injection",
+            Suite::Exploit => "exploit",
         }
     }
 
@@ -573,6 +623,7 @@ impl Suite {
             Suite::AccessControl,
             Suite::Enumeration,
             Suite::Injection,
+            Suite::Exploit,
         ]
     }
 
@@ -585,6 +636,7 @@ impl Suite {
             Suite::AccessControl => "access_control_testing",
             Suite::Enumeration => "enumeration",
             Suite::Injection => "injection_testing",
+            Suite::Exploit => "exploit_target",
         }
     }
 }
@@ -646,6 +698,15 @@ pub async fn run_suites(ctx: &RedTeamContext, suites: &[Suite]) -> RedTeamResult
                 out.access_control = run_one(ctx, Suite::AccessControl, &discovered).await;
                 out.enumeration = run_one(ctx, Suite::Enumeration, &discovered).await;
                 out.injection = run_one(ctx, Suite::Injection, &discovered).await;
+                // Exploitation runs against confirmed findings from the detection suites.
+                // It extracts real data from vulnerable targets.
+                let confirmed_findings: Vec<RedTeamTest> = out
+                    .all()
+                    .into_iter()
+                    .filter(|t| !t.is_hardening_note())
+                    .cloned()
+                    .collect();
+                out.exploit = run_exploit(ctx, &confirmed_findings).await;
             }
             Suite::Sqli => out.sqli = run_one(ctx, Suite::Sqli, &discovered).await,
             Suite::Xss => out.xss = run_one(ctx, Suite::Xss, &discovered).await,
@@ -656,6 +717,11 @@ pub async fn run_suites(ctx: &RedTeamContext, suites: &[Suite]) -> RedTeamResult
                 out.enumeration = run_one(ctx, Suite::Enumeration, &discovered).await
             }
             Suite::Injection => out.injection = run_one(ctx, Suite::Injection, &discovered).await,
+            Suite::Exploit => {
+                // Exploitation needs findings to exploit; run detection first, then exploit.
+                let detections = run_all_detections(ctx, &discovered).await;
+                out.exploit = run_exploit(ctx, &detections).await;
+            }
         }
     }
 
@@ -670,6 +736,7 @@ pub async fn run_suites(ctx: &RedTeamContext, suites: &[Suite]) -> RedTeamResult
     out.scope_denials = ctx.scope_denials();
     out.egress_profile = ctx.egress_profile();
     out.egress_hosts = ctx.egress_hosts();
+    out.mutation_denials = ctx.mutation_denials();
 
     // The reported figure is the number of requests that actually went on
     // the wire — not the number of requests that merely consumed budget.
@@ -694,6 +761,7 @@ async fn run_one(
         Suite::Enumeration => enumeration::run(ctx, discovered).await,
         Suite::Injection => injection::run(ctx, discovered).await,
         Suite::Full => Vec::new(),
+        Suite::Exploit => Vec::new(),
     };
     // Attribute the findings to the surfaces they were produced on.
     for t in &tests {
@@ -711,6 +779,7 @@ pub fn risk_class_for(suite: Suite) -> &'static str {
         Suite::Enumeration => risk_class::ENUMERATION,
         Suite::Injection => risk_class::INJECTION,
         Suite::Full => "full",
+        Suite::Exploit => "exploit",
     }
 }
 
@@ -751,11 +820,7 @@ fn candidate_surfaces(ctx: &RedTeamContext, discovered: &discovery::Discovered) 
 ///
 /// `None` means "applicable — the absence of a probe is a gap". `Some(reason)`
 /// means "not applicable — recorded with its reason so it is not a gap".
-fn applicability(
-    risk: &str,
-    surface: &str,
-    discovered: &discovery::Discovered,
-) -> Option<String> {
+fn applicability(risk: &str, surface: &str, discovered: &discovery::Discovered) -> Option<String> {
     match risk {
         risk_class::SQLI | risk_class::XSS | risk_class::INJECTION => {
             // Injection-style classes need an input the request carries.
@@ -900,6 +965,65 @@ fn build_coverage(
     }
 
     ledger.entries
+}
+
+/// Run every detection suite against the discovered surface, returning
+/// all confirmed findings (no hardening notes) for exploitation.
+pub async fn run_all_detections(
+    ctx: &RedTeamContext,
+    discovered: &discovery::Discovered,
+) -> Vec<RedTeamTest> {
+    let mut findings: Vec<RedTeamTest> = Vec::new();
+    findings.extend(sqli::run(ctx, discovered).await);
+    findings.extend(xss::run(ctx, discovered).await);
+    findings.extend(access_control::run(ctx, discovered).await);
+    findings.extend(enumeration::run(ctx, discovered).await);
+    findings.extend(injection::run(ctx, discovered).await);
+    findings
+}
+
+/// Run exploitation against confirmed findings, extracting real data.
+pub async fn run_exploit(
+    ctx: &RedTeamContext,
+    findings: &[RedTeamTest],
+) -> Vec<RedTeamTest> {
+    let Ok(results) = exploit::exploit_findings(ctx, findings).await else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<RedTeamTest> = Vec::new();
+    for result in results {
+        if !result.success {
+            continue;
+        }
+        for ev in &result.evidence {
+            out.push(RedTeamTest {
+                category: "exploit".to_string(),
+                technique: ev.technique.clone(),
+                target_url: ev.target.clone(),
+                parameter: None,
+                payload: format!("exploit:{}", ev.technique),
+                severity: ev.severity,
+                confidence: ev.confidence.clone(),
+                evidence: ev.extracted.clone(),
+                description: format!(
+                    "Exploited {} — {}",
+                    ev.technique, ev.extracted
+                ),
+                remediation: "Patch the underlying vulnerability and review access controls.".into(),
+                mitre: Some("T1190".into()),
+                cwe: Some("CWE-89".into()),
+                cvss: Some(match ev.severity {
+                    Severity::Critical => 9.8,
+                    Severity::High => 8.1,
+                    Severity::Medium => 5.3,
+                    Severity::Low => 3.1,
+                    Severity::Info => 1.0,
+                }),
+            });
+        }
+    }
+    out
 }
 
 /// Run a single red-team suite.

@@ -131,7 +131,10 @@ impl<'a> Ber<'a> {
 }
 
 fn oid_to_string(oid: &[u32]) -> String {
-    oid.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(".")
+    oid.iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn decode_oid(mut b: &[u8]) -> Result<Vec<u32>> {
@@ -179,10 +182,15 @@ fn decode_value(tag: u8, content: &[u8]) -> String {
             }
         }
         0x05 => "NULL".into(),
-        0x06 => decode_oid(content).map(|o| oid_to_string(&o)).unwrap_or_default(),
+        0x06 => decode_oid(content)
+            .map(|o| oid_to_string(&o))
+            .unwrap_or_default(),
         0x40 => {
             if content.len() == 4 {
-                format!("{}.{}.{}.{}", content[0], content[1], content[2], content[3])
+                format!(
+                    "{}.{}.{}.{}",
+                    content[0], content[1], content[2], content[3]
+                )
             } else {
                 hex_preview(content)
             }
@@ -209,14 +217,24 @@ fn read_unsigned(content: &[u8], label: &str) -> String {
 }
 
 fn hex_preview(b: &[u8]) -> String {
-    b.iter().take(32).map(|x| format!("{:02x}", x)).collect::<String>()
+    b.iter()
+        .take(32)
+        .map(|x| format!("{:02x}", x))
+        .collect::<String>()
 }
 
 // ---------------------------------------------------------------------------
 // SNMP messages
 // ---------------------------------------------------------------------------
 
-fn build_msg(version: i64, community: &str, pdu_tag: u8, reqid: u32, varbinds: &[(Vec<u32>, &[u8])], bulk: Option<(i64, i64)>) -> Vec<u8> {
+fn build_msg(
+    version: i64,
+    community: &str,
+    pdu_tag: u8,
+    reqid: u32,
+    varbinds: &[(Vec<u32>, &[u8])],
+    bulk: Option<(i64, i64)>,
+) -> Vec<u8> {
     // varbinds: (oid, encoded value TLV bytes)
     let mut vb_list = Vec::new();
     for (oid, val) in varbinds {
@@ -239,11 +257,7 @@ fn build_msg(version: i64, community: &str, pdu_tag: u8, reqid: u32, varbinds: &
     pdu_content.extend_from_slice(&vb_list);
     let pdu = tlv(pdu_tag, &pdu_content);
 
-    let msg_content = [
-        ber_int(version),
-        ber_str(community),
-        pdu,
-    ].concat();
+    let msg_content = [ber_int(version), ber_str(community), pdu].concat();
     tlv(0x30, &msg_content)
 }
 
@@ -338,18 +352,27 @@ impl SnmpClient {
 
     pub async fn get(&self, community: &str, oid: &[u32]) -> Result<SnmpResponse> {
         let reqid: u32 = rand::thread_rng().gen();
-        let msg = build_msg(1, community, 0xa0, reqid, &[(oid.to_vec(), &[0x05, 0x00])], None);
+        let msg = build_msg(
+            1,
+            community,
+            0xa0,
+            reqid,
+            &[(oid.to_vec(), &[0x05, 0x00])],
+            None,
+        );
         let resp = self.transceive(&msg).await?;
         parse_response(&resp)
     }
 
-    pub async fn getbulk(&self, community: &str, oids: &[Vec<u32>], max_rep: i64) -> Result<SnmpResponse> {
+    pub async fn getbulk(
+        &self,
+        community: &str,
+        oids: &[Vec<u32>],
+        max_rep: i64,
+    ) -> Result<SnmpResponse> {
         let reqid: u32 = rand::thread_rng().gen();
         const NULL_TLV: &[u8] = &[0x05, 0x00];
-        let vbs: Vec<(Vec<u32>, &[u8])> = oids
-            .iter()
-            .map(|o| (o.clone(), NULL_TLV))
-            .collect();
+        let vbs: Vec<(Vec<u32>, &[u8])> = oids.iter().map(|o| (o.clone(), NULL_TLV)).collect();
         let msg = build_msg(1, community, 0xa5, reqid, &vbs, Some((0, max_rep)));
         let resp = self.transceive(&msg).await?;
         parse_response(&resp)
@@ -357,7 +380,14 @@ impl SnmpClient {
 
     pub async fn getnext(&self, community: &str, oid: &[u32]) -> Result<SnmpResponse> {
         let reqid: u32 = rand::thread_rng().gen();
-        let msg = build_msg(1, community, 0xa1, reqid, &[(oid.to_vec(), &[0x05, 0x00])], None);
+        let msg = build_msg(
+            1,
+            community,
+            0xa1,
+            reqid,
+            &[(oid.to_vec(), &[0x05, 0x00])],
+            None,
+        );
         let resp = self.transceive(&msg).await?;
         parse_response(&resp)
     }
@@ -451,7 +481,10 @@ pub async fn snmp_enum(
     let syscontact = get_one(&client, &community, OID_SYSCONTACT).await;
     let uptime = get_one(&client, &community, OID_SYSUPTIME).await;
     let sysobjectid = get_one(&client, &community, OID_SYSOBJECTID).await;
-    let vendor_guess = sysobjectid.as_deref().and_then(vendor_from_oid).map(|s| s.to_string());
+    let vendor_guess = sysobjectid
+        .as_deref()
+        .and_then(vendor_from_oid)
+        .map(|s| s.to_string());
 
     // walk mib-2 with GETBULK
     let mut objects: Vec<(String, String)> = Vec::new();

@@ -409,8 +409,8 @@ pub async fn validate(
             // must not conflate them.
             if !ctx.budget_left() {
                 candidate.status = OriginStatus::NotProbed;
-                candidate.note = "the request budget was exhausted before this candidate was tested"
-                    .into();
+                candidate.note =
+                    "the request budget was exhausted before this candidate was tested".into();
                 break;
             }
             candidate.status = OriginStatus::Unreachable;
@@ -441,9 +441,7 @@ pub async fn validate(
             candidate.status = OriginStatus::EdgeFronted;
             candidate.note = format!(
                 "{} answered with the edge's headers ({} {}) — the edge fronts this name too",
-                candidate.host,
-                status,
-                server
+                candidate.host, status, server
             );
         } else {
             candidate.status = OriginStatus::Unfiltered;
@@ -451,12 +449,7 @@ pub async fn validate(
                 "{} answered ({}) without the edge's headers — the edge does not front this name",
                 candidate.host, status
             );
-            candidate.evidence = format!(
-                "GET {}\nHTTP {}\n{}",
-                url,
-                status,
-                headers.trim()
-            );
+            candidate.evidence = format!("GET {}\nHTTP {}\n{}", url, status, headers.trim());
         }
     }
 
@@ -572,7 +565,11 @@ mod tests {
     fn a_name_that_resolves_to_the_edge_is_not_a_candidate() {
         let d = dns(vec![rec("A", "example.com", "203.0.113.10")]);
         let c = collect_candidates(&inputs(&d, &[], &BTreeMap::new(), &edge_addrs()));
-        assert!(c.is_empty(), "the edge's own address is not an origin: {:?}", c);
+        assert!(
+            c.is_empty(),
+            "the edge's own address is not an origin: {:?}",
+            c
+        );
     }
 
     #[test]
@@ -591,7 +588,11 @@ mod tests {
     fn a_name_outside_the_registrable_domain_is_never_a_candidate() {
         let d = dns(vec![rec("A", "elsewhere.net", "198.51.100.9")]);
         let c = collect_candidates(&inputs(&d, &[], &BTreeMap::new(), &edge_addrs()));
-        assert!(c.is_empty(), "a foreign domain is not the target's origin: {:?}", c);
+        assert!(
+            c.is_empty(),
+            "a foreign domain is not the target's origin: {:?}",
+            c
+        );
     }
 
     #[test]
@@ -603,7 +604,8 @@ mod tests {
         ]);
         let c = collect_candidates(&inputs(&d, &[], &BTreeMap::new(), &edge_addrs()));
         assert!(
-            c.iter().any(|x| x.host == "mail.example.com" && x.source == "mail exchanger"),
+            c.iter()
+                .any(|x| x.host == "mail.example.com" && x.source == "mail exchanger"),
             "the mail exchanger must be a candidate: {:?}",
             c
         );
@@ -613,7 +615,10 @@ mod tests {
     fn a_certificate_name_that_resolves_elsewhere_is_a_candidate() {
         let d = dns(vec![rec("A", "example.com", "203.0.113.10")]);
         let mut cert = BTreeMap::new();
-        cert.insert("alt.example.com".to_string(), vec!["198.51.100.11".to_string()]);
+        cert.insert(
+            "alt.example.com".to_string(),
+            vec!["198.51.100.11".to_string()],
+        );
         let c = collect_candidates(&inputs(&d, &[], &cert, &edge_addrs()));
         assert!(
             c.iter().any(|x| x.host == "alt.example.com"),
@@ -656,7 +661,10 @@ mod tests {
             1,
         );
         assert!(report.found_unfiltered_route());
-        assert_eq!(report.unfiltered_hosts, vec!["direct.example.com".to_string()]);
+        assert_eq!(
+            report.unfiltered_hosts,
+            vec!["direct.example.com".to_string()]
+        );
     }
 
     #[test]

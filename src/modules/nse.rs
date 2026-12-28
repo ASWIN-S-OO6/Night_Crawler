@@ -385,9 +385,10 @@ impl NseRunResults {
                     )),
                     exploit_available: None,
                     exploit_sources: Vec::new(),
-                    remediation_priority: Some(crate::types::remediation_priority(
-                        &nse_severity(&script.id, &script.output),
-                    )),
+                    remediation_priority: Some(crate::types::remediation_priority(&nse_severity(
+                        &script.id,
+                        &script.output,
+                    ))),
                     next_steps: vec![
                         "Confirm the finding independently before remediation: reproduce the \
                          check and verify the vulnerable behaviour, then apply the vendor's \
@@ -824,7 +825,10 @@ pub fn parse_script_help(text: &str) -> Vec<ScriptInfo> {
 pub fn script_allowed(info: &ScriptInfo) -> Result<(), String> {
     for c in &info.categories {
         if DENIED_CATEGORIES.contains(&c.as_str()) {
-            return Err(format!("category `{}` is denied by the engine's safety policy", c));
+            return Err(format!(
+                "category `{}` is denied by the engine's safety policy",
+                c
+            ));
         }
     }
     let lower = info.name.to_ascii_lowercase();
@@ -844,10 +848,7 @@ pub fn script_allowed(info: &ScriptInfo) -> Result<(), String> {
 /// The returned tuple is `(selected, denied)`. The denied list is kept
 /// because it is evidence: the operator can see that the family
 /// contained `smb-vuln-ms17-010` and the engine refused to run it.
-pub fn select_scripts(
-    inventory: &[ScriptInfo],
-    budget: &NseBudget,
-) -> (Vec<String>, Vec<String>) {
+pub fn select_scripts(inventory: &[ScriptInfo], budget: &NseBudget) -> (Vec<String>, Vec<String>) {
     let mut selected = Vec::new();
     let mut denied = Vec::new();
     for info in inventory {
@@ -909,9 +910,8 @@ pub async fn run_nse(req: &NseRequest) -> NseRun {
     };
 
     let Some(nmap) = nmap_path() else {
-        run.notes.push(
-            "nmap is not installed, so the NSE script family could not be run".to_string(),
-        );
+        run.notes
+            .push("nmap is not installed, so the NSE script family could not be run".to_string());
         run.duration_secs = started.elapsed().as_secs();
         return run;
     };
@@ -919,8 +919,11 @@ pub async fn run_nse(req: &NseRequest) -> NseRun {
     let inventory = match script_inventory(req.category.expr()).await {
         Ok(i) => i,
         Err(e) => {
-            run.notes
-                .push(format!("could not enumerate the `{}` script family: {}", req.category.as_str(), e));
+            run.notes.push(format!(
+                "could not enumerate the `{}` script family: {}",
+                req.category.as_str(),
+                e
+            ));
             run.duration_secs = started.elapsed().as_secs();
             return run;
         }
@@ -995,8 +998,7 @@ pub async fn run_nse(req: &NseRequest) -> NseRun {
     let output = match outcome {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
-            run.notes
-                .push(format!("failed to run nmap: {}", e));
+            run.notes.push(format!("failed to run nmap: {}", e));
             run.duration_secs = started.elapsed().as_secs();
             return run;
         }
@@ -1107,12 +1109,11 @@ pub async fn run_nse(req: &NseRequest) -> NseRun {
                     // The script *ran* and had nothing to report. That is
                     // the evidence a `no_issue_found` outcome needs — it is
                     // materially different from the script never running.
-                    run.observations.push(format!(
-                        "{}: the check ran and reported nothing",
-                        s.id
-                    ));
+                    run.observations
+                        .push(format!("{}: the check ran and reported nothing", s.id));
                 } else {
-                    run.observations.push(format!("{}: {}", s.id, truncate(&s.output, 240)));
+                    run.observations
+                        .push(format!("{}: {}", s.id, truncate(&s.output, 240)));
                 }
             }
             NseVerdict::Vulnerable { .. } => {}
@@ -1434,8 +1435,12 @@ https://nmap.org/nsedoc/scripts/smb-vuln-ms08-067.html
         // family found it. Rating it Medium because the family is
         // `http-vuln` under-rates the finding and lets it slip below
         // the §9 stop threshold.
-        let rce = "VULNERABLE:\n  Remote Code Execution in HTTP.sys (MS15-034)\n    State: VULNERABLE";
-        assert_eq!(nse_severity("http-vuln-cve2015-1635", rce), Severity::Critical);
+        let rce =
+            "VULNERABLE:\n  Remote Code Execution in HTTP.sys (MS15-034)\n    State: VULNERABLE";
+        assert_eq!(
+            nse_severity("http-vuln-cve2015-1635", rce),
+            Severity::Critical
+        );
 
         let sqli = "VULNERABLE:\n  SQL Injection in the login form\n    State: VULNERABLE";
         assert_eq!(nse_severity("http-vuln-cve2011-3192", sqli), Severity::High);
@@ -1508,7 +1513,10 @@ https://nmap.org/nsedoc/scripts/smb-vuln-ms08-067.html
     fn vulnerable_output_is_confirmed_and_negative_output_is_not() {
         assert!(matches!(
             classify_nse_output("http-vuln-x", "State: VULNERABLE"),
-            NseVerdict::Vulnerable { confidence: "CONFIRMED", .. }
+            NseVerdict::Vulnerable {
+                confidence: "CONFIRMED",
+                ..
+            }
         ));
         assert_eq!(
             classify_nse_output("http-vuln-x", "Host is not vulnerable"),
@@ -1523,8 +1531,14 @@ https://nmap.org/nsedoc/scripts/smb-vuln-ms08-067.html
     #[test]
     fn a_cve_named_without_an_explicit_state_stays_likely() {
         assert!(matches!(
-            classify_nse_output("http-vuln-cve2017-5638", "CVE-2017-5638 may affect this host"),
-            NseVerdict::Vulnerable { confidence: "LIKELY", .. }
+            classify_nse_output(
+                "http-vuln-cve2017-5638",
+                "CVE-2017-5638 may affect this host"
+            ),
+            NseVerdict::Vulnerable {
+                confidence: "LIKELY",
+                ..
+            }
         ));
     }
 
@@ -1541,7 +1555,10 @@ https://nmap.org/nsedoc/scripts/smb-vuln-ms08-067.html
     fn the_mode_vocabulary_resolves() {
         assert_eq!(NseCategory::from_mode("http"), Some(NseCategory::HttpVuln));
         assert_eq!(NseCategory::from_mode("smb"), Some(NseCategory::SmbVuln));
-        assert_eq!(NseCategory::from_mode("ldap"), Some(NseCategory::LdapRootDse));
+        assert_eq!(
+            NseCategory::from_mode("ldap"),
+            Some(NseCategory::LdapRootDse)
+        );
         assert_eq!(NseCategory::from_mode("nonsense"), None);
     }
 
@@ -1571,7 +1588,11 @@ https://nmap.org/nsedoc/scripts/smb-vuln-ms08-067.html
           errormsg="Error #487: Your port specifications are illegal."/>
         <hosts up="0" down="0" total="0"/></runstats></nmaprun>"#;
         let err = nmap_run_error(xml).expect("the error must be surfaced");
-        assert!(err.contains("port specifications are illegal"), "got: {}", err);
+        assert!(
+            err.contains("port specifications are illegal"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]

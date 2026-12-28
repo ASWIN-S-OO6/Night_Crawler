@@ -15,8 +15,26 @@
 //! authorises "the target, its subdomains and its own registrable domain", and
 //! nothing finer-grained is meaningful for a scanner that probes paths.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, Mutex};
+
+/// Why an authorised root is present. A discovered host is not a grant: only
+/// the operator's target and an operator-approved pivot can widen egress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeGrantBasis {
+    Target,
+    OperatorPivot,
+    OperatorAdditional,
+}
+
+/// One operator-authorised egress root and why it exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopeGrant {
+    pub host: String,
+    pub basis: ScopeGrantBasis,
+}
 
 /// Why a URL was refused by the scope gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +78,8 @@ pub struct ScopePolicy {
     pub target_kind: String,
     /// Authorised hosts: registrable domain(s) and/or IP literal(s).
     pub roots: Vec<String>,
+    /// Why those roots are authorised. Discovery never adds to this list.
+    grants: Vec<ScopeGrant>,
     /// When false, hosts that are *not* the target's own registrable domain
     /// are refused even when they were discovered during recon.
     pub allow_pivot: bool,
@@ -104,6 +124,13 @@ impl ScopePolicy {
         Self {
             target_input: input.to_string(),
             target_kind: input_kind.to_string(),
+            grants: roots
+                .iter()
+                .map(|host| ScopeGrant {
+                    host: host.clone(),
+                    basis: ScopeGrantBasis::Target,
+                })
+                .collect(),
             roots,
             allow_pivot,
             denials: Arc::new(Mutex::new(Vec::new())),
@@ -123,17 +150,18 @@ impl ScopePolicy {
         let mut p = Self::for_target(&target.input, &target.input_kind, allow_pivot);
         if allow_pivot {
             if let Some(h) = &target.hostname {
-                p.allow_host(h);
+                p.approve_host_pivot(h);
             }
             if let Some(d) = &target.inferred_domain {
-                p.allow_host(d);
+                p.approve_host_pivot(d);
             }
         }
         p
     }
 
-    /// Add an explicitly authorised host (e.g. the hostname of an IP target).
-    pub fn allow_host(&mut self, host: &str) {
+    /// Add a host approved by the operator's pivot decision. This is the
+    /// only path that may widen the initial target's egress.
+    fn approve_host_pivot(&mut self, host: &str) {
         let h = host
             .trim()
             .trim_start_matches("*.")
@@ -142,19 +170,56 @@ impl ScopePolicy {
         if h.is_empty() {
             return;
         }
-        // A hostname added for an IP target is authorised as itself and its
-        // own subdomains only if it is a domain; never widen to a foreign
-        // registrable domain silently.
         let reg = crate::util::registrable_domain(&h);
         let candidate = if h == reg { reg } else { h.clone() };
         if !self.roots.contains(&candidate) {
-            self.roots.push(candidate);
+            self.roots.push(candidate.clone());
+            self.grants.push(ScopeGrant {
+                host: candidate,
+                basis: ScopeGrantBasis::OperatorPivot,
+            });
         }
+    }
+
+    /// Explicitly add a host on an operator's instruction. Agent-observed
+    /// hosts must go through `request_discovered_host`, which never calls
+    /// this method and therefore cannot mint an egress grant.
+    #[allow(dead_code)]
+    pub fn approve_host_by_operator(&mut self, host: &str) {
+        let before = self.roots.len();
+        self.approve_host_pivot(host);
+        if self.roots.len() > before {
+            if let Some(grant) = self.grants.last_mut() {
+                grant.basis = ScopeGrantBasis::OperatorAdditional;
+            }
+        }
+    }
+
+    /// Check a host discovered during recon. Discovery is evidence, not
+    /// authorisation: an unapproved host is refused and no root is added.
+    pub fn request_discovered_host(&self, host: &str) -> Result<(), ScopeViolation> {
+        if self.allows_host(host) {
+            return Ok(());
+        }
+        let v = ScopeViolation::OutOfScopeUrl {
+            url: host.to_string(),
+            reason: format!(
+                "host '{}' was discovered during recon but has no operator-approved egress grant",
+                host
+            ),
+        };
+        self.record_denial(v.to_string());
+        Err(v)
     }
 
     /// The authorised roots, for the report.
     pub fn roots(&self) -> &[String] {
         &self.roots
+    }
+
+    /// Why every authorised root exists.
+    pub fn grants(&self) -> &[ScopeGrant] {
+        &self.grants
     }
 
     /// Denials recorded so far.
@@ -364,5 +429,53 @@ mod tests {
         let s = ScopePolicy::for_target("example.com", "domain", false);
         let e = s.check_url("not a url").unwrap_err();
         assert!(matches!(e, ScopeViolation::UnparsableUrl { .. }));
+    }
+}
+
+#[cfg(test)]
+mod operator_grant_tests {
+    use super::*;
+
+    #[test]
+    fn discovery_cannot_widen_egress() {
+        let mut policy = ScopePolicy::for_target("192.0.2.10", "ip", false);
+        let before = policy.roots().to_vec();
+        let error = policy
+            .request_discovered_host("attacker.example")
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("no operator-approved egress grant"));
+        assert_eq!(policy.roots(), &before);
+        assert_eq!(policy.grants().len(), 1);
+        assert_eq!(policy.grants()[0].basis, ScopeGrantBasis::Target);
+    }
+
+    #[test]
+    fn an_operator_pivot_is_recorded_as_an_operator_grant() {
+        let target = crate::types::TargetInfo {
+            input_kind: "ip".into(),
+            input: "192.0.2.10".into(),
+            ip: Some("192.0.2.10".parse().unwrap()),
+            hostname: Some("host.example".into()),
+            reverse_dns: None,
+            inferred_domain: None,
+            alive: true,
+            liveness_method: "tcp".into(),
+            rtt_ms: None,
+            ptr_domains: vec![],
+            cert_domains: vec![],
+            ttl_guess_os: None,
+            ttl_value: None,
+            traceroute: vec![],
+            geo: None,
+            open_ports: vec![],
+            mac_address: None,
+        };
+        let policy = ScopePolicy::for_target_info(&target, true);
+        assert!(policy.allows_host("host.example"));
+        assert!(policy.grants().iter().any(|grant| {
+            grant.host == "host.example" && grant.basis == ScopeGrantBasis::OperatorPivot
+        }));
     }
 }

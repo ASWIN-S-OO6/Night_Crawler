@@ -53,7 +53,9 @@ async fn unauthenticated_access(ctx: &RedTeamContext, discovered: &Discovered) -
             continue;
         }
         seen.push(oe.template.clone());
-        let Some(resp) = super::sqli::request(ctx, &oe.sample).await else { continue };
+        let Some(resp) = super::sqli::request(ctx, &oe.sample).await else {
+            continue;
+        };
 
         if resp.status == 200 && looks_like_object_payload(&resp.body) {
             findings.push(RedTeamTest {
@@ -141,7 +143,9 @@ async fn idor_substitution(ctx: &RedTeamContext, discovered: &Discovered) -> Vec
         }
         seen.push(oe.template.clone());
 
-        let Some(base) = super::sqli::request(ctx, &oe.sample).await else { continue };
+        let Some(base) = super::sqli::request(ctx, &oe.sample).await else {
+            continue;
+        };
         if base.status != 200 {
             continue;
         }
@@ -161,7 +165,9 @@ async fn idor_substitution(ctx: &RedTeamContext, discovered: &Discovered) -> Vec
             if probe_url == oe.sample {
                 continue;
             }
-            let Some(resp) = super::sqli::request(ctx, &probe_url).await else { continue };
+            let Some(resp) = super::sqli::request(ctx, &probe_url).await else {
+                continue;
+            };
 
             // A different object must be returned to the same (unauthenticated
             // or low-privilege) caller. The identifier each side echoes is
@@ -300,7 +306,9 @@ async fn method_authorisation(ctx: &RedTeamContext, discovered: &Discovered) -> 
         // Verify with a request against a deliberately unused identifier so
         // no real object can be modified or deleted.
         let probe_url = with_unused_id(url);
-        let Some(resp2) = super::sqli::request(ctx, &probe_url).await else { continue };
+        let Some(resp2) = super::sqli::request(ctx, &probe_url).await else {
+            continue;
+        };
 
         if resp2.status < 300 || resp2.status == 304 || resp2.status == 405 {
             // Authorised refusal (401/403) or method not allowed.
@@ -388,9 +396,18 @@ async fn path_bypass(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
         .chain(discovered.targets.iter().map(|t| &t.url))
         .filter(|u| {
             let l = u.to_ascii_lowercase();
-            ["admin", "manage", "internal", "private", "restricted", "debug", "config", "console"]
-                .iter()
-                .any(|m| l.contains(m))
+            [
+                "admin",
+                "manage",
+                "internal",
+                "private",
+                "restricted",
+                "debug",
+                "config",
+                "console",
+            ]
+            .iter()
+            .any(|m| l.contains(m))
         })
         .take(12)
         .cloned()
@@ -400,7 +417,9 @@ async fn path_bypass(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
         if !ctx.budget_left() {
             break;
         }
-        let Some(base) = super::sqli::request(ctx, &url).await else { continue };
+        let Some(base) = super::sqli::request(ctx, &url).await else {
+            continue;
+        };
         if base.status != 403 && base.status != 401 {
             continue; // not a protected path (or already reachable)
         }
@@ -409,7 +428,9 @@ async fn path_bypass(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
             if !ctx.budget_left() {
                 break;
             }
-            let Some(resp) = super::sqli::request(ctx, &variant).await else { continue };
+            let Some(resp) = super::sqli::request(ctx, &variant).await else {
+                continue;
+            };
             if resp.status == 200 || (resp.status < 300 && resp.status != base.status) {
                 findings.push(RedTeamTest {
                     category: redteam_cat::ACCESS_CONTROL.to_string(),
@@ -502,12 +523,7 @@ async fn cors_checks(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTe
         // dial out-of-scope hosts and escape the egress governor, which is
         // exactly the bypass the doctrine forbids.
         let Some((resp, _permit)) = ctx
-            .send_with_headers(
-                reqwest::Method::GET,
-                &url,
-                None,
-                &[("Origin", evil)],
-            )
+            .send_with_headers(reqwest::Method::GET, &url, None, &[("Origin", evil)])
             .await
         else {
             continue;
@@ -648,7 +664,9 @@ mod tests {
     #[test]
     fn object_payload_detection() {
         assert!(looks_like_object_payload(r#"{"id":1,"email":"a@b.c"}"#));
-        assert!(!looks_like_object_payload("<html><body>Not found</body></html>"));
+        assert!(!looks_like_object_payload(
+            "<html><body>Not found</body></html>"
+        ));
     }
 
     #[test]

@@ -19,7 +19,8 @@ pub async fn enumerate(
 
     // Wildcard detection — so brute hits can be filtered
     let probe = format!("wildcard-nc-{}", rand::thread_rng().gen::<u32>());
-    for ip in crate::modules::dnsrecon::resolve_a(resolver, &format!("{}.{}", probe, domain)).await {
+    for ip in crate::modules::dnsrecon::resolve_a(resolver, &format!("{}.{}", probe, domain)).await
+    {
         wildcard_ips.push(ip.to_string());
     }
 
@@ -43,14 +44,13 @@ pub async fn enumerate(
     }
 
     // 2. Dictionary brute force
-    let words: Vec<String> = wordlist
-        .unwrap_or_else(|| {
-            DEFAULT_SUBS
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        });
+    let words: Vec<String> = wordlist.unwrap_or_else(|| {
+        DEFAULT_SUBS
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    });
 
     let results = stream::iter(words.into_iter().map(|w| {
         let fqdn = format!("{}.{}", w, domain);
@@ -71,9 +71,7 @@ pub async fn enumerate(
         // filter wildcard-only hits
         let ip_strs: Vec<String> = ips.iter().map(|i| i.to_string()).collect::<Vec<_>>();
         if !wildcard_ips.is_empty()
-            && ip_strs
-                .iter()
-                .all(|ip| wildcard_ips.contains(ip))
+            && ip_strs.iter().all(|ip| wildcard_ips.contains(ip))
             && found.iter().all(|f| f.name != fqdn)
         {
             // everything matched the wildcard probe: skip unless CT already validated it
@@ -111,14 +109,20 @@ pub async fn ct_lookup(domain: &str) -> Result<Vec<String>> {
     for e in arr {
         if let Some(nv) = e.get("name_value").and_then(|v| v.as_str()) {
             for n in nv.split_whitespace() {
-                let n = n.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase();
+                let n = n
+                    .trim_start_matches("*.")
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if n.ends_with(&domain) && n.len() > domain.len() {
                     names.push(n);
                 }
             }
         }
         if let Some(cn) = e.get("common_name").and_then(|v| v.as_str()) {
-            let cn = cn.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase();
+            let cn = cn
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
             if cn.ends_with(&domain) && cn.len() > domain.len() {
                 names.push(cn);
             }

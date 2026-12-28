@@ -249,11 +249,13 @@ impl EgressGovernor {
                 Err(p) => p.into_inner(),
             };
             let now = Instant::now();
-            let st = hosts.entry(host_key.to_string()).or_insert_with(|| HostState {
-                tokens: self.profile.burst as f64,
-                last_refill: Some(now),
-                ..Default::default()
-            });
+            let st = hosts
+                .entry(host_key.to_string())
+                .or_insert_with(|| HostState {
+                    tokens: self.profile.burst as f64,
+                    last_refill: Some(now),
+                    ..Default::default()
+                });
 
             // Accounting happens for **every** profile, including `off`.
             // The `off` profile means "do not rate-limit this traffic", not
@@ -341,6 +343,7 @@ impl EgressGovernor {
             governor: Arc::clone(self),
             host: host_key.to_string(),
             counted: self.profile.max_per_host > 0,
+            mutation: None,
             _global: global,
         })
     }
@@ -392,7 +395,19 @@ pub struct EgressPermit {
     governor: Arc<EgressGovernor>,
     host: String,
     counted: bool,
+    /// The mutation lease, when this request is state-changing. Dropping the
+    /// permit releases it along with the concurrency slots, including when
+    /// the request fails or the response is only partially read.
+    mutation: Option<crate::mutation::MutationLease>,
     _global: OwnedSemaphorePermit,
+}
+
+impl EgressPermit {
+    /// Attach the exclusive mutation lease for this request. It is released
+    /// only when the response's full lifetime ends, not before.
+    pub fn attach_mutation(&mut self, lease: crate::mutation::MutationLease) {
+        self.mutation = Some(lease);
+    }
 }
 
 impl Drop for EgressPermit {

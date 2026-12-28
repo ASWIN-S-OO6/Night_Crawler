@@ -55,10 +55,7 @@ pub async fn ldap_enum(ip: IpAddr, port: u16) -> Result<LdapResults> {
         "vendorVersion",
         "isGlobalCatalogReady",
     ];
-    if let Ok(sr) = ldap
-        .search("", Scope::Base, "(objectClass=*)", attrs)
-        .await
-    {
+    if let Ok(sr) = ldap.search("", Scope::Base, "(objectClass=*)", attrs).await {
         for e in sr.0 {
             let se = SearchEntry::construct(e);
             let mut keys: Vec<&String> = se.attrs.keys().collect();
@@ -78,7 +75,11 @@ pub async fn ldap_enum(ip: IpAddr, port: u16) -> Result<LdapResults> {
         .root_dse
         .iter()
         .find(|(k, _)| k == "defaultNamingContext")
-        .or_else(|| res.root_dse.iter().find(|(k, _)| k == "rootDomainNamingContext"))
+        .or_else(|| {
+            res.root_dse
+                .iter()
+                .find(|(k, _)| k == "rootDomainNamingContext")
+        })
         .or_else(|| res.root_dse.iter().find(|(k, _)| k == "namingContexts"))
         .map(|(_, v)| v.clone());
     res.naming_context = nc.clone();
@@ -109,7 +110,12 @@ pub async fn ldap_enum(ip: IpAddr, port: u16) -> Result<LdapResults> {
         if res.users.is_empty() {
             // OpenLDAP-style
             if let Ok(sr) = ldap
-                .search(&base, Scope::Subtree, "(objectClass=posixAccount)", vec!["uid", "cn"])
+                .search(
+                    &base,
+                    Scope::Subtree,
+                    "(objectClass=posixAccount)",
+                    vec!["uid", "cn"],
+                )
                 .await
             {
                 for e in sr.0 {
@@ -124,7 +130,12 @@ pub async fn ldap_enum(ip: IpAddr, port: u16) -> Result<LdapResults> {
         // Groups
         let mut group_done = false;
         if let Ok(sr) = ldap
-            .search(&base, Scope::Subtree, "(objectClass=group)", vec!["name", "sAMAccountName", "cn"])
+            .search(
+                &base,
+                Scope::Subtree,
+                "(objectClass=group)",
+                vec!["name", "sAMAccountName", "cn"],
+            )
             .await
         {
             for e in sr.0 {
@@ -143,7 +154,12 @@ pub async fn ldap_enum(ip: IpAddr, port: u16) -> Result<LdapResults> {
         }
         if !group_done {
             if let Ok(sr) = ldap
-                .search(&base, Scope::Subtree, "(objectClass=posixGroup)", vec!["cn"])
+                .search(
+                    &base,
+                    Scope::Subtree,
+                    "(objectClass=posixGroup)",
+                    vec!["cn"],
+                )
                 .await
             {
                 for e in sr.0 {
@@ -157,13 +173,21 @@ pub async fn ldap_enum(ip: IpAddr, port: u16) -> Result<LdapResults> {
 
         // Computers (AD)
         if let Ok(sr) = ldap
-            .search(&base, Scope::Subtree, "(objectClass=computer)", vec!["cn", "operatingSystem"])
+            .search(
+                &base,
+                Scope::Subtree,
+                "(objectClass=computer)",
+                vec!["cn", "operatingSystem"],
+            )
             .await
         {
             for e in sr.0 {
                 let se = SearchEntry::construct(e);
                 let cn = se.attrs.get("cn").and_then(|v| v.first().cloned());
-                let os = se.attrs.get("operatingSystem").and_then(|v| v.first().cloned());
+                let os = se
+                    .attrs
+                    .get("operatingSystem")
+                    .and_then(|v| v.first().cloned());
                 if let Some(cn) = cn {
                     res.computers.push(match os {
                         Some(os) => format!("{} ({})", cn, os),

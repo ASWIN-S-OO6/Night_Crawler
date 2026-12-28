@@ -492,7 +492,10 @@ pub mod ace_type {
     pub fn is_allow(t: u8) -> bool {
         matches!(
             t,
-            ACCESS_ALLOWED | ACCESS_ALLOWED_OBJECT | ACCESS_ALLOWED_CALLBACK | ACCESS_ALLOWED_CALLBACK_OBJECT
+            ACCESS_ALLOWED
+                | ACCESS_ALLOWED_OBJECT
+                | ACCESS_ALLOWED_CALLBACK
+                | ACCESS_ALLOWED_CALLBACK_OBJECT
         )
     }
 }
@@ -579,11 +582,19 @@ pub enum AdSecError {
 impl fmt::Display for AdSecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AdSecError::TooShort => write!(f, "security descriptor shorter than its 20-byte header"),
-            AdSecError::BadRevision(r) => write!(f, "unexpected security descriptor revision {}", r),
+            AdSecError::TooShort => {
+                write!(f, "security descriptor shorter than its 20-byte header")
+            }
+            AdSecError::BadRevision(r) => {
+                write!(f, "unexpected security descriptor revision {}", r)
+            }
             AdSecError::NotSelfRelative => write!(f, "security descriptor is not self-relative"),
             AdSecError::OffsetOutOfRange(o) => {
-                write!(f, "security descriptor offset {} points outside the buffer", o)
+                write!(
+                    f,
+                    "security descriptor offset {} points outside the buffer",
+                    o
+                )
             }
             AdSecError::BadAcl => write!(f, "malformed access-control list"),
         }
@@ -723,7 +734,8 @@ fn parse_ace(bytes: &[u8]) -> Option<Ace> {
         if off + 4 > bytes.len() {
             return None;
         }
-        let flags = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        let flags =
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         off += 4;
         // ACE_OBJECT_TYPE_PRESENT = 0x1, ACE_INHERITED_OBJECT_TYPE_PRESENT = 0x2
         if flags & 0x1 != 0 {
@@ -1110,9 +1122,7 @@ mod tests {
         let mut sd = Vec::new();
         sd.push(1u8); // Revision
         sd.push(0u8); // Sbz1
-        sd.extend_from_slice(
-            &(control::SELF_RELATIVE | control::DACL_PRESENT).to_le_bytes(),
-        );
+        sd.extend_from_slice(&(control::SELF_RELATIVE | control::DACL_PRESENT).to_le_bytes());
         sd.extend_from_slice(&0u32.to_le_bytes()); // owner offset, patched below
         sd.extend_from_slice(&0u32.to_le_bytes()); // group offset
         sd.extend_from_slice(&0u32.to_le_bytes()); // sacl offset
@@ -1178,7 +1188,10 @@ mod tests {
         assert_eq!(acl.aces.len(), 1);
         assert_eq!(acl.declared_ace_count, 1);
         assert_eq!(acl.aces[0].mask, mask::GENERIC_ALL);
-        assert_eq!(acl.aces[0].sid.as_ref().expect("sid").to_string(), "S-1-5-21-1-2-3-1000");
+        assert_eq!(
+            acl.aces[0].sid.as_ref().expect("sid").to_string(),
+            "S-1-5-21-1-2-3-1000"
+        );
         let danger = dangerous_aces(&sd);
         assert_eq!(danger.len(), 1);
         assert_eq!(danger[0].right, DangerousRight::GenericAll);
@@ -1228,7 +1241,11 @@ mod tests {
     #[test]
     fn all_extended_rights_guid_is_recognised_by_name() {
         let sid = sid_bytes(1, 5, &[21, 1, 2, 3, 1000]);
-        let ace = allow_object_ace(mask::READ_CONTROL, extended_rights::ALL_EXTENDED_RIGHTS, &sid);
+        let ace = allow_object_ace(
+            mask::READ_CONTROL,
+            extended_rights::ALL_EXTENDED_RIGHTS,
+            &sid,
+        );
         let sd = parse_security_descriptor(&build_sd(&[ace], None)).expect("sd");
         let danger = dangerous_aces(&sd);
         assert_eq!(danger.len(), 1);
@@ -1359,10 +1376,7 @@ mod tests {
     fn owner_is_read_from_the_relative_descriptor() {
         let owner = sid_bytes(1, 5, &[21, 1, 2, 3, 1000]);
         let sd = parse_security_descriptor(&build_sd(&[], Some(&owner))).expect("sd");
-        assert_eq!(
-            sd.owner.expect("owner").to_string(),
-            "S-1-5-21-1-2-3-1000"
-        );
+        assert_eq!(sd.owner.expect("owner").to_string(), "S-1-5-21-1-2-3-1000");
     }
 
     #[test]

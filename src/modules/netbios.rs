@@ -141,12 +141,21 @@ fn parse_nbstat(buf: &[u8]) -> Result<NbnsResults> {
         let mac = if off + 6 <= rdata.len() {
             format!(
                 "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                rdata[off], rdata[off + 1], rdata[off + 2], rdata[off + 3], rdata[off + 4], rdata[off + 5]
+                rdata[off],
+                rdata[off + 1],
+                rdata[off + 2],
+                rdata[off + 3],
+                rdata[off + 4],
+                rdata[off + 5]
             )
         } else {
             "unknown".into()
         };
-        return Ok(NbnsResults { names, mac_address: mac, group });
+        return Ok(NbnsResults {
+            names,
+            mac_address: mac,
+            group,
+        });
     }
     Err(anyhow!("no answer parsed"))
 }

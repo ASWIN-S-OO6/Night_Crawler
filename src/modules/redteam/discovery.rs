@@ -217,7 +217,10 @@ pub async fn discover(ctx: &RedTeamContext) -> Discovered {
         };
 
         // JSON payloads: try OpenAPI / GraphQL introspection.
-        if ctype.contains("json") || body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
+        if ctype.contains("json")
+            || body.trim_start().starts_with('{')
+            || body.trim_start().starts_with('[')
+        {
             harvest_json(&url, &body, &mut d, &mut param_map);
             continue;
         }
@@ -260,7 +263,10 @@ pub async fn discover(ctx: &RedTeamContext) -> Discovered {
                 continue;
             }
             let url = attach_param(&ep.url, &p.name, "1");
-            param_map.entry(url).or_default().push((p.name.clone(), "api".into()));
+            param_map
+                .entry(url)
+                .or_default()
+                .push((p.name.clone(), "api".into()));
             d.parameter_names.push(p.name.clone());
         }
         if ep.api_type == crate::modules::api_discovery::ApiType::Graphql {
@@ -299,7 +305,8 @@ pub async fn discover(ctx: &RedTeamContext) -> Discovered {
             d.object_endpoints.push(oe);
         }
     }
-    d.object_endpoints.sort_by(|a, b| a.template.cmp(&b.template));
+    d.object_endpoints
+        .sort_by(|a, b| a.template.cmp(&b.template));
     d.object_endpoints.dedup_by(|a, b| a.template == b.template);
 
     // --------------------------------------------------------- normalise
@@ -373,7 +380,8 @@ fn retain_in_scope(ctx: &RedTeamContext, d: &mut Discovered) {
     d.plain_urls.retain(|u| ctx.scope.allows_url(u));
     d.scripts.retain(|(u, _)| ctx.scope.allows_url(u));
     d.forms.retain(|f| ctx.scope.allows_url(&f.action));
-    d.object_endpoints.retain(|o| ctx.scope.allows_url(&o.sample));
+    d.object_endpoints
+        .retain(|o| ctx.scope.allows_url(&o.sample));
     d.login_endpoints.retain(|u| ctx.scope.allows_url(u));
     d.graphql_endpoints.retain(|u| ctx.scope.allows_url(u));
 }
@@ -437,7 +445,9 @@ fn harvest_forms(
             regex::escape(attr)
         ))
         .unwrap();
-        re.captures(attrs).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+        re.captures(attrs)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
     };
     let input_re = Regex::new(r#"(?is)<input\b([^>]*)>"#).unwrap();
     let name_re = Regex::new(r#"(?i)\bname\s*=\s*["']([^"']+)["']"#).unwrap();
@@ -602,14 +612,23 @@ fn harvest_json(
         .get("paths")
         .and_then(|p| p.as_object())
         .cloned()
-        .or_else(|| v.get("definitions").and_then(|d| d.as_object()).map(|_| serde_json::Map::new()));
+        .or_else(|| {
+            v.get("definitions")
+                .and_then(|d| d.as_object())
+                .map(|_| serde_json::Map::new())
+        });
     let Some(paths) = paths else { return };
     let base = strip_filename(url);
 
     for (path, ops) in paths {
         let mut names: Vec<String> = Vec::new();
         for op in ops.as_object().map(|o| o.values()).into_iter().flatten() {
-            for p in op.get("parameters").and_then(|p| p.as_array()).into_iter().flatten() {
+            for p in op
+                .get("parameters")
+                .and_then(|p| p.as_array())
+                .into_iter()
+                .flatten()
+            {
                 if let Some(n) = p.get("name").and_then(|n| n.as_str()) {
                     names.push(n.to_string());
                 }
@@ -666,7 +685,10 @@ fn collect_schema_params(schema: &serde_json::Value, out: &mut Vec<String>, dept
 
 /// Detect `<meta http-equiv="refresh">` targets.
 fn harvest_meta_refresh(base: &str, html: &str, d: &mut Discovered) {
-    let re = Regex::new(r#"(?is)<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'>\s]+)"#).unwrap();
+    let re = Regex::new(
+        r#"(?is)<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'>\s]+)"#,
+    )
+    .unwrap();
     for cap in re.captures_iter(html) {
         if let Some(m) = cap.get(1) {
             d.plain_urls.push(resolve(base, m.as_str()));
@@ -730,10 +752,9 @@ fn login_candidates(url: &str) -> Vec<String> {
 
 /// Recognise a URL that exposes an object identifier.
 pub fn classify_object_endpoint(url: &str) -> Option<ObjectEndpoint> {
-    let uuid_re = Regex::new(
-        r"(?i)\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
-    )
-    .unwrap();
+    let uuid_re =
+        Regex::new(r"(?i)\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b")
+            .unwrap();
     if let Some(c) = uuid_re.captures(url) {
         let m = c.get(1)?;
         let id = m.as_str().to_string();
@@ -758,7 +779,13 @@ pub fn classify_object_endpoint(url: &str) -> Option<ObjectEndpoint> {
             if pre.contains("/v1") || pre.contains("/v2") || pre.contains("/api/v") {
                 // still could be a versioned collection — only accept when the
                 // collection segment precedes the id.
-                if pre.trim_end_matches('/').split('/').last().map(|s| s.starts_with('v')).unwrap_or(false) {
+                if pre
+                    .trim_end_matches('/')
+                    .split('/')
+                    .last()
+                    .map(|s| s.starts_with('v'))
+                    .unwrap_or(false)
+                {
                     return None;
                 }
             }
@@ -852,7 +879,9 @@ pub fn strip_filename(url: &str) -> String {
 
 /// Attach a single query parameter with a placeholder value.
 pub fn attach_param(url: &str, name: &str, value: &str) -> String {
-    let encoded_value = percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let encoded_value =
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC)
+            .to_string();
     if url.contains('?') {
         format!("{}&{}={}", url, name, encoded_value)
     } else {
@@ -944,15 +973,9 @@ mod tests {
 
     #[test]
     fn resolves_relative_urls() {
-        assert_eq!(
-            resolve("http://h/a/b.html", "c.php"),
-            "http://h/a/c.php"
-        );
+        assert_eq!(resolve("http://h/a/b.html", "c.php"), "http://h/a/c.php");
         assert_eq!(resolve("http://h/a/b.html", "/x.php"), "http://h/x.php");
-        assert_eq!(
-            resolve("http://h/a/b.html", "https://o/z"),
-            "https://o/z"
-        );
+        assert_eq!(resolve("http://h/a/b.html", "https://o/z"), "https://o/z");
     }
 
     #[test]
@@ -1002,9 +1025,8 @@ mod tests {
 
     #[test]
     fn classifies_uuid_object_endpoint() {
-        let oe =
-            classify_object_endpoint("http://h/order/123e4567-e89b-12d3-a456-426614174000")
-                .unwrap();
+        let oe = classify_object_endpoint("http://h/order/123e4567-e89b-12d3-a456-426614174000")
+            .unwrap();
         assert_eq!(oe.kind, IdKind::Uuid);
         assert!(oe.template.contains("{id}"));
     }

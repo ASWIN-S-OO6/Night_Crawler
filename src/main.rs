@@ -1,6 +1,8 @@
-use night_crawler::{ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, state, tui, types};
 use anyhow::{Context, Result};
 use clap::{Parser, ValueHint};
+use night_crawler::{
+    ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, state, tui, types,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -205,7 +207,8 @@ struct Cli {
     /// enumeration, injection.
     ///
     /// When omitted, the full red-team operation set runs automatically
-    /// against any web surface that recon discovers.
+    /// against any web surface that recon discovers, and confirmed
+    /// vulnerabilities are automatically exploited for data extraction.
     #[arg(long = "module", value_name = "MODULE")]
     modules: Vec<String>,
 
@@ -282,7 +285,10 @@ async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<
     // provider-config file > --api-key flag > env > saved provider.toml > config file
     log_verbose(verbose, "Resolving NVIDIA API key and provider config...");
     let setup: Option<config::ProviderSetup> = if let Some(path) = &cli.provider_config {
-        log_verbose(verbose, &format!("Loading provider config from file: {}", path.display()));
+        log_verbose(
+            verbose,
+            &format!("Loading provider config from file: {}", path.display()),
+        );
         match config::resolve_provider_input(&path.to_string_lossy()) {
             Ok(s) => {
                 log_verbose(verbose, "Provider config loaded successfully from file");
@@ -308,7 +314,10 @@ async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<
             model: cli.model.clone().or_else(|| cfg.nvidia.model.clone()),
         })
         .or_else(|| {
-            log_verbose(verbose, "Checking saved provider config (~/.config/nightcrawler/provider.toml)...");
+            log_verbose(
+                verbose,
+                "Checking saved provider config (~/.config/nightcrawler/provider.toml)...",
+            );
             config::load_saved_provider()
         })
     };
@@ -316,21 +325,36 @@ async fn build_cli_ai(cli: &Cli, cfg: &config::Config, verbose: bool) -> Option<
     let setup = match setup {
         Some(s) => s,
         None => {
-            log_verbose(verbose, "No provider setup found - continuing without AI agent");
+            log_verbose(
+                verbose,
+                "No provider setup found - continuing without AI agent",
+            );
             return None;
         }
     };
 
     let model = setup.model.clone().unwrap_or_else(config::default_model);
-    log_verbose(verbose, &format!("Creating NVIDIA NIM client: base_url={}, model={}", setup.base_url, model));
+    log_verbose(
+        verbose,
+        &format!(
+            "Creating NVIDIA NIM client: base_url={}, model={}",
+            setup.base_url, model
+        ),
+    );
     let mut client = ai::NvClient::new(&setup.base_url, &setup.api_key, &model);
 
     // find a model that actually works with this key (preferred first,
     // then auto-selected from the account's list — NVIDIA models only)
-    log_verbose(verbose, "Connecting to NVIDIA NIM and verifying model availability...");
+    log_verbose(
+        verbose,
+        "Connecting to NVIDIA NIM and verifying model availability...",
+    );
     match client.connect_and_select(setup.model.clone()).await {
         Ok((_, sel)) => {
-            log_verbose(verbose, &format!("Model connected and verified: {}", sel.note));
+            log_verbose(
+                verbose,
+                &format!("Model connected and verified: {}", sel.note),
+            );
             eprintln!("\x1b[1;32m  ✔ {}\x1b[0m", sel.note);
             Some(client)
         }
@@ -367,7 +391,10 @@ fn render_from_mode(src: &Path, out_root: &Path) -> Result<()> {
     let html_path = night_crawler::report::write_reports(&results, out_root, None)
         .context("writing the report set")?;
 
-    eprintln!("\x1b[1;32m[render]\x1b[0m report written to {}", html_path.display());
+    eprintln!(
+        "\x1b[1;32m[render]\x1b[0m report written to {}",
+        html_path.display()
+    );
     Ok(())
 }
 
@@ -427,7 +454,13 @@ async fn main() -> Result<()> {
     }
 
     // --tui mode or no target provided → launch interactive TUI
-    if cli.tui || cli.target.as_deref().map(str::trim).is_none_or(|t| t.is_empty()) {
+    if cli.tui
+        || cli
+            .target
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|t| t.is_empty())
+    {
         let opts = orchestrator::Opts {
             ports_spec: cli.ports.clone(),
             wordlist_subs: read_wordlist(cli.subdomains_list.as_ref()),
@@ -548,7 +581,12 @@ async fn main() -> Result<()> {
                                 // the indices run out of order.
                                 eprintln!("\x1b[1;35m  ▶ {}\x1b[0m", p.name);
                             } else {
-                                eprintln!("\x1b[1;35m  ▶ [{:>2}/{}] {}\x1b[0m", i + 1, total, p.name);
+                                eprintln!(
+                                    "\x1b[1;35m  ▶ [{:>2}/{}] {}\x1b[0m",
+                                    i + 1,
+                                    total,
+                                    p.name
+                                );
                             }
                         }
                     }
@@ -556,9 +594,18 @@ async fn main() -> Result<()> {
                         if reported.insert(i) {
                             announced.insert(i);
                             if use_recursive {
-                                eprintln!("  \x1b[1;32m✔ {}\x1b[0m \x1b[2m{}\x1b[0m", p.name, p.summary);
+                                eprintln!(
+                                    "  \x1b[1;32m✔ {}\x1b[0m \x1b[2m{}\x1b[0m",
+                                    p.name, p.summary
+                                );
                             } else {
-                                eprintln!("  \x1b[1;32m✔ [{:>2}/{}] {}\x1b[0m \x1b[2m{}\x1b[0m", i + 1, total, p.name, p.summary);
+                                eprintln!(
+                                    "  \x1b[1;32m✔ [{:>2}/{}] {}\x1b[0m \x1b[2m{}\x1b[0m",
+                                    i + 1,
+                                    total,
+                                    p.name,
+                                    p.summary
+                                );
                             }
                         }
                     }
@@ -568,7 +615,13 @@ async fn main() -> Result<()> {
                             if use_recursive {
                                 eprintln!("  \x1b[2m– {} — {}\x1b[0m", p.name, r);
                             } else {
-                                eprintln!("  \x1b[2m– [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                                eprintln!(
+                                    "  \x1b[2m– [{:>2}/{}] {} — {}\x1b[0m",
+                                    i + 1,
+                                    total,
+                                    p.name,
+                                    r
+                                );
                             }
                         }
                     }
@@ -578,7 +631,13 @@ async fn main() -> Result<()> {
                             if use_recursive {
                                 eprintln!("  \x1b[0;31m✖ {} — {}\x1b[0m", p.name, r);
                             } else {
-                                eprintln!("  \x1b[0;31m✖ [{:>2}/{}] {} — {}\x1b[0m", i + 1, total, p.name, r);
+                                eprintln!(
+                                    "  \x1b[0;31m✖ [{:>2}/{}] {} — {}\x1b[0m",
+                                    i + 1,
+                                    total,
+                                    p.name,
+                                    r
+                                );
                             }
                         }
                     }
@@ -644,11 +703,25 @@ async fn main() -> Result<()> {
 
     {
         let s = shared_scan.state.lock().unwrap();
-        let elapsed = chrono::Local::now().signed_duration_since(s.started).num_seconds();
+        let elapsed = chrono::Local::now()
+            .signed_duration_since(s.started)
+            .num_seconds();
 
-        let done_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Done)).count();
-        let skip_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Skipped(_))).count();
-        let fail_count = s.phases.iter().filter(|p| matches!(p.status, state::PhaseStatus::Failed(_))).count();
+        let done_count = s
+            .phases
+            .iter()
+            .filter(|p| matches!(p.status, state::PhaseStatus::Done))
+            .count();
+        let skip_count = s
+            .phases
+            .iter()
+            .filter(|p| matches!(p.status, state::PhaseStatus::Skipped(_)))
+            .count();
+        let fail_count = s
+            .phases
+            .iter()
+            .filter(|p| matches!(p.status, state::PhaseStatus::Failed(_)))
+            .count();
 
         let (c_crit, c_high, c_med, c_low, c_info) = {
             let mut c = (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -804,12 +877,25 @@ async fn main() -> Result<()> {
             for (label, path) in [
                 ("dashboard ", rp.clone()),
                 ("markdown  ", dir.join("report.md").display().to_string()),
-                ("evidence  ", dir.join("findings.json").display().to_string()),
-                ("findings-csv", dir.join("findings.csv").display().to_string()),
-                ("link-graph", dir.join("link_analysis.mmd").display().to_string()),
+                (
+                    "evidence  ",
+                    dir.join("findings.json").display().to_string(),
+                ),
+                (
+                    "findings-csv",
+                    dir.join("findings.csv").display().to_string(),
+                ),
+                (
+                    "link-graph",
+                    dir.join("link_analysis.mmd").display().to_string(),
+                ),
             ] {
                 panel_row(
-                    &format!("   {} {}", label, ellipsis_left(&path, W.saturating_sub(15))),
+                    &format!(
+                        "   {} {}",
+                        label,
+                        ellipsis_left(&path, W.saturating_sub(15))
+                    ),
                     "\x1b[0;36m",
                     W,
                 );

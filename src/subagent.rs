@@ -295,10 +295,7 @@ pub fn accept_spec_against(
     let name = sanitise_agent_name(raw_name)
         .ok_or_else(|| SpecRejection::BadName(raw_name.trim().to_string()))?;
 
-    if existing_names
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(&name))
-    {
+    if existing_names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
         return Err(SpecRejection::DuplicateName(name));
     }
 

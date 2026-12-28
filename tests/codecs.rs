@@ -14,16 +14,9 @@ impl Drop for Responder {
 }
 
 fn start_responder(snmp_port: u16, nbns_port: u16) -> Responder {
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/snmp_responder.py"
-    );
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/snmp_responder.py");
     let child = Command::new("python3")
-        .args([
-            script,
-            &snmp_port.to_string(),
-            &nbns_port.to_string(),
-        ])
+        .args([script, &snmp_port.to_string(), &nbns_port.to_string()])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -67,8 +60,7 @@ async fn snmp_get_and_walk() {
         collected
     );
     assert!(
-        !res
-            .objects
+        !res.objects
             .iter()
             .any(|(oid, _)| oid.starts_with("1.3.6.1.3")),
         "walk must stop before leaving mib-2"
@@ -105,16 +97,21 @@ async fn nbns_node_status() {
     assert!(names.contains(&"TESTBOX"), "names: {:?}", names);
     assert!(names.contains(&"WORKGROUP"), "names: {:?}", names);
 
-    let has_file_server = res
-        .names
-        .iter()
-        .any(|(_, svc)| svc.contains("File Server"));
+    let has_file_server = res.names.iter().any(|(_, svc)| svc.contains("File Server"));
     let has_master_browser = res
         .names
         .iter()
         .any(|(_, svc)| svc.contains("Master Browser"));
-    assert!(has_file_server, "0x20 suffix should map to File Server: {:?}", res.names);
-    assert!(has_master_browser, "0x1D suffix should map to Master Browser: {:?}", res.names);
+    assert!(
+        has_file_server,
+        "0x20 suffix should map to File Server: {:?}",
+        res.names
+    );
+    assert!(
+        has_master_browser,
+        "0x1D suffix should map to Master Browser: {:?}",
+        res.names
+    );
     drop(r);
 }
 

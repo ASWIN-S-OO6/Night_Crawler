@@ -169,7 +169,8 @@ impl BudgetLedger {
 
     /// Completion tokens still available.
     pub fn completion_tokens_left(&self) -> u64 {
-        self.max_completion_tokens.saturating_sub(self.completion_tokens)
+        self.max_completion_tokens
+            .saturating_sub(self.completion_tokens)
     }
 
     /// Is the budget exhausted?
@@ -487,7 +488,11 @@ impl NvClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("NVIDIA API HTTP {}: {}", status, api_error_detail(&body)));
+            return Err(anyhow!(
+                "NVIDIA API HTTP {}: {}",
+                status,
+                api_error_detail(&body)
+            ));
         }
         let v: Value = resp.json().await.context("bad /models JSON")?;
         let mut out = Vec::new();
@@ -525,7 +530,11 @@ impl NvClient {
     /// Try the preferred model first, then ranked candidates from the list,
     /// pinging each until one actually responds. EOL models (HTTP 410),
     /// access-denied models, and dead listings are skipped with a note.
-    async fn auto_select(&self, models: &[String], preferred: Option<String>) -> Result<(String, String)> {
+    async fn auto_select(
+        &self,
+        models: &[String],
+        preferred: Option<String>,
+    ) -> Result<(String, String)> {
         let mut tried: Vec<String> = Vec::new();
         let mut last_err = String::new();
 
@@ -594,18 +603,28 @@ impl NvClient {
             ));
         }
         let v: Value = resp.json().await.context("bad ping JSON")?;
-        if let Some(_text) = v
-            .pointer("/choices/0/message")
-            .and_then(message_text)
-        {
+        if let Some(_text) = v.pointer("/choices/0/message").and_then(message_text) {
             return Ok(());
         }
         Err(anyhow!("chat ping returned no content for {}", model))
     }
 
     /// Core chat call with retry/backoff on 429, 5xx, and network errors.
-    pub async fn chat(&self, system: &str, user: &str, temperature: f32, max_tokens: u32) -> Result<String> {
-        self.chat_with_timeout(system, user, temperature, max_tokens, Duration::from_secs(600)).await
+    pub async fn chat(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> Result<String> {
+        self.chat_with_timeout(
+            system,
+            user,
+            temperature,
+            max_tokens,
+            Duration::from_secs(600),
+        )
+        .await
     }
 
     /// A chat call that charges a [`BudgetLedger`] and returns the token
@@ -624,7 +643,13 @@ impl NvClient {
     ) -> Result<ChatOutcome> {
         budget.note_turn();
         let outcome = self
-            .chat_raw(system, user, temperature, max_tokens, Duration::from_secs(600))
+            .chat_raw(
+                system,
+                user,
+                temperature,
+                max_tokens,
+                Duration::from_secs(600),
+            )
             .await?;
         budget.note_usage(outcome.usage);
         Ok(outcome)
@@ -652,12 +677,17 @@ impl NvClient {
         let mut escalations = 0u32;
 
         loop {
-            let outcome = self.chat_once(system, user, temperature, tokens, timeout).await?;
+            let outcome = self
+                .chat_once(system, user, temperature, tokens, timeout)
+                .await?;
 
             // The provider answered, but only with its reasoning trace: the
             // token budget was consumed before any final content was
             // produced. Give it more room.
-            if !outcome.has_content() && !outcome.reasoning.trim().is_empty() && escalations < MAX_TOKEN_ESCALATIONS {
+            if !outcome.has_content()
+                && !outcome.reasoning.trim().is_empty()
+                && escalations < MAX_TOKEN_ESCALATIONS
+            {
                 escalations += 1;
                 tokens = tokens.saturating_mul(4).min(MAX_DECISION_TOKENS);
                 continue;
@@ -717,7 +747,11 @@ impl NvClient {
                         tokio::time::sleep(Duration::from_secs(wait)).await;
                         continue;
                     }
-                    return Err(anyhow!("NVIDIA chat request failed after {} attempts: {}", attempt, e));
+                    return Err(anyhow!(
+                        "NVIDIA chat request failed after {} attempts: {}",
+                        attempt,
+                        e
+                    ));
                 }
             };
 
@@ -792,18 +826,18 @@ impl NvClient {
         max_tokens: u32,
         timeout: Duration,
     ) -> Result<(String, Usage)> {
-        let outcome = self.chat_raw(system, user, temperature, max_tokens, timeout).await?;
+        let outcome = self
+            .chat_raw(system, user, temperature, max_tokens, timeout)
+            .await?;
         if outcome.has_content() {
             return Ok((outcome.text, outcome.usage));
         }
         // No final content: fall back to the reasoning trace so a caller
         // that only needs *some* signal (the health check) still works.
-        let text = message_text(
-            &json!({
-                "content": outcome.text,
-                "reasoning_content": outcome.reasoning,
-            }),
-        )
+        let text = message_text(&json!({
+            "content": outcome.text,
+            "reasoning_content": outcome.reasoning,
+        }))
         .ok_or_else(|| anyhow!("empty content from NVIDIA chat completion"))?;
         Ok((text, outcome.usage))
     }
@@ -894,60 +928,160 @@ fn candidates(models: &[String], preferred: Option<String>) -> Vec<String> {
         }
         // ONLY NVIDIA models are prioritized - 2026 NVIDIA lineup
         // nemotron-3.5-lightning-30b-a3b is the default fast reasoning model
-        if l.contains("nemotron-3.5") && l.contains("lightning") { s += 150; }
-        else if l.contains("nemotron-3") && l.contains("lightning") { s += 140; }
-        else if l.contains("nemotron") && (l.contains("super") || l.contains("lightning")) { s += 100; }
-        else if l.contains("nemotron") && l.contains("instruct") { s += 75; }
-        else if l.contains("nemotron") { s += 60; }
-        if l.contains("llama-3.1-nemotron") { s += 68; }
-        if l.contains("llama-3.3") || l.contains("llama-3.1") { s += 55; }
+        if l.contains("nemotron-3.5") && l.contains("lightning") {
+            s += 150;
+        } else if l.contains("nemotron-3") && l.contains("lightning") {
+            s += 140;
+        } else if l.contains("nemotron") && (l.contains("super") || l.contains("lightning")) {
+            s += 100;
+        } else if l.contains("nemotron") && l.contains("instruct") {
+            s += 75;
+        } else if l.contains("nemotron") {
+            s += 60;
+        }
+        if l.contains("llama-3.1-nemotron") {
+            s += 68;
+        }
+        if l.contains("llama-3.3") || l.contains("llama-3.1") {
+            s += 55;
+        }
         // Penalize non-NVIDIA models heavily
-        if l.contains("gpt-oss") { s -= 100; }
-        if l.contains("glm") { s -= 50; }
-        if l.contains("qwen") { s -= 50; }
-        if l.contains("gemma") { s -= 30; }
-        if l.contains("kimi") { s -= 50; }
-        if l.contains("llama") && !l.contains("nemotron") { s -= 40; }
-        if l.contains("mistral") { s -= 40; }
-        if l.contains("mixtral") { s -= 40; }
-        if l.contains("jamba") { s -= 40; }
-        if l.contains("yi") { s -= 30; }
-        if l.contains("dbrx") { s -= 30; }
-        if l.contains("palmyra") { s -= 30; }
-        if l.contains("glm") { s -= 50; }
-        if l.contains("starcoder") { s -= 30; }
-        if l.contains("codegemma") { s -= 30; }
-        if l.contains("fuyu") { s -= 30; }
-        if l.contains("kosmos") { s -= 30; }
-        if l.contains("deplot") { s -= 30; }
-        if l.contains("nvclip") { s -= 30; }
-        if l.contains("neva") { s -= 30; }
-        if l.contains("vila") { s -= 30; }
-        if l.contains("cosmos") { s -= 30; }
-        if l.contains("riva") { s -= 30; }
-        if l.contains("parse") { s -= 30; }
-        if l.contains("translate") { s -= 30; }
-        if l.contains("detector") { s -= 30; }
-        if l.contains("muse") { s -= 30; }
-        if l.contains("diffusion") { s -= 30; }
-        if l.contains("starcoder") { s -= 30; }
-        if l.contains("codegemma") { s -= 30; }
-        if l.contains("recurrentgemma") { s -= 30; }
-        if l.contains("fuyu") { s -= 30; }
-        if l.contains("kosmos") { s -= 30; }
-        if l.contains("gemma") { s -= 30; }
-        if l.contains("bloom") { s -= 30; }
-        if l.contains("opt") { s -= 30; }
-        if l.contains("falcon") { s -= 30; }
-        if l.contains("mpt") { s -= 30; }
-        if l.contains("redpajama") { s -= 30; }
-        if l.contains("pythia") { s -= 30; }
-        if l.contains("dolly") { s -= 30; }
-        if l.contains("vicuna") { s -= 30; }
-        if l.contains("alpaca") { s -= 30; }
-        if l.contains("koala") { s -= 30; }
+        if l.contains("gpt-oss") {
+            s -= 100;
+        }
+        if l.contains("glm") {
+            s -= 50;
+        }
+        if l.contains("qwen") {
+            s -= 50;
+        }
+        if l.contains("gemma") {
+            s -= 30;
+        }
+        if l.contains("kimi") {
+            s -= 50;
+        }
+        if l.contains("llama") && !l.contains("nemotron") {
+            s -= 40;
+        }
+        if l.contains("mistral") {
+            s -= 40;
+        }
+        if l.contains("mixtral") {
+            s -= 40;
+        }
+        if l.contains("jamba") {
+            s -= 40;
+        }
+        if l.contains("yi") {
+            s -= 30;
+        }
+        if l.contains("dbrx") {
+            s -= 30;
+        }
+        if l.contains("palmyra") {
+            s -= 30;
+        }
+        if l.contains("glm") {
+            s -= 50;
+        }
+        if l.contains("starcoder") {
+            s -= 30;
+        }
+        if l.contains("codegemma") {
+            s -= 30;
+        }
+        if l.contains("fuyu") {
+            s -= 30;
+        }
+        if l.contains("kosmos") {
+            s -= 30;
+        }
+        if l.contains("deplot") {
+            s -= 30;
+        }
+        if l.contains("nvclip") {
+            s -= 30;
+        }
+        if l.contains("neva") {
+            s -= 30;
+        }
+        if l.contains("vila") {
+            s -= 30;
+        }
+        if l.contains("cosmos") {
+            s -= 30;
+        }
+        if l.contains("riva") {
+            s -= 30;
+        }
+        if l.contains("parse") {
+            s -= 30;
+        }
+        if l.contains("translate") {
+            s -= 30;
+        }
+        if l.contains("detector") {
+            s -= 30;
+        }
+        if l.contains("muse") {
+            s -= 30;
+        }
+        if l.contains("diffusion") {
+            s -= 30;
+        }
+        if l.contains("starcoder") {
+            s -= 30;
+        }
+        if l.contains("codegemma") {
+            s -= 30;
+        }
+        if l.contains("recurrentgemma") {
+            s -= 30;
+        }
+        if l.contains("fuyu") {
+            s -= 30;
+        }
+        if l.contains("kosmos") {
+            s -= 30;
+        }
+        if l.contains("gemma") {
+            s -= 30;
+        }
+        if l.contains("bloom") {
+            s -= 30;
+        }
+        if l.contains("opt") {
+            s -= 30;
+        }
+        if l.contains("falcon") {
+            s -= 30;
+        }
+        if l.contains("mpt") {
+            s -= 30;
+        }
+        if l.contains("redpajama") {
+            s -= 30;
+        }
+        if l.contains("pythia") {
+            s -= 30;
+        }
+        if l.contains("dolly") {
+            s -= 30;
+        }
+        if l.contains("vicuna") {
+            s -= 30;
+        }
+        if l.contains("alpaca") {
+            s -= 30;
+        }
+        if l.contains("koala") {
+            s -= 30;
+        }
         // chat-capable markers
-        if l.contains("instruct") || l.contains("-it") || l.contains("chat") { s += 15; }
+        if l.contains("instruct") || l.contains("-it") || l.contains("chat") {
+            s += 15;
+        }
         // penalize mega MoE / ultra sizes (slow on free tier)
         if l.contains("550b") || l.contains("340b") || l.contains("253b") || l.contains("ultra") {
             s -= 30;
@@ -988,13 +1122,7 @@ fn parse_usage(v: &Value) -> Usage {
 /// Pull a human-readable error message out of OpenAI/NIM error bodies.
 fn api_error_detail(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
-        for path in [
-            "/error/message",
-            "/error",
-            "/detail",
-            "/message",
-            "/title",
-        ] {
+        for path in ["/error/message", "/error", "/detail", "/message", "/title"] {
             if let Some(s) = v.pointer(path).and_then(|x| x.as_str()) {
                 if !s.is_empty() {
                     return s.chars().take(300).collect();
@@ -1024,13 +1152,17 @@ mod tests {
             r#"{"content": "{\"ports\": \"top\"}", "reasoning_content": "thinking..."}"#,
         )
         .unwrap();
-        assert_eq!(message_text(&v).unwrap(), "{\"ports\": \"top\"}\nthinking...");
+        assert_eq!(
+            message_text(&v).unwrap(),
+            "{\"ports\": \"top\"}\nthinking..."
+        );
     }
 
     #[test]
     fn message_text_handles_null_content() {
         let v: Value =
-            serde_json::from_str(r#"{"content": null, "reasoning_content": "the answer"}"#).unwrap();
+            serde_json::from_str(r#"{"content": null, "reasoning_content": "the answer"}"#)
+                .unwrap();
         assert_eq!(message_text(&v).unwrap(), "the answer");
     }
 
@@ -1060,9 +1192,11 @@ mod tests {
     #[test]
     fn the_reasoning_trace_is_not_the_answer() {
         let reasoning = "Let me think about this. The user wants JSON. I will emit JSON.";
-        let v: Value =
-            serde_json::from_str(&format!(r#"{{"content": null, "reasoning_content": "{}"}}"#, reasoning))
-                .unwrap();
+        let v: Value = serde_json::from_str(&format!(
+            r#"{{"content": null, "reasoning_content": "{}"}}"#,
+            reasoning
+        ))
+        .unwrap();
         assert!(message_content_only(&v).is_none());
         // The fallback accessor *does* surface the reasoning, but only as a
         // last resort and clearly separate from the final content.
@@ -1097,7 +1231,10 @@ mod tests {
         let intent = &v["intents"][0];
         assert_eq!(intent["action"], "sqli_testing");
         // The truncated `why` string is closed and kept.
-        assert!(intent["why"].as_str().unwrap().contains("boolean difference"));
+        assert!(intent["why"]
+            .as_str()
+            .unwrap()
+            .contains("boolean difference"));
     }
 
     /// A reply cut off *before* a member's value arrived must not produce a
@@ -1180,9 +1317,7 @@ mod tests {
             .iter()
             .position(|c| c.starts_with("nvidia/"))
             .expect("at least one NVIDIA candidate");
-        let non_nvidia_pos = cands
-            .iter()
-            .position(|c| !c.starts_with("nvidia/"));
+        let non_nvidia_pos = cands.iter().position(|c| !c.starts_with("nvidia/"));
         if let Some(p) = non_nvidia_pos {
             assert!(
                 nvidia_pos < p,

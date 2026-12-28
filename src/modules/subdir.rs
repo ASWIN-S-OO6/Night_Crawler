@@ -28,7 +28,9 @@ pub async fn discover(
     let mut targets: Vec<Target> = Vec::new();
     for b in bases {
         let t = b.trim_end_matches('/');
-        targets.push(Target { base: t.to_string() });
+        targets.push(Target {
+            base: t.to_string(),
+        });
     }
 
     let mut words: Vec<String> = wordlist.unwrap_or_else(|| {

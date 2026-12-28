@@ -58,10 +58,9 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
 
         // 1. Passive banner (SSH, FTP, SMTP, POP3, IMAP, Redis-ish, etc.)
         // Use a short timeout for banner grabbing
-        let banner = tokio::time::timeout(
-            Duration::from_secs(3),
-            read_banner(ip, port)
-        ).await.unwrap_or(None);
+        let banner = tokio::time::timeout(Duration::from_secs(3), read_banner(ip, port))
+            .await
+            .unwrap_or(None);
         let mut banner_text = banner.clone();
 
         // 2. HTTP probe when no banner or known HTTP-ish port
@@ -111,15 +110,30 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
             // Cap HTTP timeout at 10 seconds to prevent hanging
             let http_timeout = http_timeout_ms.min(10000);
 
-            if probe_http && pr.product.is_none() && pr.service != "redis" && pr.service != "mongodb" {
+            if probe_http
+                && pr.product.is_none()
+                && pr.service != "redis"
+                && pr.service != "mongodb"
+            {
                 // plain HTTP first - with timeout
                 let http_future = http_probe(ip, &host_header, port, false, http_timeout);
-                if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_future).await.ok().flatten() {
+                if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_future)
+                    .await
+                    .ok()
+                    .flatten()
+                {
                     pr.service = "http".into();
                     pr.http = Some(h.clone());
                     let b = synth_banner(&h);
                     banner_text = Some(b);
-                } else if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_probe(ip, &host_header, port, true, http_timeout)).await.ok().flatten() {
+                } else if let Some(h) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    http_probe(ip, &host_header, port, true, http_timeout),
+                )
+                .await
+                .ok()
+                .flatten()
+                {
                     pr.service = "https".into();
                     pr.http = Some(h.clone());
                     let b = synth_banner(&h);
@@ -144,7 +158,14 @@ async fn probe_one(ip: IpAddr, host_header: String, port: u16, http_timeout_ms: 
         // HTTPS catch-up for TLS-only ports that had no plain HTTP
         if pr.http.is_none() && (port == 443 || port == 8443 || port == 4443) {
             let http_timeout = http_timeout_ms.min(10000);
-            if let Some(h) = tokio::time::timeout(Duration::from_secs(10), http_probe(ip, &host_header, port, true, http_timeout)).await.ok().flatten() {
+            if let Some(h) = tokio::time::timeout(
+                Duration::from_secs(10),
+                http_probe(ip, &host_header, port, true, http_timeout),
+            )
+            .await
+            .ok()
+            .flatten()
+            {
                 pr.service = "https".into();
                 pr.http = Some(h);
             }
@@ -196,10 +217,13 @@ fn one_line(s: &str) -> String {
 
 /// Connect and wait briefly for a server-initiated banner.
 async fn read_banner(ip: IpAddr, port: u16) -> Option<String> {
-    let mut sock = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((ip, port)))
-        .await
-        .ok()?
-        .ok()?;
+    let mut sock = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let _ = sock.set_nodelay(true);
     let mut buf = [0u8; 512];
     let n = tokio::time::timeout(Duration::from_millis(1500), sock.read(&mut buf))
@@ -210,7 +234,12 @@ async fn read_banner(ip: IpAddr, port: u16) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&buf[..n]).to_string();
-    if text.chars().filter(|c| c.is_control() && *c != '\r' && *c != '\n').count() > n / 2 {
+    if text
+        .chars()
+        .filter(|c| c.is_control() && *c != '\r' && *c != '\n')
+        .count()
+        > n / 2
+    {
         return None; // binary junk
     }
     Some(text.trim().to_string())
@@ -218,16 +247,22 @@ async fn read_banner(ip: IpAddr, port: u16) -> Option<String> {
 
 /// Send bytes, read whatever comes back.
 async fn send_recv(ip: IpAddr, port: u16, payload: &[u8], timeout_ms: u64) -> Option<String> {
-    let mut sock = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect((ip, port)))
-        .await
-        .ok()?
-        .ok()?;
+    let mut sock = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let _ = sock.write_all(payload).await.ok()?;
     let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_millis(timeout_ms.min(2000)), sock.read(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
+    let n = tokio::time::timeout(
+        Duration::from_millis(timeout_ms.min(2000)),
+        sock.read(&mut buf),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if n == 0 {
         return None;
     }
@@ -286,11 +321,36 @@ pub async fn probe_http_url(
     let title = html_title(&body);
 
     let sec_checks = [
-        ("Strict-Transport-Security", headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security"))),
-        ("Content-Security-Policy", headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))),
-        ("X-Frame-Options", headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-frame-options"))),
-        ("X-Content-Type-Options", headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-content-type-options"))),
-        ("X-XSS-Protection", headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-xss-protection"))),
+        (
+            "Strict-Transport-Security",
+            headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security")),
+        ),
+        (
+            "Content-Security-Policy",
+            headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-security-policy")),
+        ),
+        (
+            "X-Frame-Options",
+            headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-frame-options")),
+        ),
+        (
+            "X-Content-Type-Options",
+            headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-content-type-options")),
+        ),
+        (
+            "X-XSS-Protection",
+            headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("x-xss-protection")),
+        ),
     ];
     let security_headers: Vec<(String, bool)> = sec_checks
         .iter()
@@ -368,12 +428,18 @@ pub fn parse_product(banner: &str) -> (Option<String>, Option<String>) {
         ("ProFTPD", r"ProFTPD(?:\s*Version)?\s*([\d.]+\w*)"),
         ("vsftpd", r"vsftpd\s*(?:\(vsFTPd\)?\s*)?([\d.]+)"),
         ("Pure-FTPd", r"Pure-FTPd\s*\(?([\d.a-zA-Z]+)\)?"),
-        ("Postfix", r"(?:\d+\s+)?Postfix(?:\s*\(?Postfox\)?)?\s*\(?([\d.]+)?"),
+        (
+            "Postfix",
+            r"(?:\d+\s+)?Postfix(?:\s*\(?Postfox\)?)?\s*\(?([\d.]+)?",
+        ),
         ("Exim", r"Exim\s*([\d.]+)"),
         ("Sendmail", r"Sendmail\s*([\d.]+)?"),
         ("Dovecot", r"Dovecot\s*(?:\(Dovecot\))?\s*\(?([\d.]+)?"),
         ("Courier IMAP", r"Courier[- ]IMAP\s*([\d.]+)"),
-        ("MySQL", r"(?:mysql|MariaDB)[\s-]+(?:serv[a-z]*\s*)?([\d.a-zA-Z]+)"),
+        (
+            "MySQL",
+            r"(?:mysql|MariaDB)[\s-]+(?:serv[a-z]*\s*)?([\d.a-zA-Z]+)",
+        ),
         ("MariaDB", r"MariaDB(?:\s*serv[a-z]*)?\s*([\d.a-zA-Z]+)"),
         ("PostgreSQL", r"PostgreSQL\s*([\d.]+)"),
         ("Microsoft SQL Server", r"Microsoft SQL Server\s*([\d.]+)"),

@@ -39,10 +39,7 @@ pub fn resolve_cse_key(cfg: &Config) -> Option<String> {
             return Some(k);
         }
     }
-    cfg.dorking
-        .google_cse_key
-        .clone()
-        .filter(|k| !k.is_empty())
+    cfg.dorking.google_cse_key.clone().filter(|k| !k.is_empty())
 }
 
 pub fn resolve_cse_cx(cfg: &Config) -> String {
@@ -80,20 +77,14 @@ impl Config {
     pub fn load(explicit: Option<&PathBuf>) -> Config {
         let candidates: Vec<PathBuf> = match explicit {
             Some(p) => vec![p.clone()],
-            None => vec![
-                PathBuf::from("nightcrawler.toml"),
-                dirs_config_path(),
-            ],
+            None => vec![PathBuf::from("nightcrawler.toml"), dirs_config_path()],
         };
         for path in candidates {
             if path.exists() {
                 match std::fs::read_to_string(&path) {
                     Ok(content) => match toml::from_str::<Config>(&content) {
                         Ok(cfg) => {
-                            eprintln!(
-                                "[*] config loaded from {}",
-                                path.display()
-                            );
+                            eprintln!("[*] config loaded from {}", path.display());
                             return cfg;
                         }
                         Err(e) => eprintln!("[!] config parse error in {}: {}", path.display(), e),
@@ -138,7 +129,8 @@ pub fn resolve_nvidia_key(cli_key: Option<&str>, cfg: &Config) -> Option<String>
 }
 
 pub fn default_model() -> String {
-    std::env::var("NVIDIA_MODEL").unwrap_or_else(|_| "nvidia/nemotron-3.5-lightning-30b-a3b".to_string())
+    std::env::var("NVIDIA_MODEL")
+        .unwrap_or_else(|_| "nvidia/nemotron-3.5-lightning-30b-a3b".to_string())
 }
 
 pub fn default_base_url() -> String {
@@ -390,9 +382,7 @@ pub fn resolve_provider_input(input: &str) -> Result<ProviderSetup> {
     let path = expand_home(trimmed);
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("provider config not readable: {}", path.display()))?;
-    let lower = path
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let lower = path.to_string_lossy().to_ascii_lowercase();
 
     let setup: ProviderSetup = if lower.ends_with(".json") {
         parse_json_provider(&content)?
@@ -438,12 +428,27 @@ fn find_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
 }
 
 fn parse_json_provider(content: &str) -> Result<ProviderSetup> {
-    let v: serde_json::Value =
-        serde_json::from_str(content).context("invalid provider JSON")?;
-    let api_key = find_str(&v, &["api_key", "key", "nvidia_api_key", "nim_api_key", "token", "nvapi"])
-        .ok_or_else(|| anyhow::anyhow!("no api_key found in provider JSON"))?;
-    let model = find_str(&v, &["model", "model_id", "model_name", "model_name_or_path"]);
-    let base_url = find_str(&v, &["base_url", "endpoint", "api_base", "url", "server_url"]);
+    let v: serde_json::Value = serde_json::from_str(content).context("invalid provider JSON")?;
+    let api_key = find_str(
+        &v,
+        &[
+            "api_key",
+            "key",
+            "nvidia_api_key",
+            "nim_api_key",
+            "token",
+            "nvapi",
+        ],
+    )
+    .ok_or_else(|| anyhow::anyhow!("no api_key found in provider JSON"))?;
+    let model = find_str(
+        &v,
+        &["model", "model_id", "model_name", "model_name_or_path"],
+    );
+    let base_url = find_str(
+        &v,
+        &["base_url", "endpoint", "api_base", "url", "server_url"],
+    );
     Ok(ProviderSetup {
         api_key,
         base_url: base_url.unwrap_or_else(default_base_url),
@@ -486,7 +491,11 @@ fn parse_text_provider(content: &str) -> Result<ProviderSetup> {
             api_key = Some(line.to_string());
         }
     }
-    let api_key = api_key.ok_or_else(|| anyhow::anyhow!("no API key found in provider file (expected api_key= or a bare nvapi-... line)"))?;
+    let api_key = api_key.ok_or_else(|| {
+        anyhow::anyhow!(
+            "no API key found in provider file (expected api_key= or a bare nvapi-... line)"
+        )
+    })?;
     Ok(ProviderSetup {
         api_key,
         base_url: base_url.unwrap_or_else(default_base_url),
@@ -526,7 +535,8 @@ base_url = "https://integrate.api.nvidia.com/v1"
 
     #[test]
     fn provider_json_nested() {
-        let content = r#"{"nvidia": {"api_key": "nvapi-json", "model_id": "qwen/qwen2.5-72b-instruct"}}"#;
+        let content =
+            r#"{"nvidia": {"api_key": "nvapi-json", "model_id": "qwen/qwen2.5-72b-instruct"}}"#;
         let dir = std::env::temp_dir().join(format!("ncprov2-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("provider.json");
@@ -596,7 +606,6 @@ pub fn save_provider(setup: &ProviderSetup) -> Result<()> {
         setup.model.as_deref().map(esc).unwrap_or_else(|| "\"\"".into()),
         esc(&setup.base_url),
     );
-    std::fs::write(&path, content)
-        .with_context(|| format!("writing {}", path.display()))?;
+    std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }

@@ -80,11 +80,17 @@ async fn enumerates_a_live_directory_and_separates_real_grants_from_noise() {
         .expect("ad enumeration");
 
     // ---- the directory was actually read --------------------------------
-    assert_eq!(res.anonymous_bind, true, "the fixture accepts anonymous bind");
+    assert_eq!(
+        res.anonymous_bind, true,
+        "the fixture accepts anonymous bind"
+    );
     assert_eq!(res.domain.as_deref(), Some("corp.local"));
     assert_eq!(res.naming_context.as_deref(), Some("DC=corp,DC=local"));
     assert_eq!(res.netbios_domain.as_deref(), Some("CORP"));
-    assert!(res.requests_issued > 0, "the enumeration issued no requests");
+    assert!(
+        res.requests_issued > 0,
+        "the enumeration issued no requests"
+    );
 
     // The accounts and groups the fixture serves.
     assert!(
@@ -95,7 +101,10 @@ async fn enumerates_a_live_directory_and_separates_real_grants_from_noise() {
     assert!(res.groups.iter().any(|g| g.name == "Domain Admins"));
     assert!(res.computers.iter().any(|c| c.name == "DC01"));
     assert!(res.ous.iter().any(|o| o.name == "Service"));
-    assert!(res.domain_controllers.iter().any(|d| d == "dc01.corp.local"));
+    assert!(res
+        .domain_controllers
+        .iter()
+        .any(|d| d == "dc01.corp.local"));
 
     // ---- the DCSync grant ----------------------------------------------
     let dcsync: Vec<_> = res
@@ -184,7 +193,10 @@ async fn enumerates_a_live_directory_and_separates_real_grants_from_noise() {
         .find(|p| p.principal == "svc_backup")
         .expect("svc_backup reaches Domain Admins through Backup Operators");
     assert_eq!(path.target_group, "Domain Admins");
-    assert_eq!(path.path, vec!["svc_backup", "Backup Operators", "Domain Admins"]);
+    assert_eq!(
+        path.path,
+        vec!["svc_backup", "Backup Operators", "Domain Admins"]
+    );
     assert!(
         res.group_paths
             .iter()
@@ -235,7 +247,10 @@ async fn enumerates_a_live_directory_and_separates_real_grants_from_noise() {
         findings.iter().map(|f| &f.title).collect::<Vec<_>>()
     );
     for f in &findings {
-        assert!(!f.evidence.trim().is_empty(), "a finding without evidence: {f:?}");
+        assert!(
+            !f.evidence.trim().is_empty(),
+            "a finding without evidence: {f:?}"
+        );
         assert!(
             f.next_steps.iter().any(|s| !s.trim().is_empty()),
             "a finding without a remediation step: {f:?}"
@@ -263,7 +278,11 @@ async fn an_unauthenticated_directory_is_still_enumerated_and_says_so() {
     // the refused credential bind is recorded rather than silently ignored.
     assert!(res.anonymous_bind);
     assert!(
-        res.notes.is_empty() || !res.notes.iter().any(|n| n.contains("no credentials supplied")),
+        res.notes.is_empty()
+            || !res
+                .notes
+                .iter()
+                .any(|n| n.contains("no credentials supplied")),
         "the credentials were supplied"
     );
     assert!(!res.users.is_empty());
@@ -312,10 +331,7 @@ async fn the_local_privilege_escalation_surface_is_read_from_the_running_host() 
     let res = privesc_enum().await;
 
     assert!(!res.host.trim().is_empty(), "the host was not identified");
-    assert!(
-        !res.os.trim().is_empty(),
-        "the platform was not identified"
-    );
+    assert!(!res.os.trim().is_empty(), "the platform was not identified");
     assert!(
         !res.checks_run.is_empty(),
         "no checks ran, so a clean result would be meaningless"
@@ -328,8 +344,14 @@ async fn the_local_privilege_escalation_surface_is_read_from_the_running_host() 
     // Every finding must be traceable to something the module read, and
     // must carry a remediation. A finding without evidence is a phantom.
     for f in &res.findings {
-        assert!(!f.evidence.trim().is_empty(), "a finding without evidence: {f:?}");
-        assert!(!f.remediation.trim().is_empty(), "a finding without a fix: {f:?}");
+        assert!(
+            !f.evidence.trim().is_empty(),
+            "a finding without evidence: {f:?}"
+        );
+        assert!(
+            !f.remediation.trim().is_empty(),
+            "a finding without a fix: {f:?}"
+        );
         assert!(
             matches!(
                 f.confidence.as_str(),

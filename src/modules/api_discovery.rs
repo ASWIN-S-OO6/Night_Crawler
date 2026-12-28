@@ -114,13 +114,28 @@ const API_BASE_PATHS: &[&str] = &[
 
 /// Technology-specific API paths
 const TECH_API_PATHS: &[(&str, &[&str])] = &[
-    ("spring", &["/actuator", "/actuator/health", "/actuator/info", "/actuator/httptrace", "/actuator/mappings"]),
+    (
+        "spring",
+        &[
+            "/actuator",
+            "/actuator/health",
+            "/actuator/info",
+            "/actuator/httptrace",
+            "/actuator/mappings",
+        ],
+    ),
     ("express", &["/api", "/api/v1", "/health", "/ready"]),
     ("django", &["/api", "/api/v1", "/admin/api", "/rest"]),
-    ("laravel", &["/api", "/api/v1", "/api/v2", "/sanctum/csrf-cookie"]),
+    (
+        "laravel",
+        &["/api", "/api/v1", "/api/v2", "/sanctum/csrf-cookie"],
+    ),
     ("rails", &["/api", "/api/v1", "/api/v2", "/graphql"]),
     ("node", &["/api", "/api/v1", "/health", "/metrics"]),
-    ("golang", &["/api", "/api/v1", "/health", "/metrics", "/debug/pprof"]),
+    (
+        "golang",
+        &["/api", "/api/v1", "/health", "/metrics", "/debug/pprof"],
+    ),
     ("fastapi", &["/docs", "/redoc", "/openapi.json", "/api/v1"]),
     ("flask", &["/api", "/api/v1", "/health"]),
 ];
@@ -177,7 +192,7 @@ pub async fn discover_apis(
     for base in bases {
         let tech_hints = detect_technology(&client, base).await;
         technology_hints.extend(tech_hints.clone());
-        
+
         let endpoints = check_common_api_paths(&client, base, &tech_hints).await;
         all_endpoints.extend(endpoints);
     }
@@ -202,7 +217,11 @@ pub async fn discover_apis(
         spec_urls,
         graphql_endpoints,
         websocket_endpoints,
-        technology_hints: technology_hints.into_iter().collect::<HashSet<_>>().into_iter().collect(),
+        technology_hints: technology_hints
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -213,11 +232,15 @@ async fn check_spec_paths(client: &Client, base: &str) -> Vec<(String, String)> 
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         if let Ok(resp) = client.get(&url).send().await {
             if resp.status().is_success() {
-                let content_type = resp.headers()
+                let content_type = resp
+                    .headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
-                let spec_type = if content_type.contains("yaml") || url.ends_with(".yaml") || url.ends_with(".yml") {
+                let spec_type = if content_type.contains("yaml")
+                    || url.ends_with(".yaml")
+                    || url.ends_with(".yml")
+                {
                     "openapi-yaml"
                 } else {
                     "openapi-json"
@@ -230,7 +253,11 @@ async fn check_spec_paths(client: &Client, base: &str) -> Vec<(String, String)> 
 }
 
 /// Parse OpenAPI/Swagger spec and extract endpoints
-async fn parse_openapi_spec(client: &Client, spec_url: &str, spec_type: &str) -> Result<Vec<ApiEndpoint>> {
+async fn parse_openapi_spec(
+    client: &Client,
+    spec_url: &str,
+    spec_type: &str,
+) -> Result<Vec<ApiEndpoint>> {
     let text = client.get(spec_url).send().await?.text().await?;
     let mut endpoints = Vec::new();
 
@@ -256,22 +283,38 @@ fn extract_endpoints_from_openapi(spec: &serde_json::Value, spec_url: &str) -> V
         for (path, methods) in paths {
             if let Some(methods_obj) = methods.as_object() {
                 for (method, details) in methods_obj {
-                    if ["get", "post", "put", "patch", "delete", "head", "options", "trace"].contains(&method.to_lowercase().as_str()) {
+                    if [
+                        "get", "post", "put", "patch", "delete", "head", "options", "trace",
+                    ]
+                    .contains(&method.to_lowercase().as_str())
+                    {
                         let mut params = Vec::new();
-                        
+
                         // Extract parameters
-                        if let Some(params_arr) = details.get("parameters").and_then(|p| p.as_array()) {
+                        if let Some(params_arr) =
+                            details.get("parameters").and_then(|p| p.as_array())
+                        {
                             for param in params_arr {
                                 if let (Some(name), Some(in_loc)) = (
                                     param.get("name").and_then(|n| n.as_str()),
-                                    param.get("in").and_then(|i| i.as_str())
+                                    param.get("in").and_then(|i| i.as_str()),
                                 ) {
                                     params.push(ApiParameter {
                                         name: name.to_string(),
                                         param_type: in_loc.to_string(),
-                                        data_type: param.get("schema").and_then(|s| s.get("type")).and_then(|t| t.as_str()).map(|s| s.to_string()),
-                                        required: param.get("required").and_then(|r| r.as_bool()).unwrap_or(false),
-                                        description: param.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()),
+                                        data_type: param
+                                            .get("schema")
+                                            .and_then(|s| s.get("type"))
+                                            .and_then(|t| t.as_str())
+                                            .map(|s| s.to_string()),
+                                        required: param
+                                            .get("required")
+                                            .and_then(|r| r.as_bool())
+                                            .unwrap_or(false),
+                                        description: param
+                                            .get("description")
+                                            .and_then(|d| d.as_str())
+                                            .map(|s| s.to_string()),
                                     });
                                 }
                             }
@@ -279,15 +322,23 @@ fn extract_endpoints_from_openapi(spec: &serde_json::Value, spec_url: &str) -> V
 
                         // Extract request body
                         if let Some(req_body) = details.get("requestBody") {
-                            if let Some(content) = req_body.get("content").and_then(|c| c.as_object()) {
+                            if let Some(content) =
+                                req_body.get("content").and_then(|c| c.as_object())
+                            {
                                 for (mime_type, schema) in content {
                                     if let Some(schema_obj) = schema.get("schema") {
                                         params.push(ApiParameter {
                                             name: "body".to_string(),
                                             param_type: "body".to_string(),
                                             data_type: Some(mime_type.to_string()),
-                                            required: req_body.get("required").and_then(|r| r.as_bool()).unwrap_or(false),
-                                            description: req_body.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()),
+                                            required: req_body
+                                                .get("required")
+                                                .and_then(|r| r.as_bool())
+                                                .unwrap_or(false),
+                                            description: req_body
+                                                .get("description")
+                                                .and_then(|d| d.as_str())
+                                                .map(|s| s.to_string()),
                                         });
                                     }
                                 }
@@ -295,13 +346,26 @@ fn extract_endpoints_from_openapi(spec: &serde_json::Value, spec_url: &str) -> V
                         }
 
                         endpoints.push(ApiEndpoint {
-                            url: format!("{}{}", spec_url.trim_end_matches("/swagger.json").trim_end_matches("/openapi.json").trim_end_matches("/api-docs"), path),
+                            url: format!(
+                                "{}{}",
+                                spec_url
+                                    .trim_end_matches("/swagger.json")
+                                    .trim_end_matches("/openapi.json")
+                                    .trim_end_matches("/api-docs"),
+                                path
+                            ),
                             method: method.to_uppercase(),
                             path: path.to_string(),
                             api_type: ApiType::Rest,
                             spec_url: Some(spec_url.to_string()),
-                            title: details.get("summary").and_then(|s| s.as_str()).map(|s| s.to_string()),
-                            description: details.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()),
+                            title: details
+                                .get("summary")
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string()),
+                            description: details
+                                .get("description")
+                                .and_then(|d| d.as_str())
+                                .map(|s| s.to_string()),
                             parameters: params,
                             auth_required: details.get("security").is_some(),
                             source: "swagger".to_string(),
@@ -318,7 +382,7 @@ fn extract_endpoints_from_openapi(spec: &serde_json::Value, spec_url: &str) -> V
 /// Check for GraphQL endpoint
 async fn check_graphql(client: &Client, base: &str) -> Option<String> {
     let test_query = r#"{"query": "{ __schema { queryType { name } } }"}"#;
-    
+
     for path in ["/graphql", "/graphql/", "/api/graphql", "/v1/graphql"] {
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         if let Ok(resp) = client
@@ -386,20 +450,31 @@ async fn introspect_graphql(client: &Client, url: &str) -> Result<Vec<ApiEndpoin
     Ok(endpoints)
 }
 
-fn extract_graphql_fields(type_obj: &serde_json::Value, op_type: &str, url: &str, endpoints: &mut Vec<ApiEndpoint>) {
+fn extract_graphql_fields(
+    type_obj: &serde_json::Value,
+    op_type: &str,
+    url: &str,
+    endpoints: &mut Vec<ApiEndpoint>,
+) {
     if let Some(fields) = type_obj.get("fields").and_then(|f| f.as_array()) {
         for field in fields {
             let mut params = Vec::new();
             if let Some(args) = field.get("args").and_then(|a| a.as_array()) {
                 for arg in args {
-                    if let (Some(name), Some(type_obj)) = (arg.get("name").and_then(|n| n.as_str()), arg.get("type")) {
+                    if let (Some(name), Some(type_obj)) =
+                        (arg.get("name").and_then(|n| n.as_str()), arg.get("type"))
+                    {
                         let type_name = extract_graphql_type_name(type_obj);
                         params.push(ApiParameter {
                             name: name.to_string(),
                             param_type: "argument".to_string(),
                             data_type: Some(type_name),
-                            required: type_obj.get("kind").and_then(|k| k.as_str()) == Some("NON_NULL"),
-                            description: arg.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()),
+                            required: type_obj.get("kind").and_then(|k| k.as_str())
+                                == Some("NON_NULL"),
+                            description: arg
+                                .get("description")
+                                .and_then(|d| d.as_str())
+                                .map(|s| s.to_string()),
                         });
                     }
                 }
@@ -408,11 +483,21 @@ fn extract_graphql_fields(type_obj: &serde_json::Value, op_type: &str, url: &str
             endpoints.push(ApiEndpoint {
                 url: url.to_string(),
                 method: "POST".to_string(),
-                path: format!("{} {}", op_type, field.get("name").and_then(|n| n.as_str()).unwrap_or("")),
+                path: format!(
+                    "{} {}",
+                    op_type,
+                    field.get("name").and_then(|n| n.as_str()).unwrap_or("")
+                ),
                 api_type: ApiType::Graphql,
                 spec_url: Some(url.to_string()),
-                title: field.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()),
-                description: field.get("description").and_then(|d| d.as_str()).map(|s| s.to_string()),
+                title: field
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.to_string()),
+                description: field
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.to_string()),
                 parameters: params,
                 auth_required: false, // Would need auth analysis
                 source: "graphql".to_string(),
@@ -427,7 +512,11 @@ fn extract_graphql_type_name(type_obj: &serde_json::Value) -> String {
     } else if let Some(of_type) = type_obj.get("ofType") {
         format!("{}!", extract_graphql_type_name(of_type))
     } else {
-        type_obj.get("kind").and_then(|k| k.as_str()).unwrap_or("Unknown").to_string()
+        type_obj
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or("Unknown")
+            .to_string()
     }
 }
 
@@ -437,7 +526,8 @@ async fn check_websocket(client: &Client, base: &str) -> Option<String> {
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         // Try HTTP GET first to see if it's a WebSocket endpoint
         if let Ok(resp) = client.get(&url).send().await {
-            let upgrade = resp.headers()
+            let upgrade = resp
+                .headers()
                 .get("upgrade")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
@@ -456,44 +546,83 @@ async fn check_websocket(client: &Client, base: &str) -> Option<String> {
 /// Detect technology stack from HTTP responses
 async fn detect_technology(client: &Client, base: &str) -> Vec<String> {
     let mut hints = Vec::new();
-    
+
     if let Ok(resp) = client.get(base).send().await {
         let headers = resp.headers();
-        let server = headers.get("server").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-        let powered_by = headers.get("x-powered-by").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-        
+        let server = headers
+            .get("server")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let powered_by = headers
+            .get("x-powered-by")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+
         // Server header hints
-        if server.contains("nginx") { hints.push("nginx".to_string()); }
-        if server.contains("apache") { hints.push("apache".to_string()); }
-        if server.contains("cloudflare") { hints.push("cloudflare".to_string()); }
-        if server.contains("iis") { hints.push("iis".to_string()); }
-        if server.contains("kestrel") { hints.push("dotnet".to_string()); }
-        
+        if server.contains("nginx") {
+            hints.push("nginx".to_string());
+        }
+        if server.contains("apache") {
+            hints.push("apache".to_string());
+        }
+        if server.contains("cloudflare") {
+            hints.push("cloudflare".to_string());
+        }
+        if server.contains("iis") {
+            hints.push("iis".to_string());
+        }
+        if server.contains("kestrel") {
+            hints.push("dotnet".to_string());
+        }
+
         // X-Powered-By hints
-        if powered_by.contains("express") { hints.push("express".to_string()); }
-        if powered_by.contains("php") { hints.push("php".to_string()); }
-        if powered_by.contains("servlet") { hints.push("java".to_string()); }
-        if powered_by.contains("asp.net") { hints.push("aspnet".to_string()); }
-        if powered_by.contains("next.js") { hints.push("nextjs".to_string()); }
-        
+        if powered_by.contains("express") {
+            hints.push("express".to_string());
+        }
+        if powered_by.contains("php") {
+            hints.push("php".to_string());
+        }
+        if powered_by.contains("servlet") {
+            hints.push("java".to_string());
+        }
+        if powered_by.contains("asp.net") {
+            hints.push("aspnet".to_string());
+        }
+        if powered_by.contains("next.js") {
+            hints.push("nextjs".to_string());
+        }
+
         // Check for framework-specific headers
-        if headers.get("x-drupal-cache").is_some() { hints.push("drupal".to_string()); }
-        if headers.get("x-generator").is_some() { hints.push("cms".to_string()); }
+        if headers.get("x-drupal-cache").is_some() {
+            hints.push("drupal".to_string());
+        }
+        if headers.get("x-generator").is_some() {
+            hints.push("cms".to_string());
+        }
     }
-    
+
     hints
 }
 
 /// Check common API paths based on detected technology
-async fn check_common_api_paths(client: &Client, base: &str, tech_hints: &[String]) -> Vec<ApiEndpoint> {
+async fn check_common_api_paths(
+    client: &Client,
+    base: &str,
+    tech_hints: &[String],
+) -> Vec<ApiEndpoint> {
     let mut endpoints = Vec::new();
     let base = base.trim_end_matches('/');
-    
+
     // Check generic API paths
     for path in API_BASE_PATHS {
         let url = format!("{}{}", base, path);
         if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() || resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            if resp.status().is_success()
+                || resp.status().as_u16() == 401
+                || resp.status().as_u16() == 403
+            {
                 endpoints.push(ApiEndpoint {
                     url: url.clone(),
                     method: "GET".to_string(),
@@ -501,7 +630,10 @@ async fn check_common_api_paths(client: &Client, base: &str, tech_hints: &[Strin
                     api_type: ApiType::Rest,
                     spec_url: None,
                     title: None,
-                    description: Some(format!("API base path discovered (status: {})", resp.status())),
+                    description: Some(format!(
+                        "API base path discovered (status: {})",
+                        resp.status()
+                    )),
                     parameters: Vec::new(),
                     auth_required: resp.status().as_u16() == 401 || resp.status().as_u16() == 403,
                     source: "common-paths".to_string(),
@@ -509,14 +641,17 @@ async fn check_common_api_paths(client: &Client, base: &str, tech_hints: &[Strin
             }
         }
     }
-    
+
     // Check technology-specific paths
     for (tech, paths) in TECH_API_PATHS {
         if tech_hints.iter().any(|h| h.contains(tech)) || tech_hints.is_empty() {
             for path in *paths {
                 let url = format!("{}{}", base, path);
                 if let Ok(resp) = client.get(&url).send().await {
-                    if resp.status().is_success() || resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                    if resp.status().is_success()
+                        || resp.status().as_u16() == 401
+                        || resp.status().as_u16() == 403
+                    {
                         endpoints.push(ApiEndpoint {
                             url: url.clone(),
                             method: "GET".to_string(),
@@ -524,9 +659,14 @@ async fn check_common_api_paths(client: &Client, base: &str, tech_hints: &[Strin
                             api_type: ApiType::Rest,
                             spec_url: None,
                             title: Some(format!("{} API endpoint", tech)),
-                            description: Some(format!("{} endpoint (status: {})", tech, resp.status())),
+                            description: Some(format!(
+                                "{} endpoint (status: {})",
+                                tech,
+                                resp.status()
+                            )),
                             parameters: Vec::new(),
-                            auth_required: resp.status().as_u16() == 401 || resp.status().as_u16() == 403,
+                            auth_required: resp.status().as_u16() == 401
+                                || resp.status().as_u16() == 403,
                             source: "tech-specific".to_string(),
                         });
                     }
@@ -534,7 +674,7 @@ async fn check_common_api_paths(client: &Client, base: &str, tech_hints: &[Strin
             }
         }
     }
-    
+
     endpoints
 }
 
@@ -543,8 +683,14 @@ fn extract_js_from_js_body(body: &str) -> Option<String> {
     if body.len() > 100000 {
         return None; // Too large
     }
-    if body.contains("fetch(") || body.contains("axios") || body.contains("XMLHttpRequest") || 
-       body.contains("graphql") || body.contains("api/") || body.contains("/v1/") || body.contains("/v2/") {
+    if body.contains("fetch(")
+        || body.contains("axios")
+        || body.contains("XMLHttpRequest")
+        || body.contains("graphql")
+        || body.contains("api/")
+        || body.contains("/v1/")
+        || body.contains("/v2/")
+    {
         Some(body.to_string())
     } else {
         None
@@ -561,7 +707,7 @@ fn extract_js_from_http(http: &HttpInfo) -> Option<String> {
 fn extract_api_from_js(js: &str, base_url: &str) -> Vec<ApiEndpoint> {
     let mut endpoints = Vec::new();
     let base = base_url.trim_end_matches('/');
-    
+
     // Regex patterns for API calls
     let patterns = [
         // fetch('/api/...')
@@ -579,7 +725,7 @@ fn extract_api_from_js(js: &str, base_url: &str) -> Vec<ApiEndpoint> {
         // GraphQL
         r#"['"](/graphql[^'"`]*)['"]"#,
     ];
-    
+
     for pattern in &patterns {
         if let Ok(re) = Regex::new(pattern) {
             for cap in re.captures_iter(js) {
@@ -591,7 +737,11 @@ fn extract_api_from_js(js: &str, base_url: &str) -> Vec<ApiEndpoint> {
                             url,
                             method: "GET".to_string(), // Default, unknown from static analysis
                             path: path_str.to_string(),
-                            api_type: if path_str.contains("graphql") { ApiType::Graphql } else { ApiType::Rest },
+                            api_type: if path_str.contains("graphql") {
+                                ApiType::Graphql
+                            } else {
+                                ApiType::Rest
+                            },
                             spec_url: None,
                             title: None,
                             description: Some("Discovered via JavaScript analysis".to_string()),
@@ -604,11 +754,11 @@ fn extract_api_from_js(js: &str, base_url: &str) -> Vec<ApiEndpoint> {
             }
         }
     }
-    
+
     // Deduplicate
     let mut seen = HashSet::new();
     endpoints.retain(|e| seen.insert(e.path.clone()));
-    
+
     endpoints
 }
 
@@ -620,8 +770,9 @@ mod tests {
     fn test_extract_graphql_type_name() {
         let obj = serde_json::json!({"name": "String", "kind": "SCALAR"});
         assert_eq!(extract_graphql_type_name(&obj), "String");
-        
-        let obj = serde_json::json!({"kind": "NON_NULL", "ofType": {"name": "String", "kind": "SCALAR"}});
+
+        let obj =
+            serde_json::json!({"kind": "NON_NULL", "ofType": {"name": "String", "kind": "SCALAR"}});
         assert_eq!(extract_graphql_type_name(&obj), "String!");
     }
 

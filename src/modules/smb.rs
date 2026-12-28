@@ -135,9 +135,8 @@ pub async fn smb_enum(ip: IpAddr) -> Result<SmbResults> {
             ));
             // Fall back to the tree-connect path: even when the RPC pipe is
             // unavailable, the administrative shares can still be probed.
-            res.notes.push(
-                "fell back to probing the well-known administrative shares directly".into(),
-            );
+            res.notes
+                .push("fell back to probing the well-known administrative shares directly".into());
             probe_admin_shares(&client, &server, &mut res).await?;
             return Ok(res);
         }
@@ -153,7 +152,11 @@ pub async fn smb_enum(ip: IpAddr) -> Result<SmbResults> {
     // ---- Classify the shares ---------------------------------------------
     let mut disk_shares: Vec<String> = Vec::new();
     for s in &shares {
-        let name = s.netname.as_ref().map(|v| v.to_string()).unwrap_or_default();
+        let name = s
+            .netname
+            .as_ref()
+            .map(|v| v.to_string())
+            .unwrap_or_default();
         if name.is_empty() {
             continue;
         }
@@ -220,16 +223,20 @@ pub async fn smb_enum(ip: IpAddr) -> Result<SmbResults> {
         let unc = match UncPath::from_str(&format!(r"\\{}\{}", server, share)) {
             Ok(p) => p,
             Err(e) => {
-                res.notes
-                    .push(format!("could not build the UNC path for share {}: {}", share, e));
+                res.notes.push(format!(
+                    "could not build the UNC path for share {}: {}",
+                    share, e
+                ));
                 continue;
             }
         };
         // The session is already established on IPC$; connecting to the
         // disk share reuses the same credentials.
         if let Err(e) = client.share_connect(&unc, "", String::new()).await {
-            res.notes
-                .push(format!("could not connect to the disk share {}: {}", share, e));
+            res.notes.push(format!(
+                "could not connect to the disk share {}: {}",
+                share, e
+            ));
             continue;
         }
         match read_share_listing(&client, &unc).await {
@@ -244,9 +251,10 @@ pub async fn smb_enum(ip: IpAddr) -> Result<SmbResults> {
                     res.listing.push((share.clone(), entry));
                 }
             }
-            Err(e) => res
-                .notes
-                .push(format!("could not read the top level of share {}: {}", share, e)),
+            Err(e) => res.notes.push(format!(
+                "could not read the top level of share {}: {}",
+                share, e
+            )),
         }
     }
 
@@ -264,11 +272,7 @@ pub async fn smb_enum(ip: IpAddr) -> Result<SmbResults> {
 ///
 /// This is a fallback, not a substitute: it proves whether the shares
 /// exist and are listable, but it cannot enumerate the share list.
-async fn probe_admin_shares(
-    client: &Client,
-    server: &str,
-    res: &mut SmbResults,
-) -> Result<()> {
+async fn probe_admin_shares(client: &Client, server: &str, res: &mut SmbResults) -> Result<()> {
     let ipc = UncPath::from_str(&format!(r"\\{}\IPC$", server))
         .map_err(|e| anyhow::anyhow!("could not build the IPC$ UNC path for {}: {}", server, e))?;
     match client.share_connect(&ipc, "", String::new()).await {
@@ -294,8 +298,10 @@ async fn probe_admin_shares(
         let unc = match UncPath::from_str(&format!(r"\\{}\{}", server, share)) {
             Ok(p) => p,
             Err(e) => {
-                res.notes
-                    .push(format!("could not build the UNC path for share {}: {}", share, e));
+                res.notes.push(format!(
+                    "could not build the UNC path for share {}: {}",
+                    share, e
+                ));
                 continue;
             }
         };
@@ -314,9 +320,10 @@ async fn probe_admin_shares(
                     res.listing.push((share.to_string(), entry));
                 }
             }
-            Err(e) => res
-                .notes
-                .push(format!("could not read the top level of share {}: {}", share, e)),
+            Err(e) => res.notes.push(format!(
+                "could not read the top level of share {}: {}",
+                share, e
+            )),
         }
     }
 
@@ -392,7 +399,10 @@ mod tests {
         assert!(MAX_SHARES_READ > 0);
         assert!(MAX_ENTRIES_PER_SHARE > 0);
         assert!(MAX_SHARES_READ <= 100, "the share cap must stay bounded");
-        assert!(MAX_ENTRIES_PER_SHARE <= 1000, "the entry cap must stay bounded");
+        assert!(
+            MAX_ENTRIES_PER_SHARE <= 1000,
+            "the entry cap must stay bounded"
+        );
     }
 
     #[test]

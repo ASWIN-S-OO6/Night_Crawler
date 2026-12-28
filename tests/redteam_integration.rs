@@ -469,10 +469,7 @@ async fn detects_real_sql_injection() {
     // The /item endpoint merely echoes the identifier back. It must NOT be
     // reported as injectable — that is the classic false positive.
     assert!(
-        !results
-            .sqli
-            .iter()
-            .any(|t| t.target_url.contains("/item")),
+        !results.sqli.iter().any(|t| t.target_url.contains("/item")),
         "an endpoint that only echoes its input must not be reported as SQLi: {:?}",
         results
             .sqli
@@ -501,14 +498,18 @@ async fn detects_real_unauthenticated_object_access_and_idor() {
     assert!(
         techniques
             .iter()
-            .any(|t| t.contains("missing authentication") || t.contains("IDOR") || t.contains("idor")),
+            .any(|t| t.contains("missing authentication")
+                || t.contains("IDOR")
+                || t.contains("idor")),
         "expected unauthenticated-access or IDOR findings, got {:?}",
         techniques
     );
     let f = &results.access_control[0];
     assert!(f.evidence.contains("/item"));
-    assert!(f.severity == night_crawler::types::Severity::High
-        || f.severity == night_crawler::types::Severity::Critical);
+    assert!(
+        f.severity == night_crawler::types::Severity::High
+            || f.severity == night_crawler::types::Severity::Critical
+    );
 }
 
 /// A *different* record per identifier is a real IDOR and must be reported.
@@ -533,7 +534,11 @@ async fn detects_real_idor_with_distinct_records() {
     );
     let idor = idor.unwrap();
     assert!(idor.target_url.contains("/profile"));
-    assert!(idor.evidence.contains("alice") || idor.evidence.contains("bob") || idor.evidence.contains("still differ"));
+    assert!(
+        idor.evidence.contains("alice")
+            || idor.evidence.contains("bob")
+            || idor.evidence.contains("still differ")
+    );
 }
 
 /// Reflection into a real HTML response is XSS and must be reported.
@@ -560,7 +565,11 @@ async fn detects_real_reflected_xss_in_html() {
             .collect::<Vec<_>>()
     );
     let xss = xss.unwrap();
-    assert!(xss.evidence.contains("text/html"), "evidence must cite the content type: {}", xss.evidence);
+    assert!(
+        xss.evidence.contains("text/html"),
+        "evidence must cite the content type: {}",
+        xss.evidence
+    );
 }
 
 /// A JSON API that echoes the parameter is NOT a script sink.
@@ -571,10 +580,7 @@ async fn does_not_report_xss_in_json_responses() {
     let results = run_suite(&ctx, Suite::Xss).await;
 
     assert!(
-        !results
-            .xss
-            .iter()
-            .any(|t| t.target_url.contains("/item")),
+        !results.xss.iter().any(|t| t.target_url.contains("/item")),
         "a payload reflected into application/json is not XSS: {:?}",
         results
             .xss
@@ -646,7 +652,11 @@ async fn detects_real_crlf_header_injection() {
     );
     let crlf = crlf.unwrap();
     assert!(crlf.target_url.contains("/setheader"));
-    assert!(crlf.evidence.contains("X-NC-Injected"), "evidence must cite the injected header: {}", crlf.evidence);
+    assert!(
+        crlf.evidence.contains("X-NC-Injected"),
+        "evidence must cite the injected header: {}",
+        crlf.evidence
+    );
 }
 
 /// The probe order must be deterministic.
@@ -758,10 +768,11 @@ async fn detects_real_server_side_template_injection() {
     let ctx = ctx_for(&server);
     let results = run_suite(&ctx, Suite::Injection).await;
 
-    let ssti = results
-        .injection
-        .iter()
-        .find(|t| t.technique.to_ascii_lowercase().contains("template injection"));
+    let ssti = results.injection.iter().find(|t| {
+        t.technique
+            .to_ascii_lowercase()
+            .contains("template injection")
+    });
 
     assert!(
         ssti.is_some(),
@@ -769,7 +780,11 @@ async fn detects_real_server_side_template_injection() {
         results.injection
     );
     let ssti = ssti.unwrap();
-    assert!(ssti.target_url.contains("/ssti"), "wrong target: {}", ssti.target_url);
+    assert!(
+        ssti.target_url.contains("/ssti"),
+        "wrong target: {}",
+        ssti.target_url
+    );
     assert_eq!(ssti.parameter.as_deref(), Some("view"));
     assert_eq!(ssti.confidence, "CONFIRMED");
     assert!(
@@ -791,13 +806,12 @@ async fn does_not_report_ssti_for_static_page_containing_marker_digits() {
     let ctx = ctx_for(&server);
     let results = run_suite(&ctx, Suite::Injection).await;
 
-    let false_positive = results
-        .injection
-        .iter()
-        .find(|t| {
-            t.technique.to_ascii_lowercase().contains("template injection")
-                && t.target_url.contains("/static")
-        });
+    let false_positive = results.injection.iter().find(|t| {
+        t.technique
+            .to_ascii_lowercase()
+            .contains("template injection")
+            && t.target_url.contains("/static")
+    });
 
     assert!(
         false_positive.is_none(),
@@ -898,12 +912,10 @@ async fn every_request_is_accounted_for_by_the_egress_governor() {
         governed, seen_by_target
     );
     assert_eq!(
-        results.requests_issued as u64,
-        seen_by_target,
+        results.requests_issued as u64, seen_by_target,
         "the reported request count must match the traffic the target saw: \
          report claims {}, target saw {}.",
-        results.requests_issued,
-        seen_by_target
+        results.requests_issued, seen_by_target
     );
 
     // No request may escape the budget either.
@@ -1286,4 +1298,33 @@ fn ctx_for_base(base: &str) -> RedTeamContext {
 /// than its formatting.
 fn strip_emphasis(s: &str) -> String {
     s.replace("**", "").replace('*', "")
+}
+
+/// A state-changing request must never run while another one holds the
+/// host's lease. The conflict is recorded and consumes neither the target's
+/// request counter nor the operator's request budget.
+#[tokio::test]
+async fn a_competing_mutation_is_refused_without_touching_the_target() {
+    let server = start();
+    let ctx = ctx_for(&server);
+    let host = night_crawler::egress::EgressGovernor::host_key(&format!("{}/login", server.base));
+    let lease = ctx
+        .mutations
+        .acquire(&host, "another-suite", "the in-flight mutation")
+        .expect("first lease");
+
+    let before = server.requests.load(Ordering::SeqCst);
+    let refused = ctx.post_form(&format!("{}/login", server.base), &[]).await;
+    assert!(refused.is_none(), "the competing mutation must be refused");
+    assert_eq!(server.requests.load(Ordering::SeqCst), before);
+    assert_eq!(ctx.mutation_denials().len(), 1);
+    assert_eq!(ctx.requests.load(Ordering::Relaxed), 0);
+
+    drop(lease);
+    let allowed = ctx.post_form(&format!("{}/login", server.base), &[]).await;
+    assert!(
+        allowed.is_some(),
+        "the mutation must run after the lease is released"
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), before + 1);
 }

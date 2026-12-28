@@ -133,6 +133,13 @@ pub struct CoverageEntry {
     pub evidence: String,
     /// Why the outcome applies (required for `ruled_out` / `not_applicable`).
     pub reason: String,
+    /// The precise tuple this observation applies to. A negative answer for
+    /// one host/path/method/actor does not close the other dimensions.
+    #[serde(default)]
+    pub observation_scope: Option<crate::evidence::ObservationScope>,
+    /// `unscoped_negative` when a negative entry carries no exact tuple.
+    #[serde(default)]
+    pub scope_warning: String,
     /// When the entry was recorded.
     pub timestamp: String,
 }
@@ -146,6 +153,12 @@ impl CoverageEntry {
             outcome,
             evidence: String::new(),
             reason: String::new(),
+            observation_scope: None,
+            scope_warning: if outcome == CoverageOutcome::NoIssueFound {
+                "unscoped_negative".into()
+            } else {
+                String::new()
+            },
             timestamp: crate::util::now_string(),
         }
     }
@@ -159,6 +172,14 @@ impl CoverageEntry {
     /// Attach the reason for the outcome.
     pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = reason.into();
+        self
+    }
+
+    /// Attach the exact observation tuple. Supplying a scope clears the
+    /// unscoped-negative warning; unlisted dimensions stay open as blind spots.
+    pub fn with_observation_scope(mut self, scope: crate::evidence::ObservationScope) -> Self {
+        self.observation_scope = Some(scope);
+        self.scope_warning.clear();
         self
     }
 
@@ -182,12 +203,7 @@ impl CoverageEntry {
             } else {
                 format!("testing was inconclusive: {}", self.reason.trim())
             };
-            return Some(format!(
-                "{} / {}: {}",
-                self.surface,
-                self.risk_area,
-                why
-            ));
+            return Some(format!("{} / {}: {}", self.surface, self.risk_area, why));
         }
         if self.outcome == CoverageOutcome::NotExercised {
             let why = if self.reason.trim().is_empty() {
@@ -195,12 +211,7 @@ impl CoverageEntry {
             } else {
                 format!("not exercised: {}", self.reason.trim())
             };
-            return Some(format!(
-                "{} / {}: {}",
-                self.surface,
-                self.risk_area,
-                why
-            ));
+            return Some(format!("{} / {}: {}", self.surface, self.risk_area, why));
         }
         if self.outcome.needs_evidence() && self.evidence.trim().is_empty() {
             return Some(format!(
@@ -354,10 +365,7 @@ impl CoverageLedger {
             return "Coverage ledger: empty — nothing has been examined yet, so no surface may be called clean.".to_string();
         }
         let counts = self.counts();
-        let parts: Vec<String> = counts
-            .iter()
-            .map(|(k, v)| format!("{k} {v}"))
-            .collect();
+        let parts: Vec<String> = counts.iter().map(|(k, v)| format!("{k} {v}")).collect();
         let gaps = self.gaps(&[]);
         format!(
             "Coverage ledger: {} entries ({}); gaps {}",
@@ -542,7 +550,10 @@ mod tests {
     fn not_exercised_round_trips_through_the_wire_name() {
         let name = CoverageOutcome::NotExercised.as_str();
         assert_eq!(name, "not_exercised");
-        assert_eq!(CoverageOutcome::parse(name), Some(CoverageOutcome::NotExercised));
+        assert_eq!(
+            CoverageOutcome::parse(name),
+            Some(CoverageOutcome::NotExercised)
+        );
         let json = serde_json::to_string(&CoverageOutcome::NotExercised).unwrap();
         assert_eq!(json, "\"not_exercised\"");
         let back: CoverageOutcome = serde_json::from_str(&json).unwrap();

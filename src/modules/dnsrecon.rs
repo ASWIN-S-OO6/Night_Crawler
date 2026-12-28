@@ -17,7 +17,11 @@ pub fn rdata_to_string(r: &RData) -> String {
         RData::AAAA(aaaa) => aaaa.0.to_string(),
         RData::CNAME(c) => strip_domain(&c.0.to_string()),
         RData::NS(ns) => strip_domain(&ns.0.to_string()),
-        RData::MX(mx) => format!("{} {}", mx.preference(), strip_domain(&mx.exchange().to_string())),
+        RData::MX(mx) => format!(
+            "{} {}",
+            mx.preference(),
+            strip_domain(&mx.exchange().to_string())
+        ),
         RData::TXT(txt) => txt.to_string().trim_matches('"').to_string(),
         RData::SOA(soa) => format!(
             "{} {} serial:{}",
@@ -123,16 +127,18 @@ pub async fn ptr_lookup(resolver: &TokioAsyncResolver, ip: IpAddr) -> Option<Str
 
 /// Detect DNS wildcarding: random subdomain resolving => wildcard present.
 pub async fn detect_wildcard(resolver: &TokioAsyncResolver, domain: &str) -> Option<String> {
-    let probe: String = format!(
-        "wildcard-probe-{}",
-        rand::thread_rng().gen::<u32>()
-    );
+    let probe: String = format!("wildcard-probe-{}", rand::thread_rng().gen::<u32>());
     let fqdn = format!("{}.{}", probe, domain);
     let ips = resolve_a(resolver, &fqdn).await;
     if ips.is_empty() {
         None
     } else {
-        Some(ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))
+        Some(
+            ips.iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
     }
 }
 
@@ -270,12 +276,21 @@ fn parse_rdata(c: &mut Cursor, rtype: u16) -> Result<String> {
         _ => {
             // unknown: hex
             let rest = &c.b[c.p.min(c.b.len())..];
-            Ok(format!("(rdata {} bytes) {:02x?}", rest.len(), &rest[..rest.len().min(48)]))
+            Ok(format!(
+                "(rdata {} bytes) {:02x?}",
+                rest.len(),
+                &rest[..rest.len().min(48)]
+            ))
         }
     }
 }
 
-fn parse_message(buf: &[u8], zone: &str, out: &mut Vec<DnsRecord>, soa_count: &mut usize) -> Result<bool> {
+fn parse_message(
+    buf: &[u8],
+    zone: &str,
+    out: &mut Vec<DnsRecord>,
+    soa_count: &mut usize,
+) -> Result<bool> {
     let mut c = Cursor { b: buf, p: 0 };
     let _id = c.u16()?;
     let _flags = c.u16()?;
@@ -285,7 +300,10 @@ fn parse_message(buf: &[u8], zone: &str, out: &mut Vec<DnsRecord>, soa_count: &m
     let _ar = c.u16()?;
 
     if an == 0 {
-        return Err(anyhow!("AXFR refused (no answers, rcode in flags = {:04x})", _flags & 0x000F));
+        return Err(anyhow!(
+            "AXFR refused (no answers, rcode in flags = {:04x})",
+            _flags & 0x000F
+        ));
     }
 
     for _ in 0..qd {
@@ -308,7 +326,10 @@ fn parse_message(buf: &[u8], zone: &str, out: &mut Vec<DnsRecord>, soa_count: &m
             *soa_count += 1;
         }
         // parse rdata strictly within its own bounds
-        let mut rcur = Cursor { b: &buf[c.p..end], p: 0 };
+        let mut rcur = Cursor {
+            b: &buf[c.p..end],
+            p: 0,
+        };
         if let Ok(val) = parse_rdata(&mut rcur, rtype) {
             let rname = match rtype {
                 2 => "NS",
@@ -324,7 +345,11 @@ fn parse_message(buf: &[u8], zone: &str, out: &mut Vec<DnsRecord>, soa_count: &m
             };
             out.push(DnsRecord {
                 rtype: rname.to_string(),
-                name: strip_domain(&if name.is_empty() { zone.to_string() } else { name }),
+                name: strip_domain(&if name.is_empty() {
+                    zone.to_string()
+                } else {
+                    name
+                }),
                 value: val,
                 ttl: None,
             });
@@ -380,7 +405,10 @@ fn read_exact_timeout(stream: &mut StdTcpStream, buf: &mut [u8]) -> std::io::Res
     while read < buf.len() {
         let n = stream.read(&mut buf[read..])?;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            ));
         }
         read += n;
     }
@@ -422,7 +450,10 @@ pub async fn dns_recon(resolver: &TokioAsyncResolver, domain: &str) -> Result<Dn
     let axfr_success = !axfr_records.is_empty();
     let wildcard = detect_wildcard(resolver, domain).await;
     let axfr_note = if axfr_success {
-        format!("Zone transfer SUCCEEDED — {} records leaked", axfr_records.len())
+        format!(
+            "Zone transfer SUCCEEDED — {} records leaked",
+            axfr_records.len()
+        )
     } else {
         axfr_note
     };
@@ -448,14 +479,25 @@ mod tests {
         let mut records: Vec<DnsRecord> = Vec::new();
         let mut soa_count = 0;
         let finished = parse_message(msg, "example.com", &mut records, &mut soa_count).unwrap();
-        println!("records: {} soa_count: {} finished: {}", records.len(), soa_count, finished);
+        println!(
+            "records: {} soa_count: {} finished: {}",
+            records.len(),
+            soa_count,
+            finished
+        );
         for r in &records {
             println!("  {} {} -> {}", r.rtype, r.name, r.value);
         }
         assert_eq!(soa_count, 2);
         assert!(finished);
-        assert!(records.iter().any(|r| r.rtype == "A" && r.value == "192.0.2.10"));
-        assert!(records.iter().any(|r| r.rtype == "TXT" && r.value.contains("v=spf1")));
-        assert!(records.iter().any(|r| r.rtype == "MX" && r.value.contains("mail.example.com")));
+        assert!(records
+            .iter()
+            .any(|r| r.rtype == "A" && r.value == "192.0.2.10"));
+        assert!(records
+            .iter()
+            .any(|r| r.rtype == "TXT" && r.value.contains("v=spf1")));
+        assert!(records
+            .iter()
+            .any(|r| r.rtype == "MX" && r.value.contains("mail.example.com")));
     }
 }

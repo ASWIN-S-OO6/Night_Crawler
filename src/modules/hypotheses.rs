@@ -185,7 +185,10 @@ fn web_hypotheses(results: &ReconResults, out: &mut Vec<AttackHypothesis>) {
         .chain(results.http.iter().map(|h| h.url.clone()))
         .filter(|u| {
             let l = u.to_ascii_lowercase();
-            l.contains("login") || l.contains("signin") || l.contains("auth") || l.contains("account")
+            l.contains("login")
+                || l.contains("signin")
+                || l.contains("auth")
+                || l.contains("account")
         })
         .take(10)
         .collect();
@@ -232,24 +235,114 @@ fn web_hypotheses(results: &ReconResults, out: &mut Vec<AttackHypothesis>) {
 /// Services that commonly provide an initial foothold:
 /// `(port, service name, why it matters, ATT&CK technique)`.
 const RISKY_SERVICES: &[(u16, &str, &str, &str)] = &[
-    (21, "FTP", "cleartext file transfer and frequently anonymous access", "T1021"),
-    (23, "Telnet", "cleartext administrative protocol with no encryption", "T1021"),
-    (25, "SMTP", "mail transfer agent — useful for reputation abuse and relay", "T1583"),
-    (135, "RPC", "Windows RPC endpoint mapper — lateral movement and remote execution", "T1021"),
-    (139, "NetBIOS", "Windows name service — shares and session enumeration", "T1018"),
-    (445, "SMB", "Windows file sharing — credential relay and remote execution", "T1021"),
-    (389, "LDAP", "directory service — user, group and policy enumeration", "T1087"),
-    (1433, "MSSQL", "database service — direct data access if exposed", "T1190"),
-    (3306, "MySQL", "database service — direct data access if exposed", "T1190"),
-    (5432, "PostgreSQL", "database service — direct data access if exposed", "T1190"),
-    (27017, "MongoDB", "document database — often unauthenticated by default", "T1190"),
-    (6379, "Redis", "key-value store — often unauthenticated by default", "T1190"),
-    (9200, "Elasticsearch", "search cluster — often unauthenticated by default", "T1190"),
-    (11211, "Memcached", "in-memory cache — often unauthenticated by default", "T1190"),
-    (3389, "RDP", "remote desktop — direct interactive access", "T1021"),
-    (5900, "VNC", "remote framebuffer — often weakly authenticated", "T1021"),
-    (5985, "WinRM", "Windows remote management — remote command execution", "T1021"),
-    (5986, "WinRM (TLS)", "Windows remote management over TLS", "T1021"),
+    (
+        21,
+        "FTP",
+        "cleartext file transfer and frequently anonymous access",
+        "T1021",
+    ),
+    (
+        23,
+        "Telnet",
+        "cleartext administrative protocol with no encryption",
+        "T1021",
+    ),
+    (
+        25,
+        "SMTP",
+        "mail transfer agent — useful for reputation abuse and relay",
+        "T1583",
+    ),
+    (
+        135,
+        "RPC",
+        "Windows RPC endpoint mapper — lateral movement and remote execution",
+        "T1021",
+    ),
+    (
+        139,
+        "NetBIOS",
+        "Windows name service — shares and session enumeration",
+        "T1018",
+    ),
+    (
+        445,
+        "SMB",
+        "Windows file sharing — credential relay and remote execution",
+        "T1021",
+    ),
+    (
+        389,
+        "LDAP",
+        "directory service — user, group and policy enumeration",
+        "T1087",
+    ),
+    (
+        1433,
+        "MSSQL",
+        "database service — direct data access if exposed",
+        "T1190",
+    ),
+    (
+        3306,
+        "MySQL",
+        "database service — direct data access if exposed",
+        "T1190",
+    ),
+    (
+        5432,
+        "PostgreSQL",
+        "database service — direct data access if exposed",
+        "T1190",
+    ),
+    (
+        27017,
+        "MongoDB",
+        "document database — often unauthenticated by default",
+        "T1190",
+    ),
+    (
+        6379,
+        "Redis",
+        "key-value store — often unauthenticated by default",
+        "T1190",
+    ),
+    (
+        9200,
+        "Elasticsearch",
+        "search cluster — often unauthenticated by default",
+        "T1190",
+    ),
+    (
+        11211,
+        "Memcached",
+        "in-memory cache — often unauthenticated by default",
+        "T1190",
+    ),
+    (
+        3389,
+        "RDP",
+        "remote desktop — direct interactive access",
+        "T1021",
+    ),
+    (
+        5900,
+        "VNC",
+        "remote framebuffer — often weakly authenticated",
+        "T1021",
+    ),
+    (
+        5985,
+        "WinRM",
+        "Windows remote management — remote command execution",
+        "T1021",
+    ),
+    (
+        5986,
+        "WinRM (TLS)",
+        "Windows remote management over TLS",
+        "T1021",
+    ),
 ];
 
 /// Hypotheses derived from open, risky services.
@@ -497,7 +590,9 @@ fn close_out(hypotheses: &mut [AttackHypothesis], results: &ReconResults) {
         // suites cannot close (CVE and identity hypotheses carry a LIKELY
         // confidence from their own derivation and must not be downgraded).
         let prior_confidence = h.confidence.clone();
-        let (status, evidence, confidence): (&str, Vec<String>, &str) = if h.technique.starts_with("SQL injection")
+        let (status, evidence, confidence): (&str, Vec<String>, &str) = if h
+            .technique
+            .starts_with("SQL injection")
         {
             if !sqli_proven.is_empty() {
                 (
@@ -613,7 +708,10 @@ fn close_out(hypotheses: &mut [AttackHypothesis], results: &ReconResults) {
             // earned during derivation is preserved.
             (
                 STATUS_UNVERIFIED,
-                vec!["Not validated in this engagement — the corresponding test was not performed.".into()],
+                vec![
+                    "Not validated in this engagement — the corresponding test was not performed."
+                        .into(),
+                ],
                 prior_confidence.as_str(),
             )
         };
@@ -729,6 +827,8 @@ mod tests {
             rejected_findings: Vec::new(),
             coverage_gaps: Vec::new(),
             completion_reason: String::new(),
+            evidence: Default::default(),
+            discovery_artifacts: Vec::new(),
         }
     }
 
@@ -739,7 +839,9 @@ mod tests {
         r.redteam.endpoints_tested = 2;
         let hs = generate(&r);
         assert!(hs.iter().any(|h| h.technique.starts_with("SQL injection")));
-        assert!(hs.iter().any(|h| h.technique.starts_with("Cross-site scripting")));
+        assert!(hs
+            .iter()
+            .any(|h| h.technique.starts_with("Cross-site scripting")));
         // IDs are assigned sequentially.
         assert_eq!(hs[0].id, "H-001");
     }

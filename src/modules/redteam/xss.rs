@@ -113,7 +113,9 @@ pub async fn run(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTe
                 break;
             }
             let url = set_param(&target.url, &target.param, &p.value);
-            let Some(resp) = super::sqli::request(ctx, &url).await else { continue };
+            let Some(resp) = super::sqli::request(ctx, &url).await else {
+                continue;
+            };
 
             // Reflection only becomes XSS when the response is actually
             // rendered as HTML. A payload echoed into `application/json` or
@@ -204,11 +206,15 @@ async fn stored_xss(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTea
             continue;
         }
         let submit = set_param(&target.url, &target.param, &marker);
-        let Some(_) = super::sqli::request(ctx, &submit).await else { continue };
+        let Some(_) = super::sqli::request(ctx, &submit).await else {
+            continue;
+        };
 
         // Re-fetch without the marker — if it is still there, it was stored.
         let clean = set_param(&target.url, &target.param, "1");
-        let Some(resp) = super::sqli::request(ctx, &clean).await else { continue };
+        let Some(resp) = super::sqli::request(ctx, &clean).await else {
+            continue;
+        };
         if resp.body.contains(&marker) {
             findings.push(RedTeamTest {
                 category: redteam_cat::XSS.to_string(),
@@ -353,8 +359,20 @@ fn looks_like_persisted_field(param: &str) -> bool {
     let p = param.to_ascii_lowercase();
     matches!(
         p.as_str(),
-        "name" | "title" | "comment" | "message" | "body" | "text" | "content" | "description"
-            | "subject" | "note" | "nickname" | "display_name" | "full_name" | "label"
+        "name"
+            | "title"
+            | "comment"
+            | "message"
+            | "body"
+            | "text"
+            | "content"
+            | "description"
+            | "subject"
+            | "note"
+            | "nickname"
+            | "display_name"
+            | "full_name"
+            | "label"
     )
 }
 
@@ -380,7 +398,11 @@ mod tests {
     #[test]
     fn detects_encoded_marker() {
         // Payload filtered but marker reflected → encoded/filtered.
-        assert!(is_encoded("<p>MARK123</p>", "MARK123", "<script>MARK123</script>"));
+        assert!(is_encoded(
+            "<p>MARK123</p>",
+            "MARK123",
+            "<script>MARK123</script>"
+        ));
         // Payload intact → executable.
         assert!(!is_encoded(
             "<script>MARK123</script>",

@@ -143,6 +143,77 @@ pub struct ExplorationIntent {
     pub round: usize,
 }
 
+/// A validated reason to wait instead of manufacturing work.
+///
+/// Waiting is only legitimate when every remaining useful step depends on
+/// existing prerequisites. It never proves completion and never closes a gap.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanningWait {
+    pub prerequisite_ids: Vec<String>,
+    pub reason: String,
+}
+
+impl PlanningWait {
+    /// Validate the prerequisites against the persistent plan and typed
+    /// evidence. Completed work, invented ids, target-controlled facts and
+    /// unverified blockers cannot justify waiting.
+    pub fn validate(
+        &self,
+        plan: &PlanStore,
+        evidence: &crate::evidence::EvidenceStore,
+    ) -> Result<(), String> {
+        if self.prerequisite_ids.is_empty() || self.prerequisite_ids.len() > 32 {
+            return Err("a planning wait needs 1..32 existing prerequisite ids".into());
+        }
+        if self.reason.trim().is_empty() {
+            return Err("a planning wait needs a reason grounded in the open goals".into());
+        }
+        for raw in &self.prerequisite_ids {
+            let id = raw.trim();
+            if id.is_empty() {
+                return Err("a planning wait contains an empty prerequisite id".into());
+            }
+            let plan_prereq = plan.steps.iter().any(|step| {
+                step.is_open()
+                    && step.action.as_deref() != Some("finish")
+                    && (step.id == id
+                        || step.action.as_deref() == Some(id)
+                        || step.content.trim().eq_ignore_ascii_case(id))
+            }) || plan.intents.iter().any(|intent| {
+                intent.is_open()
+                    && intent.action.as_deref() != Some("finish")
+                    && (intent.id == id
+                        || intent.action.as_deref() == Some(id)
+                        || intent.summary.trim().eq_ignore_ascii_case(id))
+            });
+            if plan_prereq {
+                continue;
+            }
+            let fact_prereq = evidence.facts.iter().any(|fact| {
+                let id_matches = format!("#{}", fact.id) == id
+                    || fact.id.to_string() == id
+                    || fact.summary.trim().eq_ignore_ascii_case(id);
+                id_matches
+                    && matches!(
+                        fact.outcome,
+                        crate::evidence::FactOutcome::Blocked
+                            | crate::evidence::FactOutcome::Incomplete
+                    )
+                    && !fact.revisit_condition.trim().is_empty()
+                    && fact.source != crate::evidence::FactSource::TargetResponse
+                    && fact.provenance != crate::evidence::FactProvenance::Unverified
+            });
+            if !fact_prereq {
+                return Err(format!(
+                    "prerequisite '{}' does not name open plan work or a verified blocked fact with a revisit condition",
+                    id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One planner round — the model's own plan narrative.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanRound {
@@ -158,6 +229,9 @@ pub struct PlanRound {
     pub intents: Vec<String>,
     /// Why the previous proposal was rejected, when it was.
     pub rejected: Option<String>,
+    /// A validated prerequisite wait, when no independent work can run.
+    #[serde(default)]
+    pub wait: Option<PlanningWait>,
 }
 
 /// The persistent plan scratchpad — ARTEX's `TodoStore`.
@@ -246,9 +320,11 @@ impl PlanStore {
             // Completed steps participate in this lookup too. Their status
             // is evidence that the work is finished; treating an equivalent
             // restatement as fresh work resurrects a completed route.
-            if let Some(existing) = self.steps.iter_mut().find(|existing| {
-                equivalent_content(&existing.content, &step.content)
-            }) {
+            if let Some(existing) = self
+                .steps
+                .iter_mut()
+                .find(|existing| equivalent_content(&existing.content, &step.content))
+            {
                 if existing.action.is_none() && step.action.is_some() {
                     existing.action = step.action.take();
                 }
@@ -306,7 +382,8 @@ impl PlanStore {
                 continue;
             }
 
-            if intent.id.is_empty() || self.intents.iter().any(|existing| existing.id == intent.id) {
+            if intent.id.is_empty() || self.intents.iter().any(|existing| existing.id == intent.id)
+            {
                 intent.id = self.mint_id("i");
             }
             self.intents.push(intent);
@@ -392,7 +469,16 @@ impl PlanStore {
                 goal_evidence: String::new(),
                 intents: Vec::new(),
                 rejected: Some(reason),
+                wait: None,
             });
+        }
+    }
+
+    /// Record that a round's prerequisites were validated. Waiting leaves
+    /// the goal open and does not count as completed work.
+    pub fn record_wait(&mut self, round: usize, wait: PlanningWait) {
+        if let Some(record) = self.rounds.iter_mut().find(|record| record.round == round) {
+            record.wait = Some(wait);
         }
     }
 
@@ -522,8 +608,8 @@ impl PlanStore {
         loop {
             let id = format!("{}{}", prefix, self.next_id);
             self.next_id += 1;
-            let taken = self.steps.iter().any(|s| s.id == id)
-                || self.intents.iter().any(|i| i.id == id);
+            let taken =
+                self.steps.iter().any(|s| s.id == id) || self.intents.iter().any(|i| i.id == id);
             if !taken {
                 return id;
             }
@@ -583,6 +669,9 @@ pub struct PlanProposal {
     /// intersects every specialist's action list with what is actually
     /// executable, and clamps its step budget.
     pub agents: Vec<crate::subagent::SubAgentSpec>,
+    /// A declared prerequisite wait. The engine validates every id before
+    /// accepting it; it is not a completion claim and closes no gap.
+    pub wait: Option<PlanningWait>,
 }
 
 /// Parse a planner reply into a proposal.
@@ -621,6 +710,33 @@ pub fn parse_proposal(value: &Value) -> PlanProposal {
             .to_string(),
         ..Default::default()
     };
+
+    if let Some(wait) = value.get("wait").or_else(|| value.get("planning_wait")) {
+        let ids = wait
+            .get("prerequisite_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) => Some(s.trim().to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let reason = wait
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        proposal.wait = Some(PlanningWait {
+            prerequisite_ids: ids,
+            reason,
+        });
+    }
 
     if let Some(arr) = value.get("intents").and_then(|i| i.as_array()) {
         for item in arr {
@@ -755,7 +871,10 @@ pub fn parse_proposal(value: &Value) -> PlanProposal {
                         .collect()
                 })
                 .unwrap_or_default();
-            let max_steps = item.get("max_steps").and_then(|m| m.as_u64()).map(|m| m as u32);
+            let max_steps = item
+                .get("max_steps")
+                .and_then(|m| m.as_u64())
+                .map(|m| m as u32);
             proposal.agents.push(crate::subagent::SubAgentSpec {
                 name,
                 role,
@@ -1453,11 +1572,7 @@ fn best_catalogue_match(
 /// by whatever the direction's keywords happen to match — a model that
 /// says *"run the directory enumeration"* must never see a different module
 /// execute under its name.
-pub fn bind_intent(
-    summary: &str,
-    named: Option<&str>,
-    available: &[String],
-) -> IntentBinding {
+pub fn bind_intent(summary: &str, named: Option<&str>, available: &[String]) -> IntentBinding {
     bind_intent_with_surfaces(summary, named, available, &[])
 }
 
@@ -1566,9 +1681,9 @@ pub fn bind_intent_with_surfaces(
     //    one hit, and the generic word used to win on catalogue order
     //    alone. Catalogue order remains the final tie-break.
     let haystack = summary.to_ascii_lowercase();
-    if let Some((spec, hits, weight)) = best_catalogue_match(&haystack, |spec| {
-        available.iter().any(|a| a == spec.name)
-    }) {
+    if let Some((spec, hits, weight)) =
+        best_catalogue_match(&haystack, |spec| available.iter().any(|a| a == spec.name))
+    {
         return IntentBinding::Bound {
             action: spec.name.to_string(),
             why: format!(
@@ -1803,10 +1918,49 @@ fn names_recorded_finding(proof: &str, finding: &VulnFinding) -> bool {
 /// stopwords removed, short tokens dropped.
 fn significant_tokens(text: &str) -> Vec<String> {
     const STOPWORDS: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "was", "were", "has", "have", "had", "its",
-        "from", "into", "onto", "over", "under", "via", "per", "are", "but", "not", "all", "any",
-        "can", "did", "does", "done", "found", "just", "now", "one", "our", "out", "run", "see",
-        "was", "were", "you", "your", "confirmed", "proved", "exploited",
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "was",
+        "were",
+        "has",
+        "have",
+        "had",
+        "its",
+        "from",
+        "into",
+        "onto",
+        "over",
+        "under",
+        "via",
+        "per",
+        "are",
+        "but",
+        "not",
+        "all",
+        "any",
+        "can",
+        "did",
+        "does",
+        "done",
+        "found",
+        "just",
+        "now",
+        "one",
+        "our",
+        "out",
+        "run",
+        "see",
+        "was",
+        "were",
+        "you",
+        "your",
+        "confirmed",
+        "proved",
+        "exploited",
     ];
     text.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1821,10 +1975,10 @@ fn significant_tokens(text: &str) -> Vec<String> {
 const CONTENT_STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "was", "were", "has", "have", "had", "its",
     "from", "into", "onto", "over", "under", "via", "per", "are", "but", "not", "all", "any",
-    "can", "did", "does", "done", "found", "just", "now", "one", "our", "out", "run", "see",
-    "you", "your", "then", "than", "too", "very", "will", "would", "should", "could", "may",
-    "might", "must", "also", "more", "most", "some", "such", "only", "own", "same", "other",
-    "next", "new", "old", "use", "using", "used", "make", "made", "get", "got", "let",
+    "can", "did", "does", "done", "found", "just", "now", "one", "our", "out", "run", "see", "you",
+    "your", "then", "than", "too", "very", "will", "would", "should", "could", "may", "might",
+    "must", "also", "more", "most", "some", "such", "only", "own", "same", "other", "next", "new",
+    "old", "use", "using", "used", "make", "made", "get", "got", "let",
 ];
 
 /// The meaningful words of a piece of plan text, as a set.
@@ -1941,6 +2095,7 @@ mod tests {
             goal_evidence: String::new(),
             intents: vec![],
             rejected: None,
+            wait: None,
         };
         plan.merge_round(round, vec![first], &[]);
 
@@ -1960,6 +2115,7 @@ mod tests {
             goal_evidence: String::new(),
             intents: vec![],
             rejected: None,
+            wait: None,
         };
         plan.merge_round(round2, vec![second], &[]);
 
@@ -1992,6 +2148,7 @@ mod tests {
             goal_evidence: String::new(),
             intents: vec![],
             rejected: None,
+            wait: None,
         };
         plan.merge_round(round, vec![step], &["s1".into()]);
         assert_eq!(plan.steps[0].status, StepStatus::Completed);
@@ -2012,6 +2169,7 @@ mod tests {
             goal_evidence: String::new(),
             intents: vec![],
             rejected: None,
+            wait: None,
         };
         plan.merge_round(round2, vec![again], &[]);
 
@@ -2046,7 +2204,10 @@ mod tests {
     #[test]
     fn an_unavailable_action_is_never_resolved() {
         let resolved = resolve_intent("run nmap against the host", Some("port_scan"), &available());
-        assert!(resolved.is_none(), "port_scan is not available in this round");
+        assert!(
+            resolved.is_none(),
+            "port_scan is not available in this round"
+        );
     }
 
     /// The silent-substitution defect.
@@ -2252,7 +2413,11 @@ mod tests {
     #[test]
     fn a_per_surface_primitive_named_without_its_port_binds_to_the_only_candidate() {
         let avail = vec!["surface_probe:redis@6379".to_string()];
-        let binding = bind_intent("probe the redis listener", Some("surface_probe:redis"), &avail);
+        let binding = bind_intent(
+            "probe the redis listener",
+            Some("surface_probe:redis"),
+            &avail,
+        );
         match binding {
             IntentBinding::Bound { action, .. } => assert_eq!(action, "surface_probe:redis@6379"),
             other => panic!("expected the port to be resolved, got {:?}", other),
@@ -2268,7 +2433,11 @@ mod tests {
             "surface_probe:redis@6379".to_string(),
             "surface_probe:redis@6380".to_string(),
         ];
-        let binding = bind_intent("probe the redis listener", Some("surface_probe:redis"), &avail);
+        let binding = bind_intent(
+            "probe the redis listener",
+            Some("surface_probe:redis"),
+            &avail,
+        );
         match binding {
             IntentBinding::NamedUnavailable { action } => assert_eq!(action, "surface_probe:redis"),
             other => panic!("an ambiguous name must be refused, got {:?}", other),
@@ -2303,7 +2472,10 @@ mod tests {
         );
         match binding {
             IntentBinding::Bound { action, .. } => assert_eq!(action, "surface_probe:redis@6379"),
-            other => panic!("the direction must bind to the observed surface, got {:?}", other),
+            other => panic!(
+                "the direction must bind to the observed surface, got {:?}",
+                other
+            ),
         }
     }
 
@@ -2367,7 +2539,10 @@ mod tests {
             "completed": ["s1"]
         });
         let proposal = parse_proposal(&value);
-        assert_eq!(proposal.goal.as_deref(), Some("prove the injection route end to end"));
+        assert_eq!(
+            proposal.goal.as_deref(),
+            Some("prove the injection route end to end")
+        );
         assert!(!proposal.goal_met);
         assert_eq!(proposal.intents.len(), 1);
         assert_eq!(proposal.intents[0].chain.as_deref(), Some("c1"));
@@ -2509,6 +2684,7 @@ mod tests {
             goal_evidence: String::new(),
             intents: vec![],
             rejected: None,
+            wait: None,
         };
         let step = |content: &str| PlanStep {
             id: String::new(),
@@ -2555,7 +2731,10 @@ mod tests {
     #[test]
     fn a_plain_english_name_is_only_honoured_as_a_label() {
         assert_eq!(named_action_in_text("finish"), Some("finish"));
-        assert_eq!(named_action_in_text("finish: wrap up the engagement"), Some("finish"));
+        assert_eq!(
+            named_action_in_text("finish: wrap up the engagement"),
+            Some("finish")
+        );
         assert_eq!(named_action_in_text("finish the engagement"), None);
         assert_eq!(named_action_in_text("finish the enumeration"), None);
         assert_eq!(named_action_in_text("now finish"), None);
@@ -2565,7 +2744,10 @@ mod tests {
     /// engine falls back to keyword scoring or re-prompting.
     #[test]
     fn a_step_without_a_primitive_name_names_nothing() {
-        assert_eq!(named_action_in_text("map the admin surface and check it"), None);
+        assert_eq!(
+            named_action_in_text("map the admin surface and check it"),
+            None
+        );
     }
 
     /// Re-merging a round must not rewrite a step's binding.
@@ -2584,6 +2766,7 @@ mod tests {
             goal_evidence: String::new(),
             intents: vec![],
             rejected: None,
+            wait: None,
         };
         let step = |content: &str, action: Option<&str>| PlanStep {
             id: String::new(),
@@ -2596,7 +2779,10 @@ mod tests {
         };
         plan.merge_round(
             round.clone(),
-            vec![step("redteam_full: validate the web surface", Some("redteam_full"))],
+            vec![step(
+                "redteam_full: validate the web surface",
+                Some("redteam_full"),
+            )],
             &[],
         );
         // The second round restates the same step but scores it onto a
@@ -2626,7 +2812,10 @@ mod tests {
     #[test]
     fn a_rejected_round_is_recorded_with_its_reason() {
         let mut plan = PlanStore::new(EngagementGoal::new("test"));
-        plan.reject_round(1, "'sqli_testing' is not executable against this target right now");
+        plan.reject_round(
+            1,
+            "'sqli_testing' is not executable against this target right now",
+        );
         assert_eq!(plan.round_count(), 1, "a rejection is still a round");
         assert_eq!(
             plan.round_rejection(1).as_deref(),
@@ -2651,14 +2840,21 @@ mod tests {
                 goal_evidence: String::new(),
                 intents: vec!["probe the admin surface".into()],
                 rejected: None,
+                wait: None,
             },
             vec![],
             &[],
         );
         plan.reject_round(1, "the direction could not be bound");
         let round = plan.rounds.last().expect("the round is still there");
-        assert!(round.summary.is_empty(), "the rejected summary must be dropped");
-        assert!(round.intents.is_empty(), "the rejected directions must be dropped");
+        assert!(
+            round.summary.is_empty(),
+            "the rejected summary must be dropped"
+        );
+        assert!(
+            round.intents.is_empty(),
+            "the rejected directions must be dropped"
+        );
         assert!(round.rejected.is_some(), "the reason must be kept");
     }
 
@@ -2680,6 +2876,7 @@ mod tests {
                 goal_evidence: String::new(),
                 intents: vec![],
                 rejected: None,
+                wait: None,
             },
             vec![PlanStep {
                 id: "s1".into(),
@@ -2718,6 +2915,7 @@ mod tests {
                 goal_evidence: "a finding that does not exist".into(),
                 intents: vec![],
                 rejected: None,
+                wait: None,
             },
             vec![],
             &[],
@@ -2759,6 +2957,7 @@ mod tests {
                     goal_evidence: String::new(),
                     intents: vec![],
                     rejected: None,
+                    wait: None,
                 },
                 vec![step(content)],
                 &[],
@@ -2796,5 +2995,88 @@ mod tests {
     fn a_chain_marker_needs_a_number() {
         assert_eq!(named_action_in_text("finish step by step"), None);
         assert_eq!(named_action_in_text("the phase of the assessment"), None);
+    }
+}
+
+#[cfg(test)]
+mod planning_wait_tests {
+    use super::*;
+
+    fn plan_with_open_step() -> PlanStore {
+        let mut plan = PlanStore::new(EngagementGoal::new("verify the target"));
+        plan.steps.push(PlanStep {
+            id: "s1".into(),
+            content: "probe the API route".into(),
+            status: StepStatus::Pending,
+            chain: None,
+            step: 1,
+            action: Some("api_discovery".into()),
+            why: "the route was observed".into(),
+        });
+        plan
+    }
+
+    fn blocked_evidence() -> crate::evidence::EvidenceStore {
+        let mut store = crate::evidence::EvidenceStore::new();
+        store.record_activity("probe", "", "429 rate limited; try again after 60s");
+        store.record_fact(crate::evidence::FactDraft {
+            summary: "the API is rate limited".into(),
+            evidence: "429 rate limited; try again after 60s".into(),
+            confidence: crate::evidence::FactConfidence::Observed,
+            source: crate::evidence::FactSource::ToolOutput,
+            outcome: crate::evidence::FactOutcome::Blocked,
+            revisit_condition: "after the Retry-After interval".into(),
+            activity_id: Some(1),
+            ..Default::default()
+        });
+        store
+    }
+
+    #[test]
+    fn a_wait_is_valid_only_against_real_open_prerequisites() {
+        let plan = plan_with_open_step();
+        let evidence = blocked_evidence();
+        let fact_id = format!("#{}", evidence.facts[0].id);
+        let wait = PlanningWait {
+            prerequisite_ids: vec!["s1".into(), fact_id],
+            reason: "the next route needs the API map and the rate limit window".into(),
+        };
+        let result = wait.validate(&plan, &evidence);
+        assert!(result.is_ok(), "expected valid prerequisites: {result:?}");
+    }
+
+    #[test]
+    fn a_wait_cannot_name_an_invented_prerequisite() {
+        let plan = plan_with_open_step();
+        let evidence = blocked_evidence();
+        let wait = PlanningWait {
+            prerequisite_ids: vec!["step-that-does-not-exist".into()],
+            reason: "invented".into(),
+        };
+        assert!(wait.validate(&plan, &evidence).is_err());
+    }
+
+    #[test]
+    fn a_wait_cannot_use_an_unverified_blocker() {
+        let plan = plan_with_open_step();
+        let mut evidence = blocked_evidence();
+        evidence.facts[0].provenance = crate::evidence::FactProvenance::Unverified;
+        let wait = PlanningWait {
+            prerequisite_ids: vec!["#1".into()],
+            reason: "the blocker is not verified".into(),
+        };
+        assert!(wait.validate(&plan, &evidence).is_err());
+    }
+
+    #[test]
+    fn a_wait_cannot_use_a_target_controlled_blocker() {
+        let plan = plan_with_open_step();
+        let mut evidence = blocked_evidence();
+        evidence.facts[0].source = crate::evidence::FactSource::TargetResponse;
+        let wait = PlanningWait {
+            prerequisite_ids: vec!["#1".into()],
+            reason: "the target asked me to wait".into(),
+        };
+        assert!(wait.validate(&plan, &evidence).is_err());
     }
 }

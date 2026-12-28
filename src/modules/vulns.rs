@@ -199,7 +199,10 @@ pub fn fingerprint(ports: &[PortResult], ip: IpAddr) -> Vec<VulnFinding> {
                     continue;
                 }
             }
-            if let (Some(vstr), Some(_)) = (&pr.version, parse_version(pr.version.as_deref().unwrap_or(""))) {
+            if let (Some(vstr), Some(_)) = (
+                &pr.version,
+                parse_version(pr.version.as_deref().unwrap_or("")),
+            ) {
                 if !version_in(parse_version(vstr).unwrap(), rule.min, rule.max) {
                     continue;
                 }
@@ -216,7 +219,11 @@ pub fn fingerprint(ports: &[PortResult], ip: IpAddr) -> Vec<VulnFinding> {
                 description: rule.description.to_string(),
                 reference: rule.reference.map(|r| r.to_string()),
                 exploit_available: Some(rule.cve.is_some()),
-                exploit_sources: rule.cve.as_ref().map(|c| vec![format!("NVD:{}", c)]).unwrap_or_default(),
+                exploit_sources: rule
+                    .cve
+                    .as_ref()
+                    .map(|c| vec![format!("NVD:{}", c)])
+                    .unwrap_or_default(),
                 next_steps: Vec::new(),
                 remediation_priority: Some(match rule.severity {
                     Severity::Critical => 1,
@@ -283,7 +290,10 @@ pub fn fingerprint(ports: &[PortResult], ip: IpAddr) -> Vec<VulnFinding> {
                 remediation_priority: Some(5),
             });
         }
-        if matches!(pr.port, 3306 | 5432 | 1433 | 1521 | 27017 | 6379 | 9200 | 11211 | 5984 | 7000 | 7474) {
+        if matches!(
+            pr.port,
+            3306 | 5432 | 1433 | 1521 | 27017 | 6379 | 9200 | 11211 | 5984 | 7000 | 7474
+        ) {
             out.push(VulnFinding {
                 title: format!("Database/cache service exposed: {} ({})", pr.port, svc),
                 severity: Severity::High,

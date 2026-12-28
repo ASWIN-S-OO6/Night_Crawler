@@ -96,9 +96,18 @@ pub async fn geo_lookup(ip: IpAddr) -> Result<GeoInfo> {
 
 async fn try_ipapi(client: &reqwest::Client, ip: IpAddr) -> Result<GeoInfo> {
     let url = PROVIDERS[0].1.replace("{}", &ip.to_string());
-    let resp: IpApiResponse = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let resp: IpApiResponse = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     if resp.status != "success" {
-        return Err(anyhow!("ip-api: {}", resp.message.unwrap_or("unknown error".into())));
+        return Err(anyhow!(
+            "ip-api: {}",
+            resp.message.unwrap_or("unknown error".into())
+        ));
     }
     Ok(GeoInfo {
         query: resp.query.unwrap_or_else(|| ip.to_string()),
@@ -117,23 +126,36 @@ async fn try_ipapi(client: &reqwest::Client, ip: IpAddr) -> Result<GeoInfo> {
 
 async fn try_ipinfo(client: &reqwest::Client, ip: IpAddr) -> Result<GeoInfo> {
     let url = PROVIDERS[1].1.replace("{}", &ip.to_string());
-    let resp: IpInfoResponse = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let resp: IpInfoResponse = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
-    let (lat, lon) = resp.loc.as_ref().and_then(|l| {
-        let parts: Vec<&str> = l.split(',').collect();
-        if parts.len() == 2 {
-            Some((parts[0].parse().ok()?, parts[1].parse().ok()?))
-        } else {
-            None
-        }
-    }).unwrap_or((0.0, 0.0));
+    let (lat, lon) = resp
+        .loc
+        .as_ref()
+        .and_then(|l| {
+            let parts: Vec<&str> = l.split(',').collect();
+            if parts.len() == 2 {
+                Some((parts[0].parse().ok()?, parts[1].parse().ok()?))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((0.0, 0.0));
 
     Ok(GeoInfo {
         query: resp.ip.unwrap_or_else(|| ip.to_string()),
         country: resp.country,
         region: resp.region,
         city: resp.city,
-        isp: resp.org.as_ref().map(|o| o.split_whitespace().next().unwrap_or("").to_string()),
+        isp: resp
+            .org
+            .as_ref()
+            .map(|o| o.split_whitespace().next().unwrap_or("").to_string()),
         org: resp.org,
         asn: None,
         lat: Some(lat),
@@ -145,10 +167,24 @@ async fn try_ipinfo(client: &reqwest::Client, ip: IpAddr) -> Result<GeoInfo> {
 
 async fn try_ipgeolocation(client: &reqwest::Client, ip: IpAddr) -> Result<GeoInfo> {
     let url = PROVIDERS[2].1.replace("{}", &ip.to_string());
-    let resp: IpGeoResponse = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let resp: IpGeoResponse = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
-    let lat = resp.latitude.as_ref().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    let lon = resp.longitude.as_ref().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let lat = resp
+        .latitude
+        .as_ref()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let lon = resp
+        .longitude
+        .as_ref()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
 
     Ok(GeoInfo {
         query: resp.ip.unwrap_or_else(|| ip.to_string()),
@@ -175,7 +211,8 @@ pub fn generate_map_html(geo: &GeoInfo, target: &str) -> String {
         (0.0, 0.0)
     };
 
-    format!(r#"
+    format!(
+        r#"
 <div id="geo-map" style="height: 300px; border-radius: 8px; margin: 10px 0;"></div>
 <script>
     // Leaflet from CDN
@@ -210,13 +247,17 @@ pub fn generate_map_html(geo: &GeoInfo, target: &str) -> String {
         marker.bindPopup(popupContent).openPopup();
     }}
 </script>
-"#, lat, lon, lat, lon, 
-    html_escape(target),
-    html_escape(geo.city.as_deref().unwrap_or("Unknown")),
-    html_escape(geo.region.as_deref().unwrap_or("Unknown")),
-    html_escape(geo.country.as_deref().unwrap_or("Unknown")),
-    html_escape(geo.isp.as_deref().unwrap_or("Unknown")),
-    html_escape(geo.asn.as_deref().unwrap_or("Unknown"))
+"#,
+        lat,
+        lon,
+        lat,
+        lon,
+        html_escape(target),
+        html_escape(geo.city.as_deref().unwrap_or("Unknown")),
+        html_escape(geo.region.as_deref().unwrap_or("Unknown")),
+        html_escape(geo.country.as_deref().unwrap_or("Unknown")),
+        html_escape(geo.isp.as_deref().unwrap_or("Unknown")),
+        html_escape(geo.asn.as_deref().unwrap_or("Unknown"))
     )
 }
 
@@ -258,9 +299,10 @@ pub async fn enrich_traceroute(hops: &mut [TraceHop]) -> Result<()> {
         if hop.ip != "*" && hop.ip != "timeout" {
             if let Ok(ip) = hop.ip.parse::<IpAddr>() {
                 if let Ok(geo) = geo_lookup(ip).await {
-                    hop.host = format!("{} ({}, {})", 
-                        hop.host, 
-                        geo.city.unwrap_or_default(), 
+                    hop.host = format!(
+                        "{} ({}, {})",
+                        hop.host,
+                        geo.city.unwrap_or_default(),
                         geo.country.unwrap_or_default()
                     );
                 }
@@ -276,14 +318,23 @@ mod tests {
 
     #[test]
     fn test_approximate_coords() {
-        assert_eq!(approximate_coords("New York", "United States"), Some((40.7128, -74.0060)));
-        assert_eq!(approximate_coords("London", "United Kingdom"), Some((51.5074, -0.1278)));
+        assert_eq!(
+            approximate_coords("New York", "United States"),
+            Some((40.7128, -74.0060))
+        );
+        assert_eq!(
+            approximate_coords("London", "United Kingdom"),
+            Some((51.5074, -0.1278))
+        );
         assert_eq!(approximate_coords("Unknown", "Unknown"), None);
     }
 
     #[test]
     fn test_html_escape() {
-        assert_eq!(html_escape("<script>alert(1)</script>"), "<script>alert(1)</script>");
+        assert_eq!(
+            html_escape("<script>alert(1)</script>"),
+            "<script>alert(1)</script>"
+        );
         assert_eq!(html_escape("O'Reilly"), "O'Reilly");
     }
 }

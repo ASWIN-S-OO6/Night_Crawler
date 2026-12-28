@@ -76,7 +76,8 @@ fn parameter_inventory(discovered: &Discovered) -> Vec<RedTeamTest> {
     if discovered.targets.is_empty() {
         return Vec::new();
     }
-    let mut by_source: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    let mut by_source: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
     for t in &discovered.targets {
         by_source
             .entry(t.source.as_str())
@@ -125,7 +126,10 @@ fn parameter_inventory(discovered: &Discovered) -> Vec<RedTeamTest> {
 // ---------------------------------------------------------------------------
 
 /// Probe a short list of undocumented parameters.
-async fn hidden_parameter_fuzzing(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTest> {
+async fn hidden_parameter_fuzzing(
+    ctx: &RedTeamContext,
+    discovered: &Discovered,
+) -> Vec<RedTeamTest> {
     let mut findings = Vec::new();
     let Some(first) = discovered.targets.first() else {
         return findings;
@@ -150,7 +154,9 @@ async fn hidden_parameter_fuzzing(ctx: &RedTeamContext, discovered: &Discovered)
             continue;
         }
         let probe = set_param(&first.url, name, value);
-        let Some(resp) = super::sqli::request(ctx, &probe).await else { continue };
+        let Some(resp) = super::sqli::request(ctx, &probe).await else {
+            continue;
+        };
         if resp.status != base.status || resp.body_len.abs_diff(base.body_len) > 0 {
             hits.push(format!(
                 "{}={} (HTTP {} len={} vs baseline HTTP {} len={})",
@@ -216,7 +222,9 @@ async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) ->
 
         // The baseline is the unmodified root. Everything the probe sees
         // is compared against it.
-        let Some(base) = super::sqli::request(ctx, &root).await else { continue };
+        let Some(base) = super::sqli::request(ctx, &root).await else {
+            continue;
+        };
 
         let mut exposed: Vec<(String, u16, usize)> = Vec::new();
         let mut catch_all: Vec<String> = Vec::new();
@@ -225,7 +233,9 @@ async fn sensitive_file_probe(ctx: &RedTeamContext, _discovered: &Discovered) ->
                 break;
             }
             let url = format!("{}/{}", root.trim_end_matches('/'), file);
-            let Some(resp) = super::sqli::request(ctx, &url).await else { continue };
+            let Some(resp) = super::sqli::request(ctx, &url).await else {
+                continue;
+            };
             if resp.status != 200 || resp.body_len == 0 {
                 continue;
             }
@@ -415,7 +425,10 @@ fn account_field(fields: &[String]) -> Option<String> {
     let mut markers: Vec<&str> = ACCOUNT_FIELDS.to_vec();
     markers.sort_by_key(|m| std::cmp::Reverse(m.len()));
     for marker in markers {
-        if let Some(f) = fields.iter().find(|f| f.to_ascii_lowercase().contains(marker)) {
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.to_ascii_lowercase().contains(marker))
+        {
             return Some(f.clone());
         }
     }
@@ -427,10 +440,7 @@ fn account_field(fields: &[String]) -> Option<String> {
 /// than a hard-coded guess. Falls back to a generic administrator name.
 fn plausible_account(discovered: &Discovered) -> String {
     // Email addresses seen in JavaScript sources or URL parameter values.
-    let email_re = regex::Regex::new(
-        r"(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}",
-    )
-    .unwrap();
+    let email_re = regex::Regex::new(r"(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}").unwrap();
     for (_url, body) in &discovered.scripts {
         if let Some(m) = email_re.find(body) {
             let local = m.as_str().split('@').next().unwrap_or("").to_string();

@@ -99,7 +99,8 @@ pub fn parse_nmap_output(text: &str, _host_header: &str) -> Vec<PortResult> {
             port,
             proto,
             open: true,
-            service: crate::config::service_for_port(port).to_string()
+            service: crate::config::service_for_port(port)
+                .to_string()
                 .replace("unknown", &service)
                 .to_string(),
             banner: Some(banner),
@@ -136,7 +137,11 @@ Nmap done: 1 IP address (1 host up) scanned in 5.23 seconds
         let ports = parse_nmap_output(out, "example.com");
         assert_eq!(ports.len(), 4);
         assert_eq!(ports[0].port, 22);
-        assert!(ports[0].product.as_deref().unwrap_or("").contains("OpenSSH"));
+        assert!(ports[0]
+            .product
+            .as_deref()
+            .unwrap_or("")
+            .contains("OpenSSH"));
         assert_eq!(ports[1].port, 80);
         assert!(ports[1].version.as_deref() == Some("2.4.57"));
         assert_eq!(ports[3].service, "mysql");

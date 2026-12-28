@@ -118,7 +118,14 @@ pub async fn probe(ip: IpAddr, port: u16, class: ServiceClass, mode: &str) -> Se
         // probe falls back to the other scheme once if the guess was
         // wrong.
         "http" => {
-            probe_http_api(ip, port, &mut p, ApiKind::Http, matches!(class, ServiceClass::Https)).await
+            probe_http_api(
+                ip,
+                port,
+                &mut p,
+                ApiKind::Http,
+                matches!(class, ServiceClass::Https),
+            )
+            .await
         }
         // The TLS web surface. The scheme comes from the mode, so the
         // probe negotiates TLS rather than sending plaintext to a TLS
@@ -286,9 +293,7 @@ async fn read_line(stream: &mut TcpStream) -> Result<String> {
 
 /// Send a CRLF-terminated command.
 async fn send_line(stream: &mut TcpStream, line: &str) -> Result<()> {
-    stream
-        .write_all(format!("{}\r\n", line).as_bytes())
-        .await?;
+    stream.write_all(format!("{}\r\n", line).as_bytes()).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -354,7 +359,8 @@ async fn probe_ssh(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
             .push("the service did not present an SSH identification string".to_string());
         return Ok(());
     }
-    p.observations.push(format!("identification string: {}", banner));
+    p.observations
+        .push(format!("identification string: {}", banner));
 
     // The protocol version decides the floor. SSH-1.99 is the "1.99"
     // compatibility marker: the server still speaks SSH 1 if the client
@@ -381,16 +387,14 @@ async fn probe_ssh(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
     let raw = read_banner(&mut s, 16 * 1024).await?;
     let bytes = raw.as_bytes();
     if let Some(algs) = parse_ssh_kexinit(bytes) {
-        p.observations.push(format!(
-            "key exchange: {}",
-            join_list(&algs.kex)
-        ));
-        p.observations.push(format!(
-            "host key: {}",
-            join_list(&algs.host_key)
-        ));
-        p.observations.push(format!("cipher: {}", join_list(&algs.cipher)));
-        p.observations.push(format!("mac: {}", join_list(&algs.mac)));
+        p.observations
+            .push(format!("key exchange: {}", join_list(&algs.kex)));
+        p.observations
+            .push(format!("host key: {}", join_list(&algs.host_key)));
+        p.observations
+            .push(format!("cipher: {}", join_list(&algs.cipher)));
+        p.observations
+            .push(format!("mac: {}", join_list(&algs.mac)));
 
         let weak_kex: Vec<&String> = algs
             .kex
@@ -420,7 +424,9 @@ async fn probe_ssh(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
         let weak_mac: Vec<&String> = algs
             .mac
             .iter()
-            .filter(|m| m.contains("hmac-sha1") || m.contains("hmac-md5") || m.contains("hmac-ripemd160"))
+            .filter(|m| {
+                m.contains("hmac-sha1") || m.contains("hmac-md5") || m.contains("hmac-ripemd160")
+            })
             .collect();
         if !weak_mac.is_empty() {
             p.weaknesses.push(ProbeWeakness {
@@ -601,7 +607,8 @@ async fn probe_ftp(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
     // accept without a real account, and one attempt cannot be a spray.
     send_line(&mut s, "USER anonymous").await?;
     let user_reply = read_line(&mut s).await?;
-    p.observations.push(format!("USER anonymous -> {}", user_reply));
+    p.observations
+        .push(format!("USER anonymous -> {}", user_reply));
 
     let logged_in = if user_reply.starts_with("230") {
         true
@@ -651,9 +658,9 @@ async fn probe_ftp(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
                     ));
                 }
             } else {
-                p.notes
-                    .push("the data connection for the anonymous listing could not be opened"
-                        .to_string());
+                p.notes.push(
+                    "the data connection for the anonymous listing could not be opened".to_string(),
+                );
             }
         }
         let _ = send_line(&mut s, "QUIT").await;
@@ -739,8 +746,7 @@ async fn probe_telnet(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()>
         });
     } else if p.banner.is_empty() {
         p.notes
-            .push("the service accepted the connection but sent no Telnet negotiation"
-                .to_string());
+            .push("the service accepted the connection but sent no Telnet negotiation".to_string());
     }
     Ok(())
 }
@@ -774,7 +780,8 @@ async fn probe_rdp(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
         .position(|w| w == [0x02, 0x00])
         .unwrap_or(0);
     if bytes.len() < idx + 8 {
-        p.notes.push("the RDP negotiation response was truncated".to_string());
+        p.notes
+            .push("the RDP negotiation response was truncated".to_string());
         return Ok(());
     }
     let flags = u16::from_le_bytes([bytes[idx + 2], bytes[idx + 3]]);
@@ -784,8 +791,10 @@ async fn probe_rdp(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
         bytes[idx + 8 % bytes.len().max(1)],
         bytes[idx + 9 % bytes.len().max(1)],
     ]);
-    p.observations.push(format!("negotiated protocol: 0x{:08x}", selected));
-    p.observations.push(format!("negotiation flags: 0x{:04x}", flags));
+    p.observations
+        .push(format!("negotiated protocol: 0x{:08x}", selected));
+    p.observations
+        .push(format!("negotiation flags: 0x{:04x}", flags));
 
     // `fRequireCredSSP` is the NLA bit. Without it the session is
     // authenticated at the application layer, which is where the
@@ -840,7 +849,8 @@ async fn probe_vnc(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
                     other => format!("type {}", other),
                 })
                 .collect();
-            p.observations.push(format!("security types offered: {}", names.join(", ")));
+            p.observations
+                .push(format!("security types offered: {}", names.join(", ")));
             if types.contains(&1) {
                 p.weaknesses.push(ProbeWeakness {
                     id: "vnc.no_authentication".to_string(),
@@ -885,7 +895,8 @@ async fn probe_smtp(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
             break;
         }
     }
-    p.observations.push(format!("EHLO capabilities:\n{}", caps.trim_end()));
+    p.observations
+        .push(format!("EHLO capabilities:\n{}", caps.trim_end()));
 
     let upper = caps.to_ascii_uppercase();
     let auth_mechs: Vec<&str> = upper
@@ -898,7 +909,8 @@ async fn probe_smtp(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
         if !upper.contains("STARTTLS") {
             p.weaknesses.push(ProbeWeakness {
                 id: "smtp.cleartext_auth".to_string(),
-                title: "SMTP service advertises authentication without transport security".to_string(),
+                title: "SMTP service advertises authentication without transport security"
+                    .to_string(),
                 severity: "medium".to_string(),
                 detail: "The server advertises AUTH mechanisms but does not offer STARTTLS, so \
                          the credentials would be transmitted in clear text on the wire."
@@ -971,7 +983,8 @@ async fn probe_imap(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> {
         caps.push_str(&line);
         caps.push('\n');
     }
-    p.observations.push(format!("CAPABILITY:\n{}", caps.trim_end()));
+    p.observations
+        .push(format!("CAPABILITY:\n{}", caps.trim_end()));
     let upper = caps.to_ascii_uppercase();
     if upper.contains("AUTH=PLAIN") && !upper.contains("STARTTLS") {
         p.weaknesses.push(ProbeWeakness {
@@ -1052,7 +1065,8 @@ async fn probe_mysql(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> 
                 i += 1;
             }
             if !plugin.is_empty() {
-                p.observations.push(format!("authentication plugin: {}", plugin));
+                p.observations
+                    .push(format!("authentication plugin: {}", plugin));
             }
         }
     }
@@ -1085,7 +1099,8 @@ async fn probe_postgres(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<(
 
     if tag == 'R' {
         if msg_len >= 8 {
-            let auth_type = u32::from_be_bytes([head[5], head[6], head[7], head[8.min(head.len() - 1)]]);
+            let auth_type =
+                u32::from_be_bytes([head[5], head[6], head[7], head[8.min(head.len() - 1)]]);
             let auth_name = match auth_type {
                 0 => "AuthenticationOk (trust — no password required)".to_string(),
                 2 => "KerberosV5".to_string(),
@@ -1115,9 +1130,12 @@ async fn probe_postgres(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<(
             }
         }
     } else if tag == 'E' {
-        let body = read_exact(&mut s, msg_len.saturating_sub(4)).await.unwrap_or_default();
+        let body = read_exact(&mut s, msg_len.saturating_sub(4))
+            .await
+            .unwrap_or_default();
         let text = printable(&body, 512);
-        p.observations.push(format!("server error response: {}", text));
+        p.observations
+            .push(format!("server error response: {}", text));
     }
     Ok(())
 }
@@ -1137,7 +1155,9 @@ async fn probe_redis(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> 
     p.banner = printable(text.as_bytes(), 4096);
 
     if text.to_ascii_uppercase().starts_with("-NOAUTH")
-        || text.to_ascii_uppercase().starts_with("-ERR operation not permitted")
+        || text
+            .to_ascii_uppercase()
+            .starts_with("-ERR operation not permitted")
     {
         p.observations
             .push("the server refused the unauthenticated INFO command".to_string());
@@ -1149,8 +1169,10 @@ async fn probe_redis(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> 
         return Ok(());
     }
     if text.starts_with('-') {
-        p.notes
-            .push(format!("the INFO command was refused: {}", text.chars().take(200).collect::<String>()));
+        p.notes.push(format!(
+            "the INFO command was refused: {}",
+            text.chars().take(200).collect::<String>()
+        ));
         return Ok(());
     }
 
@@ -1190,7 +1212,8 @@ async fn probe_redis(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()> 
     let cfg = read_banner(&mut s, 4096).await?;
     let cfg = printable(cfg.as_bytes(), 1024);
     if !cfg.is_empty() && !cfg.starts_with('-') {
-        p.observations.push(format!("CONFIG GET dir: {}", cfg.replace('\n', " ")));
+        p.observations
+            .push(format!("CONFIG GET dir: {}", cfg.replace('\n', " ")));
     }
 
     p.weaknesses.push(ProbeWeakness {
@@ -1246,7 +1269,8 @@ async fn probe_memcached(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<
         }
     }
     p.observations.push(format!("version: {}", version));
-    p.observations.push(format!("total_bytes_stored: {}", bytes_total));
+    p.observations
+        .push(format!("total_bytes_stored: {}", bytes_total));
     p.observations.push(format!("maxbytes: {}", limit));
 
     p.weaknesses.push(ProbeWeakness {
@@ -1356,9 +1380,9 @@ async fn probe_mongodb(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result<()
     } else if msg_text.to_ascii_lowercase().contains("auth") {
         p.observations
             .push("the server requires authentication".to_string());
-        p.notes
-            .push("MongoDB refused the unauthenticated command; no credential was attempted."
-                .to_string());
+        p.notes.push(
+            "MongoDB refused the unauthenticated command; no credential was attempted.".to_string(),
+        );
     }
     Ok(())
 }
@@ -1389,7 +1413,8 @@ fn parse_bson_top(doc: &[u8]) -> std::collections::HashMap<String, BsonValue> {
         match ty {
             0x10 => {
                 if off + 4 <= doc.len() {
-                    let v = i32::from_le_bytes([doc[off], doc[off + 1], doc[off + 2], doc[off + 3]]);
+                    let v =
+                        i32::from_le_bytes([doc[off], doc[off + 1], doc[off + 2], doc[off + 3]]);
                     out.insert(name, BsonValue::Int(v as i64));
                     off += 4;
                 } else {
@@ -1423,9 +1448,8 @@ fn parse_bson_top(doc: &[u8]) -> std::collections::HashMap<String, BsonValue> {
             }
             0x02 => {
                 if off + 4 <= doc.len() {
-                    let n =
-                        u32::from_le_bytes([doc[off], doc[off + 1], doc[off + 2], doc[off + 3]])
-                            as usize;
+                    let n = u32::from_le_bytes([doc[off], doc[off + 1], doc[off + 2], doc[off + 3]])
+                        as usize;
                     off += 4;
                     if off + n <= doc.len() {
                         // A BSON string's length prefix **includes** the
@@ -1438,7 +1462,10 @@ fn parse_bson_top(doc: &[u8]) -> std::collections::HashMap<String, BsonValue> {
                         if raw.last() == Some(&0) {
                             raw = &raw[..raw.len() - 1];
                         }
-                        out.insert(name, BsonValue::Str(String::from_utf8_lossy(raw).to_string()));
+                        out.insert(
+                            name,
+                            BsonValue::Str(String::from_utf8_lossy(raw).to_string()),
+                        );
                         off += n;
                     } else {
                         break;
@@ -1618,7 +1645,8 @@ async fn probe_udp_banner(ip: IpAddr, port: u16, p: &mut ServiceProbe) -> Result
     // producing one requires the shared secret. Sending a malformed
     // datagram establishes that the port is live without pretending to
     // authenticate.
-    sock.send(b"\x01\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").await?;
+    sock.send(b"\x01\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        .await?;
     let mut buf = [0u8; 512];
     let n = match tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await {
         Ok(Ok(n)) => n,
@@ -1763,7 +1791,10 @@ async fn probe_http_api(
         p.observations.push(format!(
             "response body (first {} bytes): {}",
             body.len().min(400),
-            body.chars().take(400).collect::<String>().replace('\n', " ")
+            body.chars()
+                .take(400)
+                .collect::<String>()
+                .replace('\n', " ")
         ));
     }
     Ok(())
@@ -1780,7 +1811,12 @@ async fn http_probe_once(
     port: u16,
     kind: ApiKind,
     tls: bool,
-) -> Result<(String, reqwest::StatusCode, reqwest::header::HeaderMap, String)> {
+) -> Result<(
+    String,
+    reqwest::StatusCode,
+    reqwest::header::HeaderMap,
+    String,
+)> {
     let scheme = if tls { "https" } else { "http" };
     let host = match ip {
         IpAddr::V4(v) => v.to_string(),
@@ -1795,11 +1831,7 @@ async fn http_probe_once(
         .user_agent("NightCrawler/ServiceProbe")
         .build()?;
 
-    let resp = client
-        .get(&url)
-        .header("Accept", "*/*")
-        .send()
-        .await?;
+    let resp = client.get(&url).header("Accept", "*/*").send().await?;
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = resp.text().await.unwrap_or_default();

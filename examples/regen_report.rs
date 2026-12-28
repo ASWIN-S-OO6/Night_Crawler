@@ -9,11 +9,13 @@ use night_crawler::types::ReconResults;
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let json_path = args.next().context("usage: regen_report <findings.json> [out_dir]")?;
+    let json_path = args
+        .next()
+        .context("usage: regen_report <findings.json> [out_dir]")?;
     let out_dir = args.next().unwrap_or_else(|| ".".to_string());
 
-    let raw = std::fs::read_to_string(&json_path)
-        .with_context(|| format!("reading {json_path}"))?;
+    let raw =
+        std::fs::read_to_string(&json_path).with_context(|| format!("reading {json_path}"))?;
     let results: ReconResults = serde_json::from_str(&raw)
         .with_context(|| format!("parsing {json_path} as ReconResults"))?;
 

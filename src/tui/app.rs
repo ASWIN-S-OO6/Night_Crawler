@@ -313,10 +313,7 @@ impl App {
     }
 
     /// Main run loop.
-    pub async fn run(
-        &mut self,
-        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    ) -> Result<()> {
+    pub async fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         // Try to load a saved provider on startup.
         if let Some(saved) = config::load_saved_provider() {
             self.api_key = Some(saved.api_key.clone());
@@ -444,12 +441,10 @@ impl App {
                 // pressing export first.
                 self.report_path = self.shared.with(|s| s.report_path.clone());
             }
-            UiEvent::ProviderSaved(res) => {
-                match res {
-                    Ok(()) => self.status_msg = Some("Provider saved".into()),
-                    Err(e) => self.error_msg = Some(format!("Save failed: {}", e)),
-                }
-            }
+            UiEvent::ProviderSaved(res) => match res {
+                Ok(()) => self.status_msg = Some("Provider saved".into()),
+                Err(e) => self.error_msg = Some(format!("Save failed: {}", e)),
+            },
         }
     }
 
@@ -677,11 +672,13 @@ impl App {
                 Block::default()
                     .title(" API KEY ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(if self.input_mode == InputMode::ApiKey {
-                        Color::Yellow
-                    } else {
-                        Color::DarkGray
-                    })),
+                    .border_style(
+                        Style::default().fg(if self.input_mode == InputMode::ApiKey {
+                            Color::Yellow
+                        } else {
+                            Color::DarkGray
+                        }),
+                    ),
             ),
             chunks[1],
         );
@@ -844,9 +841,8 @@ impl App {
     /// operator has reached by then. It never changes the screen.
     fn verify_model_in_background(&mut self, model: String) {
         let Some(nv_arc) = self.nv.clone() else {
-            self.warn_msg = Some(
-                "No NVIDIA client available — the scan will run without the agent.".into(),
-            );
+            self.warn_msg =
+                Some("No NVIDIA client available — the scan will run without the agent.".into());
             return;
         };
         let tx = self.event_tx.clone();
@@ -907,20 +903,24 @@ impl App {
         };
         f.render_widget(
             Paragraph::new(filter_text)
-                .style(Style::default().fg(if self.input_mode == InputMode::ModelFilter {
-                    Color::Yellow
-                } else {
-                    Color::Cyan
-                }))
+                .style(
+                    Style::default().fg(if self.input_mode == InputMode::ModelFilter {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    }),
+                )
                 .block(
                     Block::default()
                         .title(" FILTER ")
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(if self.input_mode == InputMode::ModelFilter {
-                            Color::Yellow
-                        } else {
-                            Color::DarkGray
-                        })),
+                        .border_style(Style::default().fg(
+                            if self.input_mode == InputMode::ModelFilter {
+                                Color::Yellow
+                            } else {
+                                Color::DarkGray
+                            },
+                        )),
                 ),
             chunks[0],
         );
@@ -933,7 +933,10 @@ impl App {
             .map(|(i, m)| {
                 let selected = i == self.model_idx;
                 let style = if selected {
-                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::White)
                 };
@@ -959,8 +962,7 @@ impl App {
         f.render_stateful_widget(list, chunks[1], &mut state);
 
         // Status / help.
-        let (status, status_color) =
-            self.status_line("Select a model and press Enter to continue");
+        let (status, status_color) = self.status_line("Select a model and press Enter to continue");
         let help = "↑/Down select · / filter · Enter select & continue · R refresh · E re-enter key · Esc back";
         let status_chunk = Layout::default()
             .direction(Direction::Vertical)
@@ -1076,18 +1078,18 @@ impl App {
             Style::default().fg(Color::DarkGray)
         };
         f.render_widget(
-            Paragraph::new(display)
-                .style(style)
-                .block(
-                    Block::default()
-                        .title(" TARGET ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(if self.input_mode == InputMode::Target {
+            Paragraph::new(display).style(style).block(
+                Block::default()
+                    .title(" TARGET ")
+                    .borders(Borders::ALL)
+                    .border_style(
+                        Style::default().fg(if self.input_mode == InputMode::Target {
                             Color::Yellow
                         } else {
                             Color::DarkGray
-                        })),
-                ),
+                        }),
+                    ),
+            ),
             chunks[0],
         );
 
@@ -1112,8 +1114,7 @@ impl App {
         );
 
         // Help / status.
-        let (status, status_color) =
-            self.status_line("Enter target and press Enter to continue");
+        let (status, status_color) = self.status_line("Enter target and press Enter to continue");
         let help = "Enter edit · Esc back";
         let status_chunk = Layout::default()
             .direction(Direction::Vertical)
@@ -1309,7 +1310,10 @@ impl App {
         .into_iter()
         .map(|(k, name, desc, sel)| {
             let style = if sel {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -1320,13 +1324,12 @@ impl App {
         })
         .collect();
 
-        let mode_list = List::new(mode_items)
-            .block(
-                Block::default()
-                    .title(" SCAN ENGINE ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let mode_list = List::new(mode_items).block(
+            Block::default()
+                .title(" SCAN ENGINE ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(mode_list, left_chunks[0]);
 
         // The selection summary. The operator has to be able to see, at
@@ -1352,11 +1355,7 @@ impl App {
                 })
                 .collect();
             (
-                format!(
-                    "{} selected: {}",
-                    names.len(),
-                    names.join(", ")
-                ),
+                format!("{} selected: {}", names.len(), names.join(", ")),
                 "Every selected operation is an existence proof — no payload is delivered",
                 Color::Green,
             )
@@ -1404,11 +1403,13 @@ impl App {
         };
         f.render_widget(
             Paragraph::new(filter_text)
-                .style(Style::default().fg(if self.input_mode == InputMode::ModuleFilter {
-                    Color::Yellow
-                } else {
-                    Color::Cyan
-                }))
+                .style(
+                    Style::default().fg(if self.input_mode == InputMode::ModuleFilter {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    }),
+                )
                 .block(
                     Block::default()
                         .title(" MODULE FILTER ")
@@ -1428,9 +1429,14 @@ impl App {
                 let selected = self.selected_modules.iter().any(|s| s == m.id);
                 let cursor = i == self.module_cursor;
                 let style = if cursor {
-                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
                 } else if selected {
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::White)
                 };
@@ -1469,7 +1475,9 @@ impl App {
             Some(m) => vec![
                 Line::from(Span::styled(
                     m.name.to_string(),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
                     m.desc.to_string(),
@@ -1478,7 +1486,9 @@ impl App {
                 Line::from(""),
                 Line::from(Span::styled(
                     "PROBES (what is sent)",
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
                     m.probes.to_string(),
@@ -1487,7 +1497,9 @@ impl App {
                 Line::from(""),
                 Line::from(Span::styled(
                     "PROVES (what the evidence establishes)",
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
                     m.proves.to_string(),
@@ -1500,14 +1512,12 @@ impl App {
             ))],
         };
         f.render_widget(
-            Paragraph::new(detail)
-                .wrap(Wrap { trim: true })
-                .block(
-                    Block::default()
-                        .title(" OPERATION DETAIL ")
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::DarkGray)),
-                ),
+            Paragraph::new(detail).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(" OPERATION DETAIL ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            ),
             right_chunks[2],
         );
 
@@ -1652,13 +1662,24 @@ impl App {
 
         // Progress bar.
         let total = s.phases.len();
-        let done = s.phases.iter().filter(|p| matches!(p.status, PhaseStatus::Done)).count();
-        let running = s.phases.iter().filter(|p| matches!(p.status, PhaseStatus::Running)).count();
+        let done = s
+            .phases
+            .iter()
+            .filter(|p| matches!(p.status, PhaseStatus::Done))
+            .count();
+        let running = s
+            .phases
+            .iter()
+            .filter(|p| matches!(p.status, PhaseStatus::Running))
+            .count();
         let gauge = Gauge::default()
             .block(Block::default().title(" PROGRESS ").borders(Borders::ALL))
             .gauge_style(Style::default().fg(Color::Cyan))
             .ratio(done as f64 / total.max(1) as f64)
-            .label(format!("{} / {} phases  ({} running)", done, total, running));
+            .label(format!(
+                "{} / {} phases  ({} running)",
+                done, total, running
+            ));
         f.render_widget(gauge, left_chunks[0]);
 
         // Phase list.
@@ -1680,20 +1701,25 @@ impl App {
                     format!(" — {}", p.summary)
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{} [{:>2}/{}] ", icon, i + 1, total), Style::default().fg(color)),
-                    Span::styled(&p.name, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{} [{:>2}/{}] ", icon, i + 1, total),
+                        Style::default().fg(color),
+                    ),
+                    Span::styled(
+                        &p.name,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(summary, Style::default().fg(Color::DarkGray)),
                 ]))
             })
             .collect();
 
-        let phase_list = List::new(phase_items)
-            .block(
-                Block::default()
-                    .title(" PHASES ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let phase_list = List::new(phase_items).block(
+            Block::default()
+                .title(" PHASES ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(phase_list, left_chunks[1]);
 
         // AI status.
@@ -1725,15 +1751,19 @@ impl App {
             .iter()
             .rev()
             .take(10)
-            .map(|r| ListItem::new(Line::from(Span::styled(r, Style::default().fg(Color::Cyan)))))
+            .map(|r| {
+                ListItem::new(Line::from(Span::styled(
+                    r,
+                    Style::default().fg(Color::Cyan),
+                )))
+            })
             .collect();
-        let reasoning_list = List::new(reasoning_items)
-            .block(
-                Block::default()
-                    .title(" AGENT REASONING ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let reasoning_list = List::new(reasoning_items).block(
+            Block::default()
+                .title(" AGENT REASONING ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(reasoning_list, right_chunks[0]);
 
         // Findings feed.
@@ -1761,10 +1791,23 @@ impl App {
                 };
                 let marker = if is_signal { "· " } else { "● " };
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("[{}] ", f.severity.label()), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{}{}", marker, f.category), Style::default().fg(color).add_modifier(dim)),
+                    Span::styled(
+                        format!("[{}] ", f.severity.label()),
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}{}", marker, f.category),
+                        Style::default().fg(color).add_modifier(dim),
+                    ),
                     Span::styled("  ", Style::default()),
-                    Span::styled(&f.title, Style::default().fg(if is_signal { Color::DarkGray } else { Color::White })),
+                    Span::styled(
+                        &f.title,
+                        Style::default().fg(if is_signal {
+                            Color::DarkGray
+                        } else {
+                            Color::White
+                        }),
+                    ),
                 ]))
             })
             .collect();
@@ -1774,16 +1817,15 @@ impl App {
             .filter(|f| f.kind == crate::state::FindingKind::Vulnerability)
             .count();
         let n_signals = s.findings.len().saturating_sub(n_vulns);
-        let finding_list = List::new(finding_items)
-            .block(
-                Block::default()
-                    .title(format!(
-                        " FINDINGS ({}) · SIGNALS ({}) ",
-                        n_vulns, n_signals
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let finding_list = List::new(finding_items).block(
+            Block::default()
+                .title(format!(
+                    " FINDINGS ({}) · SIGNALS ({}) ",
+                    n_vulns, n_signals
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(finding_list, right_chunks[1]);
 
         // Logs.
@@ -1792,15 +1834,19 @@ impl App {
             .iter()
             .rev()
             .take(15)
-            .map(|l| ListItem::new(Line::from(Span::styled(l, Style::default().fg(Color::DarkGray)))))
+            .map(|l| {
+                ListItem::new(Line::from(Span::styled(
+                    l,
+                    Style::default().fg(Color::DarkGray),
+                )))
+            })
             .collect();
-        let log_list = List::new(log_items)
-            .block(
-                Block::default()
-                    .title(" LOGS ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::DarkGray)),
-            );
+        let log_list = List::new(log_items).block(
+            Block::default()
+                .title(" LOGS ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
         f.render_widget(log_list, right_chunks[2]);
     }
 
@@ -2004,7 +2050,11 @@ impl App {
             ResultsTab::RawJson => 7,
         })
         .block(Block::default().borders(Borders::BOTTOM))
-        .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .highlight_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
         .divider(" │ ");
         f.render_widget(tabs, chunks[0]);
 
@@ -2020,7 +2070,9 @@ impl App {
             ResultsTab::Adjudication => self.render_adjudication_tab(f, chunks[1], results),
             ResultsTab::SubAgents => self.render_subagents_tab(f, chunks[1], results),
             ResultsTab::AttackPaths => self.render_attack_paths_tab(f, chunks[1], results),
-            ResultsTab::ExploitationRecs => self.render_exploitation_recs_tab(f, chunks[1], results),
+            ResultsTab::ExploitationRecs => {
+                self.render_exploitation_recs_tab(f, chunks[1], results)
+            }
             ResultsTab::Evidence => self.render_evidence_tab(f, chunks[1], results),
             ResultsTab::RawJson => self.render_raw_json_tab(f, chunks[1], results),
         }
@@ -2065,33 +2117,67 @@ impl App {
         let mut left_text = vec![
             Line::from(vec![
                 Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(&r.target.input, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    &r.target.input,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("Duration: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{}s", r.meta.duration_secs), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!("{}s", r.meta.duration_secs),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("Model: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(r.ai_model.as_deref().unwrap_or("deterministic"), Style::default().fg(Color::White)),
+                Span::styled(
+                    r.ai_model.as_deref().unwrap_or("deterministic"),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(""),
-            Line::from(Span::styled("FINDINGS BY SEVERITY", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(
+                "FINDINGS BY SEVERITY",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )),
             Line::from(vec![
                 Span::styled("  Critical: ", Style::default().fg(Color::Red)),
-                Span::styled(c_crit.to_string(), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    c_crit.to_string(),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("  High:     ", Style::default().fg(Color::LightRed)),
-                Span::styled(c_high.to_string(), Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    c_high.to_string(),
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("  Medium:   ", Style::default().fg(Color::Yellow)),
-                Span::styled(c_med.to_string(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    c_med.to_string(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("  Low:      ", Style::default().fg(Color::Cyan)),
-                Span::styled(c_low.to_string(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    c_low.to_string(),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("  Info:     ", Style::default().fg(Color::DarkGray)),
@@ -2100,32 +2186,77 @@ impl App {
             Line::from(""),
             Line::from(vec![
                 Span::styled("Total: ", Style::default().fg(Color::White)),
-                Span::styled(r.vulns.len().to_string(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    r.vulns.len().to_string(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(""),
-            Line::from(Span::styled("RED-TEAM OPERATIONS", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(
+                "RED-TEAM OPERATIONS",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )),
             Line::from(vec![
-                Span::styled("  SQLi:              ", Style::default().fg(Color::DarkGray)),
-                Span::styled(r.redteam.sqli.len().to_string(), Style::default().fg(Color::White)),
+                Span::styled(
+                    "  SQLi:              ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    r.redteam.sqli.len().to_string(),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("  XSS:               ", Style::default().fg(Color::DarkGray)),
-                Span::styled(r.redteam.xss.len().to_string(), Style::default().fg(Color::White)),
+                Span::styled(
+                    "  XSS:               ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    r.redteam.xss.len().to_string(),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("  Access Control:    ", Style::default().fg(Color::DarkGray)),
-                Span::styled(r.redteam.access_control.len().to_string(), Style::default().fg(Color::White)),
+                Span::styled(
+                    "  Access Control:    ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    r.redteam.access_control.len().to_string(),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("  Enumeration:       ", Style::default().fg(Color::DarkGray)),
-                Span::styled(r.redteam.enumeration.len().to_string(), Style::default().fg(Color::White)),
+                Span::styled(
+                    "  Enumeration:       ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    r.redteam.enumeration.len().to_string(),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("  Server-Side Inj:   ", Style::default().fg(Color::DarkGray)),
-                Span::styled(r.redteam.injection.len().to_string(), Style::default().fg(Color::White)),
+                Span::styled(
+                    "  Server-Side Inj:   ",
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    r.redteam.injection.len().to_string(),
+                    Style::default().fg(Color::White),
+                ),
             ]),
             Line::from(""),
-            Line::from(Span::styled("GRAPHICAL REPORT", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(
+                "GRAPHICAL REPORT",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )),
         ];
         // The graphical HTML report is the shareable deliverable. The
         // terminal can show counts; it cannot show an attack-surface graph,
@@ -2150,55 +2281,87 @@ impl App {
                 )));
             }
         }
-        let left = Paragraph::new(left_text).block(
-            Block::default()
-                .title(" SUMMARY ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        ).wrap(Wrap { trim: true });
+        let left = Paragraph::new(left_text)
+            .block(
+                Block::default()
+                    .title(" SUMMARY ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: true });
         f.render_widget(left, chunks[0]);
 
         // Right: ports / services / top attack paths.
-        let mut right_lines = vec![
-            Line::from(Span::styled("OPEN PORTS", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))),
-        ];
+        let mut right_lines = vec![Line::from(Span::styled(
+            "OPEN PORTS",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ))];
         for p in &r.ports {
             if p.open {
                 right_lines.push(Line::from(vec![
-                    Span::styled(format!("  {}/{} ", p.port, p.proto), Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("  {}/{} ", p.port, p.proto),
+                        Style::default().fg(Color::Cyan),
+                    ),
                     Span::styled(&p.service, Style::default().fg(Color::White)),
-                    p.product.as_ref().map(|pr| {
-                        Span::styled(format!(" ({} {})", pr, p.version.as_deref().unwrap_or("")), Style::default().fg(Color::DarkGray))
-                    }).unwrap_or(Span::raw("")),
+                    p.product
+                        .as_ref()
+                        .map(|pr| {
+                            Span::styled(
+                                format!(" ({} {})", pr, p.version.as_deref().unwrap_or("")),
+                                Style::default().fg(Color::DarkGray),
+                            )
+                        })
+                        .unwrap_or(Span::raw("")),
                 ]));
             }
         }
         right_lines.push(Line::from(""));
-        right_lines.push(Line::from(Span::styled("TOP ATTACK PATHS", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))));
+        right_lines.push(Line::from(Span::styled(
+            "TOP ATTACK PATHS",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
         if r.attack_paths.is_empty() {
-            right_lines.push(Line::from(Span::styled("  (none generated)", Style::default().fg(Color::DarkGray))));
+            right_lines.push(Line::from(Span::styled(
+                "  (none generated)",
+                Style::default().fg(Color::DarkGray),
+            )));
         } else {
             for (i, ap) in r.attack_paths.iter().take(5).enumerate() {
                 right_lines.push(Line::from(vec![
                     Span::styled(format!("  {}. ", i + 1), Style::default().fg(Color::Yellow)),
-                    Span::styled(&ap.name, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" [{}]", ap.severity.label()), Style::default().fg(match ap.severity {
-                        Severity::Critical => Color::Red,
-                        Severity::High => Color::LightRed,
-                        Severity::Medium => Color::Yellow,
-                        Severity::Low => Color::Cyan,
-                        Severity::Info => Color::DarkGray,
-                    })),
+                    Span::styled(
+                        &ap.name,
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" [{}]", ap.severity.label()),
+                        Style::default().fg(match ap.severity {
+                            Severity::Critical => Color::Red,
+                            Severity::High => Color::LightRed,
+                            Severity::Medium => Color::Yellow,
+                            Severity::Low => Color::Cyan,
+                            Severity::Info => Color::DarkGray,
+                        }),
+                    ),
                 ]));
             }
         }
 
-        let right = Paragraph::new(right_lines).block(
-            Block::default()
-                .title(" DETAILS ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        ).wrap(Wrap { trim: true });
+        let right = Paragraph::new(right_lines)
+            .block(
+                Block::default()
+                    .title(" DETAILS ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            )
+            .wrap(Wrap { trim: true });
         f.render_widget(right, chunks[1]);
     }
 
@@ -2248,7 +2411,8 @@ impl App {
                 Row::new(vec![
                     Cell::from(v.severity.label()),
                     Cell::from(v.title.clone()),
-                    Cell::from(confidence_text).style(Style::default().fg(confidence_color(&v.confidence))),
+                    Cell::from(confidence_text)
+                        .style(Style::default().fg(confidence_color(&v.confidence))),
                     Cell::from(v.cve.clone().unwrap_or_else(|| "-".into())),
                     Cell::from(v.affected.clone()),
                     Cell::from(v.evidence.clone()),
@@ -2275,16 +2439,23 @@ impl App {
         ];
 
         let table = Table::new(rows, widths)
-            .header(Row::new(vec![
-                "SEV",
-                "TITLE",
-                "CONFIDENCE",
-                "CVE",
-                "AFFECTED",
-                "EVIDENCE",
-                "DESCRIPTION",
-                "PRIO",
-            ]).style(Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)))
+            .header(
+                Row::new(vec![
+                    "SEV",
+                    "TITLE",
+                    "CONFIDENCE",
+                    "CVE",
+                    "AFFECTED",
+                    "EVIDENCE",
+                    "DESCRIPTION",
+                    "PRIO",
+                ])
+                .style(
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            )
             .block(
                 Block::default()
                     .title(format!(
@@ -2294,7 +2465,11 @@ impl App {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::DarkGray)),
             )
-            .row_highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+            .row_highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
             .column_spacing(1);
 
         f.render_stateful_widget(table, area, table_state);
@@ -2334,14 +2509,21 @@ impl App {
         ]));
         lines.push(Line::from(vec![
             Span::styled("Outcome: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(&adj.summary, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                &adj.summary,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
         lines.push(Line::from(""));
 
         // Upheld findings.
         lines.push(Line::from(Span::styled(
             "UPHELD",
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
         )));
         if adj.upheld.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -2353,7 +2535,12 @@ impl App {
             let colour = confidence_color(&j.confidence);
             lines.push(Line::from(vec![
                 Span::styled("  ⚖ ", Style::default().fg(Color::Cyan)),
-                Span::styled(&j.finding, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    &j.finding,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     format!(" [{}]", j.confidence),
                     Style::default().fg(colour).add_modifier(Modifier::BOLD),
@@ -2402,7 +2589,12 @@ impl App {
         for j in &adj.rejected {
             lines.push(Line::from(vec![
                 Span::styled("  ✖ ", Style::default().fg(Color::Red)),
-                Span::styled(&j.title, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    &j.title,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     format!(" [{} claimed]", j.original_confidence),
                     Style::default().fg(Color::DarkGray),
@@ -2461,7 +2653,9 @@ impl App {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "NOT REVIEWED",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )));
             for v in unmentioned {
                 lines.push(Line::from(Span::styled(
@@ -2505,11 +2699,15 @@ impl App {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("🤖 {} ", run.name),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("[{}]", run.status.label()),
-                    Style::default().fg(status_colour).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(status_colour)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]));
             if !run.role.is_empty() {
@@ -2532,9 +2730,15 @@ impl App {
             }
             for step in &run.steps {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("   {}. ", step.order), Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        format!("   {}. ", step.order),
+                        Style::default().fg(Color::Yellow),
+                    ),
                     Span::styled(&step.action, Style::default().fg(Color::White)),
-                    Span::styled(format!(" — {}", step.rationale), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!(" — {}", step.rationale),
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 ]));
                 if !step.outcome.is_empty() {
                     lines.push(Line::from(Span::styled(
@@ -2577,7 +2781,10 @@ impl App {
 
     fn render_attack_paths_tab(&self, f: &mut Frame, area: Rect, r: &ReconResults) {
         let lines: Vec<Line> = if r.attack_paths.is_empty() {
-            vec![Line::from(Span::styled("No attack paths generated", Style::default().fg(Color::DarkGray)))]
+            vec![Line::from(Span::styled(
+                "No attack paths generated",
+                Style::default().fg(Color::DarkGray),
+            ))]
         } else {
             r.attack_paths
                 .iter()
@@ -2591,21 +2798,44 @@ impl App {
                     };
                     let mut ls = vec![
                         Line::from(vec![
-                            Span::styled(&ap.name, Style::default().fg(sev_color).add_modifier(Modifier::BOLD)),
-                            Span::styled(format!(" [{}]", ap.severity.label()), Style::default().fg(sev_color)),
+                            Span::styled(
+                                &ap.name,
+                                Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" [{}]", ap.severity.label()),
+                                Style::default().fg(sev_color),
+                            ),
                         ]),
-                        Line::from(Span::styled(&ap.description, Style::default().fg(Color::White))),
-                        Line::from(Span::styled(format!("Confidence: {}", ap.confidence), Style::default().fg(Color::DarkGray))),
+                        Line::from(Span::styled(
+                            &ap.description,
+                            Style::default().fg(Color::White),
+                        )),
+                        Line::from(Span::styled(
+                            format!("Confidence: {}", ap.confidence),
+                            Style::default().fg(Color::DarkGray),
+                        )),
                     ];
                     for step in &ap.steps {
                         ls.push(Line::from(vec![
-                            Span::styled(format!("  {}. ", step.order), Style::default().fg(Color::Yellow)),
-                            Span::styled(&step.title, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                format!("  {}. ", step.order),
+                                Style::default().fg(Color::Yellow),
+                            ),
+                            Span::styled(
+                                &step.title,
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
                             Span::styled(": ", Style::default()),
                             Span::styled(&step.description, Style::default().fg(Color::DarkGray)),
                         ]));
                         if let Some(cmd) = &step.command {
-                            ls.push(Line::from(Span::styled(format!("      cmd: {}", cmd), Style::default().fg(Color::Cyan))));
+                            ls.push(Line::from(Span::styled(
+                                format!("      cmd: {}", cmd),
+                                Style::default().fg(Color::Cyan),
+                            )));
                         }
                     }
                     ls.push(Line::from(""));
@@ -2627,17 +2857,31 @@ impl App {
 
     fn render_exploitation_recs_tab(&self, f: &mut Frame, area: Rect, r: &ReconResults) {
         let lines: Vec<Line> = if r.exploitation_recommendations.is_empty() {
-            vec![Line::from(Span::styled("No exploitation recommendations", Style::default().fg(Color::DarkGray)))]
+            vec![Line::from(Span::styled(
+                "No exploitation recommendations",
+                Style::default().fg(Color::DarkGray),
+            ))]
         } else {
             r.exploitation_recommendations
                 .iter()
                 .flat_map(|rec| {
                     let ls = vec![
                         Line::from(vec![
-                            Span::styled(&rec.title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                            Span::styled(format!(" (priority {})", rec.priority), Style::default().fg(Color::Yellow)),
+                            Span::styled(
+                                &rec.title,
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" (priority {})", rec.priority),
+                                Style::default().fg(Color::Yellow),
+                            ),
                         ]),
-                        Line::from(Span::styled(&rec.description, Style::default().fg(Color::White))),
+                        Line::from(Span::styled(
+                            &rec.description,
+                            Style::default().fg(Color::White),
+                        )),
                         Line::from(vec![
                             Span::styled("Tool: ", Style::default().fg(Color::DarkGray)),
                             Span::styled(&rec.tool, Style::default().fg(Color::Cyan)),
@@ -2679,14 +2923,22 @@ impl App {
             .flat_map(|v| {
                 vec![
                     Line::from(vec![
-                        Span::styled(&v.title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!(" [{}]", v.severity.label()), Style::default().fg(match v.severity {
-                            Severity::Critical => Color::Red,
-                            Severity::High => Color::LightRed,
-                            Severity::Medium => Color::Yellow,
-                            Severity::Low => Color::Cyan,
-                            Severity::Info => Color::DarkGray,
-                        })),
+                        Span::styled(
+                            &v.title,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" [{}]", v.severity.label()),
+                            Style::default().fg(match v.severity {
+                                Severity::Critical => Color::Red,
+                                Severity::High => Color::LightRed,
+                                Severity::Medium => Color::Yellow,
+                                Severity::Low => Color::Cyan,
+                                Severity::Info => Color::DarkGray,
+                            }),
+                        ),
                     ]),
                     Line::from(Span::styled(&v.evidence, Style::default().fg(Color::White))),
                     Line::from(""),
@@ -2912,11 +3164,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 }
 
 /// Public entry point for the TUI.
-pub async fn run_tui(
-    target: Option<String>,
-    opts: Opts,
-    cfg: Config,
-) -> Result<()> {
+pub async fn run_tui(target: Option<String>, opts: Opts, cfg: Config) -> Result<()> {
     let target_label = target.clone().unwrap_or_else(|| "Night Crawler".into());
     let shared = SharedState::new(target_label);
     let mut app = App::new(shared, opts, cfg);
@@ -2963,7 +3211,10 @@ mod tests {
 
     #[test]
     fn model_selection_advances_to_mode_select_when_target_is_known() {
-        assert_eq!(screen_after_model_selection("127.0.0.1"), Screen::ModeSelect);
+        assert_eq!(
+            screen_after_model_selection("127.0.0.1"),
+            Screen::ModeSelect
+        );
         assert_eq!(
             screen_after_model_selection("example.com"),
             Screen::ModeSelect
@@ -3024,12 +3275,12 @@ mod tests {
             .await;
 
         assert_eq!(app.screen, Screen::TargetEntry);
-        assert!(app.error_msg.is_none(), "an advisory failure is not an error");
         assert!(
-            app.warn_msg
-                .as_deref()
-                .unwrap_or("")
-                .contains("HTTP 403"),
+            app.error_msg.is_none(),
+            "an advisory failure is not an error"
+        );
+        assert!(
+            app.warn_msg.as_deref().unwrap_or("").contains("HTTP 403"),
             "the failure must still be visible to the operator"
         );
     }

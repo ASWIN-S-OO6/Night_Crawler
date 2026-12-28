@@ -148,7 +148,9 @@ pub fn judgement_decider(judgement: &Judgement) -> &str {
         return stored;
     }
     if judgement.evidence.is_empty()
-        || judgement.rationale.contains("engine's own evidence gate decided")
+        || judgement
+            .rationale
+            .contains("engine's own evidence gate decided")
     {
         ENGINE_GATE
     } else {
@@ -478,15 +480,9 @@ pub fn judge_citations_hold(judgement: &Judgement, finding: &VulnFinding) -> boo
             return true;
         }
         if c.len() >= 24 {
-            let words: Vec<&str> = c
-                .split_whitespace()
-                .filter(|w| w.len() >= 5)
-                .collect();
+            let words: Vec<&str> = c.split_whitespace().filter(|w| w.len() >= 5).collect();
             if !words.is_empty() {
-                let hits = words
-                    .iter()
-                    .filter(|w| haystack.contains(**w))
-                    .count();
+                let hits = words.iter().filter(|w| haystack.contains(**w)).count();
                 return hits * 2 >= words.len();
             }
         }
@@ -515,15 +511,15 @@ pub fn apply_judgement(
         // strengthens or weakens a recorded confidence is making a
         // material decision, and the operator has to see that it
         // happened rather than infer it from two different tables.
-        let shift = if confidence_rank(&judgement.confidence) != confidence_rank(&finding.confidence)
-        {
-            format!(
-                " (the judge moved the recorded confidence from {} to {})",
-                finding.confidence, judgement.confidence
-            )
-        } else {
-            String::new()
-        };
+        let shift =
+            if confidence_rank(&judgement.confidence) != confidence_rank(&finding.confidence) {
+                format!(
+                    " (the judge moved the recorded confidence from {} to {})",
+                    finding.confidence, judgement.confidence
+                )
+            } else {
+                String::new()
+            };
         // The reason has to say what the judge actually did. A rejection
         // that read "the judge upheld the candidate" was the report
         // contradicting itself in the one place the operator looks to see
@@ -539,8 +535,10 @@ pub fn apply_judgement(
                 if shift.is_empty() {
                     String::new()
                 } else {
-                    format!(" (the judge moved the recorded confidence from {} to {})",
-                            finding.confidence, judgement.confidence)
+                    format!(
+                        " (the judge moved the recorded confidence from {} to {})",
+                        finding.confidence, judgement.confidence
+                    )
                 },
                 judgement.rationale
             )
@@ -712,8 +710,8 @@ pub async fn run_exchange(
                 upheld: Vec::new(),
                 rejected: Vec::new(),
                 summary: "0 finding(s) upheld, 0 rejected".to_string(),
-                judged_by:
-                    "the engine's deterministic evidence gate (no usable model judgement)".to_string(),
+                judged_by: "the engine's deterministic evidence gate (no usable model judgement)"
+                    .to_string(),
             },
             rejected: Vec::new(),
         };
@@ -727,11 +725,8 @@ pub async fn run_exchange(
     // The adjudication has its own ledger. The main loop cannot spend it,
     // so the closing exchange is not truncated by an assessment that
     // happened to find a lot.
-    let mut budget = crate::ai::BudgetLedger::new(
-        MAX_TURNS,
-        MAX_PROMPT_TOKENS,
-        MAX_COMPLETION_TOKENS,
-    );
+    let mut budget =
+        crate::ai::BudgetLedger::new(MAX_TURNS, MAX_PROMPT_TOKENS, MAX_COMPLETION_TOKENS);
 
     // Adjudicate the most severe candidates first.
     //
@@ -794,10 +789,7 @@ pub async fn run_exchange(
         let prosecution = if !model_available {
             Argument {
                 role: "prosecutor".into(),
-                position: format!(
-                    "{}; the engine's evidence gate decides",
-                    unavailable_reason
-                ),
+                position: format!("{}; the engine's evidence gate decides", unavailable_reason),
                 evidence: vec![],
                 verdict: "UNCERTAIN".into(),
             }
@@ -827,10 +819,7 @@ pub async fn run_exchange(
         let defence = if !model_available {
             Argument {
                 role: "defender".into(),
-                position: format!(
-                    "{}; the engine's evidence gate decides",
-                    unavailable_reason
-                ),
+                position: format!("{}; the engine's evidence gate decides", unavailable_reason),
                 evidence: vec![],
                 verdict: "UNCERTAIN".into(),
             }
@@ -838,7 +827,10 @@ pub async fn run_exchange(
             ask_role(
                 client,
                 &defender_system_prompt(),
-                &format!("{}\n\nMake the case that this candidate is NOT a vulnerability.", case),
+                &format!(
+                    "{}\n\nMake the case that this candidate is NOT a vulnerability.",
+                    case
+                ),
                 &mut budget,
             )
             .await
@@ -876,13 +868,7 @@ pub async fn run_exchange(
         match judgement {
             Some(mut j) => {
                 j.attributed_to = attributed_to.clone();
-                match apply_judgement(
-                    finding,
-                    &j,
-                    &prosecution,
-                    &defence,
-                    attributed_to.clone(),
-                ) {
+                match apply_judgement(finding, &j, &prosecution, &defence, attributed_to.clone()) {
                     Ok((confidence, _, rationale, decider)) => {
                         judged_by_model = true;
                         upheld.push(Judgement {
@@ -1058,8 +1044,7 @@ mod tests {
             affected: "http://target/search".into(),
             evidence: "baseline 200/412 bytes vs payload 200/1187 bytes; marker 'NCX9' returned"
                 .into(),
-            description: "The id parameter changed the response size and returned a marker."
-                .into(),
+            description: "The id parameter changed the response size and returned a marker.".into(),
             reference: None,
             exploit_available: None,
             exploit_sources: vec![],
@@ -1113,9 +1098,24 @@ mod tests {
             decided_by: String::new(),
         };
         assert!(!judge_citations_hold(&judgement, &f));
-        let (confidence, upheld, reason, decider) =
-            apply_judgement(&f, &judgement, &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()), &Argument::new("defender", "d".into(), vec![], "IS NOT a vulnerability".into()), None)
-                .expect("must stand");
+        let (confidence, upheld, reason, decider) = apply_judgement(
+            &f,
+            &judgement,
+            &Argument::new(
+                "prosecutor",
+                "p".into(),
+                vec![],
+                "IS a vulnerability".into(),
+            ),
+            &Argument::new(
+                "defender",
+                "d".into(),
+                vec![],
+                "IS NOT a vulnerability".into(),
+            ),
+            None,
+        )
+        .expect("must stand");
         assert_eq!(confidence, "LIKELY");
         assert!(upheld);
         assert!(reason.contains("did not record"));
@@ -1144,8 +1144,18 @@ mod tests {
         let (confidence, upheld, _, decider) = apply_judgement(
             &f,
             &judgement,
-            &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()),
-            &Argument::new("defender", "d".into(), vec![], "IS NOT a vulnerability".into()),
+            &Argument::new(
+                "prosecutor",
+                "p".into(),
+                vec![],
+                "IS a vulnerability".into(),
+            ),
+            &Argument::new(
+                "defender",
+                "d".into(),
+                vec![],
+                "IS NOT a vulnerability".into(),
+            ),
             None,
         )
         .expect("must stand");
@@ -1172,8 +1182,18 @@ mod tests {
         let err = apply_judgement(
             &f,
             &judgement,
-            &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()),
-            &Argument::new("defender", "d".into(), vec![], "IS NOT a vulnerability".into()),
+            &Argument::new(
+                "prosecutor",
+                "p".into(),
+                vec![],
+                "IS a vulnerability".into(),
+            ),
+            &Argument::new(
+                "defender",
+                "d".into(),
+                vec![],
+                "IS NOT a vulnerability".into(),
+            ),
             None,
         )
         .expect_err("must be rejected");
@@ -1198,8 +1218,18 @@ mod tests {
         let err = apply_judgement(
             &f,
             &judgement,
-            &Argument::new("prosecutor", "the case for".into(), vec![], "IS a vulnerability".into()),
-            &Argument::new("defender", "the case against".into(), vec![], "IS NOT a vulnerability".into()),
+            &Argument::new(
+                "prosecutor",
+                "the case for".into(),
+                vec![],
+                "IS a vulnerability".into(),
+            ),
+            &Argument::new(
+                "defender",
+                "the case against".into(),
+                vec![],
+                "IS NOT a vulnerability".into(),
+            ),
             None,
         )
         .expect_err("must be rejected");
@@ -1249,8 +1279,18 @@ mod tests {
         let (_, _, _, decider) = apply_judgement(
             &f,
             &judgement,
-            &Argument::new("prosecutor", "p".into(), vec![], "IS a vulnerability".into()),
-            &Argument::new("defender", "d".into(), vec![], "IS NOT a vulnerability".into()),
+            &Argument::new(
+                "prosecutor",
+                "p".into(),
+                vec![],
+                "IS a vulnerability".into(),
+            ),
+            &Argument::new(
+                "defender",
+                "d".into(),
+                vec![],
+                "IS NOT a vulnerability".into(),
+            ),
             None,
         )
         .expect("must stand");

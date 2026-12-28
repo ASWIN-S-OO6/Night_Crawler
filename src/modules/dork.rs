@@ -12,15 +12,27 @@ pub fn build_dorks(domain: &str) -> Vec<String> {
         format!("site:{} inurl:signup OR inurl:register", domain),
         format!("site:{} intitle:\"index of\"", domain),
         format!("site:{} filetype:pdf", domain),
-        format!("site:{} filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx", domain),
-        format!("site:{} filetype:env OR filetype:bak OR filetype:sql", domain),
+        format!(
+            "site:{} filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx",
+            domain
+        ),
+        format!(
+            "site:{} filetype:env OR filetype:bak OR filetype:sql",
+            domain
+        ),
         format!("site:{} inurl:api", domain),
         format!("site:{} inurl:wp-admin OR inurl:wp-content", domain),
-        format!("site:{} intitle:\"admin\" OR intitle:\"administrator\"", domain),
+        format!(
+            "site:{} intitle:\"admin\" OR intitle:\"administrator\"",
+            domain
+        ),
         format!("site:{} \"index.php?\" inurl:include OR inurl:page", domain),
         format!("site:pastebin.com \"{}\"", domain),
         format!("site:{} inurl:config OR inurl:settings", domain),
-        format!("site:{} intext:\"username\" OR intext:\"password\" filetype:log OR filetype:txt", domain),
+        format!(
+            "site:{} intext:\"username\" OR intext:\"password\" filetype:log OR filetype:txt",
+            domain
+        ),
         format!("site:github.com OR site:gitlab.com \"{}\"", domain),
     ]
 }
@@ -35,7 +47,9 @@ pub fn build_cve_queries(products: &[(String, Option<String>)]) -> Vec<String> {
             continue;
         }
         let q = match version {
-            Some(v) if !v.trim().is_empty() => format!("{} {} CVE vulnerability exploit", p, v.trim()),
+            Some(v) if !v.trim().is_empty() => {
+                format!("{} {} CVE vulnerability exploit", p, v.trim())
+            }
             _ => format!("{} known vulnerabilities CVE exploit", p),
         };
         if seen.insert(q.clone()) {
@@ -48,11 +62,7 @@ pub fn build_cve_queries(products: &[(String, Option<String>)]) -> Vec<String> {
 
 /// Execute dorks with the best available engine:
 /// Google Programmable Search (CSE) > SerpAPI > DuckDuckGo (no key needed).
-pub async fn run_dorks(
-    domain: &str,
-    cfg: &Config,
-    max_per_dork: usize,
-) -> Result<Vec<DorkResult>> {
+pub async fn run_dorks(domain: &str, cfg: &Config, max_per_dork: usize) -> Result<Vec<DorkResult>> {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
         .timeout(Duration::from_secs(25))
@@ -148,7 +158,13 @@ pub async fn google_cse(
         max.min(10),
         urlencode(query)
     );
-    let resp: serde_json::Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let resp: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     parse_cse_response(&resp, max)
 }
 
@@ -177,7 +193,13 @@ async fn serpapi(
         urlencode(query),
         key
     );
-    let resp: serde_json::Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let resp: serde_json::Value = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     let mut links = Vec::new();
     if let Some(items) = resp.get("organic_results").and_then(|v| v.as_array()) {
         for it in items.iter().take(max) {
@@ -190,11 +212,7 @@ async fn serpapi(
 }
 
 /// No-key fallback: parse the DuckDuckGo HTML endpoint.
-async fn duckduckgo(
-    client: &reqwest::Client,
-    query: &str,
-    max: usize,
-) -> Result<Vec<String>> {
+async fn duckduckgo(client: &reqwest::Client, query: &str, max: usize) -> Result<Vec<String>> {
     let resp = client
         .post("https://html.duckduckgo.com/html/")
         .form(&[("q", query)])
@@ -207,7 +225,9 @@ async fn duckduckgo(
     }
     let lower = body.to_ascii_lowercase();
     if lower.contains("anomaly") || lower.contains("unusual traffic") || lower.contains("captcha") {
-        return Err(anyhow::anyhow!("DDG anti-bot challenge (no CSE key configured)"));
+        return Err(anyhow::anyhow!(
+            "DDG anti-bot challenge (no CSE key configured)"
+        ));
     }
     let re = regex::Regex::new(r#"uddg=([^"&]+)"#)?;
     let mut links: Vec<String> = Vec::new();

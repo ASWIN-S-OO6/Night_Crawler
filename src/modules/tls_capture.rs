@@ -1,7 +1,5 @@
 use anyhow::Result;
-use rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use std::net::IpAddr;
@@ -22,13 +20,12 @@ pub async fn capture_tls_cert(ip: IpAddr, port: u16) -> Result<Vec<u8>> {
         captured: captured.clone(),
     };
 
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(verifier))
-    .with_no_client_auth();
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(config));
     let addr = ServerName::IpAddress(rustls::pki_types::IpAddr::from(ip));
@@ -98,7 +95,9 @@ impl ServerCertVerifier for CaptureVerifier {
 }
 
 /// Parse a DER certificate into the tidbits we care about.
-pub fn parse_cert(der: &[u8]) -> Result<(Option<String>, Option<String>, Vec<String>, Option<String>)> {
+pub fn parse_cert(
+    der: &[u8],
+) -> Result<(Option<String>, Option<String>, Vec<String>, Option<String>)> {
     let (_, cert) = x509_parser::parse_x509_certificate(der)
         .map_err(|e| anyhow::anyhow!("cert parse: {}", e))?;
 
@@ -140,7 +139,10 @@ pub fn parse_cert(der: &[u8]) -> Result<(Option<String>, Option<String>, Vec<Str
 }
 
 /// Convenience: capture + parse TLS identity for an endpoint.
-pub async fn tls_identity(ip: IpAddr, port: u16) -> Option<(Option<String>, Option<String>, Vec<String>, Option<String>)> {
+pub async fn tls_identity(
+    ip: IpAddr,
+    port: u16,
+) -> Option<(Option<String>, Option<String>, Vec<String>, Option<String>)> {
     let der = capture_tls_cert(ip, port).await.ok()?;
     parse_cert(&der).ok()
 }

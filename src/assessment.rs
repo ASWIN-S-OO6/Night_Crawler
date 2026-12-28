@@ -77,7 +77,8 @@ impl AssessmentStore {
 
     /// Write a JSON artefact.
     pub fn write_json<T: serde::Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        let body = serde_json::to_string_pretty(value).context("serializing assessment artefact")?;
+        let body =
+            serde_json::to_string_pretty(value).context("serializing assessment artefact")?;
         self.write(name, &body)
     }
 
@@ -113,8 +114,7 @@ impl AssessmentStore {
     fn write(&self, name: &str, content: &str) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(name);
-        std::fs::write(&path, content)
-            .with_context(|| format!("writing {}", path.display()))?;
+        std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 }
@@ -173,7 +173,8 @@ pub fn render_scope_md(results: &ReconResults) -> String {
     s.push_str(&format!("- **Type**: {}\n", t.input_kind));
     s.push_str(&format!(
         "- **Resolved IP**: {}\n",
-        t.ip.map(|i| i.to_string()).unwrap_or_else(|| "unresolved".into())
+        t.ip.map(|i| i.to_string())
+            .unwrap_or_else(|| "unresolved".into())
     ));
     s.push_str(&format!(
         "- **Hostname**: {}\n",
@@ -183,8 +184,14 @@ pub fn render_scope_md(results: &ReconResults) -> String {
         "- **Registrable domain**: {}\n",
         t.inferred_domain.as_deref().unwrap_or("-")
     ));
-    s.push_str(&format!("- **Assessment start**: {}\n", results.meta.started_at));
-    s.push_str(&format!("- **Duration**: {}s\n", results.meta.duration_secs));
+    s.push_str(&format!(
+        "- **Assessment start**: {}\n",
+        results.meta.started_at
+    ));
+    s.push_str(&format!(
+        "- **Duration**: {}s\n",
+        results.meta.duration_secs
+    ));
 
     s.push_str("\n## Authorisation basis\n\n");
     s.push_str(
@@ -277,9 +284,7 @@ pub fn render_state_md(results: &ReconResults) -> String {
                 }
             ));
         }
-        None => s.push_str(
-            "**Complete** — the engagement finished without recording a phase.\n",
-        ),
+        None => s.push_str("**Complete** — the engagement finished without recording a phase.\n"),
     }
 
     s.push_str("\n## Discovered assets\n\n");
@@ -287,7 +292,10 @@ pub fn render_state_md(results: &ReconResults) -> String {
     s.push_str(&format!("- Open ports: {}\n", results.ports.len()));
     s.push_str(&format!("- Subdomains: {}\n", results.subdomains.len()));
     s.push_str(&format!("- Web paths: {}\n", results.subdirs.len()));
-    s.push_str(&format!("- API endpoints: {}\n", results.api_endpoints.len()));
+    s.push_str(&format!(
+        "- API endpoints: {}\n",
+        results.api_endpoints.len()
+    ));
     s.push_str(&format!("- CVE references: {}\n", results.cves.len()));
 
     s.push_str("\n## Important findings\n\n");
@@ -395,11 +403,7 @@ pub fn render_state_md(results: &ReconResults) -> String {
                 // engine refused is a fact about the engagement, and the
                 // operator has to be able to see that some of the
                 // planner's turns produced no work and why.
-                let refused = plan
-                    .rounds
-                    .iter()
-                    .filter(|r| r.rejected.is_some())
-                    .count();
+                let refused = plan.rounds.iter().filter(|r| r.rejected.is_some()).count();
                 let most_recent = plan
                     .rounds
                     .last()
@@ -758,10 +762,7 @@ pub fn evidence_name(v: &VulnFinding) -> String {
     // The NUL separator keeps the three components unambiguous: no title
     // or asset can contain one, so `("ab", "c")` and `("a", "bc")` never
     // hash to the same digest.
-    let digest = short_digest(&format!(
-        "{}\x00{}\x00{}",
-        v.title, v.affected, v.evidence
-    ));
+    let digest = short_digest(&format!("{}\x00{}\x00{}", v.title, v.affected, v.evidence));
     if asset.is_empty() {
         format!("finding_{}_{}", title, digest)
     } else {
@@ -885,6 +886,8 @@ mod tests {
             rejected_findings: Vec::new(),
             coverage_gaps: Vec::new(),
             completion_reason: String::new(),
+            evidence: Default::default(),
+            discovery_artifacts: Vec::new(),
         }
     }
 
@@ -902,10 +905,7 @@ mod tests {
 
     #[test]
     fn persist_places_the_assessment_under_the_assessments_directory() {
-        let dir = std::env::temp_dir().join(format!(
-            "nc-assessment-layout-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("nc-assessment-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = persist(&results(), &dir, None).unwrap();
@@ -952,10 +952,7 @@ mod tests {
 
     #[test]
     fn persist_writes_the_full_artefact_set() {
-        let dir = std::env::temp_dir().join(format!(
-            "nc-assessment-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("nc-assessment-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let out = dir.join("reports");
         std::fs::create_dir_all(&out).unwrap();
@@ -1070,7 +1067,11 @@ mod tests {
         let long_asset = format!("http://h/{}", "b".repeat(400));
         let v = finding(&long_title, &long_asset, "evidence");
         let name = evidence_name(&v);
-        assert!(name.len() <= 120, "evidence name is too long: {}", name.len());
+        assert!(
+            name.len() <= 120,
+            "evidence name is too long: {}",
+            name.len()
+        );
         assert!(
             name.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'),
@@ -1129,9 +1130,7 @@ mod tests {
         // Both bodies must be present and intact — no overwriting.
         let bodies: Vec<String> = files
             .iter()
-            .map(|f| {
-                std::fs::read_to_string(evidence_dir.join(f)).unwrap_or_default()
-            })
+            .map(|f| std::fs::read_to_string(evidence_dir.join(f)).unwrap_or_default())
             .collect();
         assert!(
             bodies.iter().any(|b| b.contains("EVIDENCE-ITEM-42")),

@@ -205,8 +205,9 @@ fn fixture() -> ReconResults {
             severity: Severity::Critical,
             confidence: "CONFIRMED".into(),
             prerequisites: vec!["Network reachability to https://example.test:443".into()],
-            impact: "If proven real: rows from the query are returned to an unauthenticated caller."
-                .into(),
+            impact:
+                "If proven real: rows from the query are returned to an unauthenticated caller."
+                    .into(),
         },
         AttackPath {
             name: "Missing security headers on http — existence proof".into(),
@@ -280,6 +281,8 @@ fn fixture() -> ReconResults {
         rejected_findings: vec![],
         coverage_gaps: vec![],
         completion_reason: String::new(),
+        discovery_artifacts: Vec::new(),
+        evidence: Default::default(),
     }
 }
 
@@ -518,9 +521,15 @@ fn the_dashboard_script_runs_against_the_rendered_report() {
 
     // The script initialised: the shared filter state exists and the
     // canonical finding list is the one the page shipped.
-    assert!(snap["state"].is_object(), "the dashboard must expose its filter state");
+    assert!(
+        snap["state"].is_object(),
+        "the dashboard must expose its filter state"
+    );
     let findings = snap["state"]["sev"].as_array().expect("the severity set");
-    assert!(findings.is_empty(), "no severity is selected before any filter");
+    assert!(
+        findings.is_empty(),
+        "no severity is selected before any filter"
+    );
 
     // The findings table carries both findings, and nothing is hidden
     // before a filter is applied.
@@ -542,8 +551,14 @@ fn a_severity_filter_hides_the_rows_that_do_not_match() {
     // The counts follow.
     assert_eq!(snap["count"], "1 of 2 findings shown");
     let status = snap["status"].as_str().expect("status");
-    assert!(status.contains("1"), "the status must report one match: {status}");
-    assert!(status.contains("2"), "the status must report the total: {status}");
+    assert!(
+        status.contains("1"),
+        "the status must report one match: {status}"
+    );
+    assert!(
+        status.contains("2"),
+        "the status must report the total: {status}"
+    );
     assert!(status.contains("severity critical"), "{status}");
 
     // The chip reflects the selection, and the chip counts are recomputed
@@ -567,17 +582,26 @@ fn selecting_a_finding_narrows_every_view_to_it() {
     assert_eq!(row_display(&snap, "f1"), "none");
 
     // The heatmap.
-    assert!(!cell_dim(&snap, "f0"), "the selected finding's cell stays lit");
+    assert!(
+        !cell_dim(&snap, "f0"),
+        "the selected finding's cell stays lit"
+    );
     assert!(cell_dim(&snap, "f1"), "the other finding's cell dims");
 
     // The network topology: the node that carries only the other finding
     // dims; the node that carries the selected one does not.
-    assert!(!node_dim_for(&snap, "f0"), "the selected finding's node stays lit");
+    assert!(
+        !node_dim_for(&snap, "f0"),
+        "the selected finding's node stays lit"
+    );
     assert!(node_dim_for(&snap, "f1"), "the other finding's node dims");
 
     // The attack-path cards: the chain that proves the other finding is
     // taken off the screen.
-    assert!(!card_off_for(&snap, "f0"), "the selected chain stays visible");
+    assert!(
+        !card_off_for(&snap, "f0"),
+        "the selected chain stays visible"
+    );
     assert!(card_off_for(&snap, "f1"), "the other chain is taken off");
 
     // The shared state records the selection.
@@ -593,7 +617,10 @@ fn selecting_the_same_finding_again_clears_the_selection() {
     let snap = dash.snapshot();
     assert_eq!(row_display(&snap, "f0"), "");
     assert_eq!(row_display(&snap, "f1"), "");
-    assert!(snap["state"]["fids"].is_null(), "the selection must be cleared");
+    assert!(
+        snap["state"]["fids"].is_null(),
+        "the selection must be cleared"
+    );
 }
 
 #[test]
@@ -602,9 +629,7 @@ fn the_findings_table_toolbar_writes_into_the_shared_filter_state() {
 
     // The table's own toolbar is not a second filter: it writes into the
     // state every view consults.
-    dash.call(
-        "document.getElementById('findings-sev').value = 'high'; window.filterFindings();",
-    );
+    dash.call("document.getElementById('findings-sev').value = 'high'; window.filterFindings();");
 
     let snap = dash.snapshot();
     assert_eq!(snap["state"]["tableSev"], "high");
@@ -619,7 +644,10 @@ fn collapsing_a_section_marks_its_navigation_link() {
     let mut dash = Dashboard::boot(&fixture());
     let snap = dash.snapshot();
 
-    let id = snap["sections"][0]["id"].as_str().expect("a section id").to_string();
+    let id = snap["sections"][0]["id"]
+        .as_str()
+        .expect("a section id")
+        .to_string();
     assert!(!section_collapsed(&snap, &id));
     assert!(!nav_collapsed(&snap, &id));
 
@@ -630,8 +658,14 @@ fn collapsing_a_section_marks_its_navigation_link() {
 
     dash.call(&format!("window.ncToggleSection('{id}');"));
     let snap = dash.snapshot();
-    assert!(!section_collapsed(&snap, &id), "the section must expand again");
-    assert!(!nav_collapsed(&snap, &id), "its navigation link must follow");
+    assert!(
+        !section_collapsed(&snap, &id),
+        "the section must expand again"
+    );
+    assert!(
+        !nav_collapsed(&snap, &id),
+        "its navigation link must follow"
+    );
 }
 
 #[test]
@@ -658,7 +692,11 @@ fn collapsing_everything_collapses_every_section_and_link() {
     dash.call("window.ncSetAllSections(true);");
     let snap = dash.snapshot();
     for section in snap["sections"].as_array().expect("sections") {
-        assert_eq!(section["collapsed"], false, "section {} must expand", section["id"]);
+        assert_eq!(
+            section["collapsed"], false,
+            "section {} must expand",
+            section["id"]
+        );
     }
 }
 

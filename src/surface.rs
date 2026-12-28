@@ -349,9 +349,7 @@ impl ServiceClass {
     /// which understands the generic nouns as well.
     pub fn mentioned_in(&self, text: &str) -> bool {
         let hay = text.to_ascii_lowercase();
-        self.tokens()
-            .iter()
-            .any(|tok| contains_phrase(&hay, tok))
+        self.tokens().iter().any(|tok| contains_phrase(&hay, tok))
     }
 
     /// Find the class a piece of prose is talking about.
@@ -1705,8 +1703,14 @@ mod tests {
 
     #[test]
     fn classifies_by_service_name() {
-        assert_eq!(classify_port(&port(6379, "redis", None, None)), ServiceClass::Redis);
-        assert_eq!(classify_port(&port(445, "microsoft-ds", None, None)), ServiceClass::Smb);
+        assert_eq!(
+            classify_port(&port(6379, "redis", None, None)),
+            ServiceClass::Redis
+        );
+        assert_eq!(
+            classify_port(&port(445, "microsoft-ds", None, None)),
+            ServiceClass::Smb
+        );
     }
 
     #[test]
@@ -1757,7 +1761,10 @@ mod tests {
                 "finish".into(),
             ],
         );
-        assert_ne!(web, share, "the order must follow the target, not a catalogue");
+        assert_ne!(
+            web, share,
+            "the order must follow the target, not a catalogue"
+        );
     }
 
     #[test]
@@ -1795,10 +1802,7 @@ mod tests {
             .iter()
             .position(|a| !is_surface_action(a) && a != "finish")
             .unwrap();
-        let last_surface = ordered
-            .iter()
-            .rposition(|a| is_surface_action(a))
-            .unwrap();
+        let last_surface = ordered.iter().rposition(|a| is_surface_action(a)).unwrap();
         assert!(
             last_surface < first_general,
             "the routes the scan's own results imply must come first: {ordered:?}"
@@ -1892,18 +1896,12 @@ mod tests {
             detect_edge("x-fastly-request-id: abc"),
             Some(EdgeFlavor::Fastly)
         );
-        assert_eq!(
-            detect_edge("x-azure-ref: abc"),
-            Some(EdgeFlavor::AzureCdn)
-        );
+        assert_eq!(detect_edge("x-azure-ref: abc"), Some(EdgeFlavor::AzureCdn));
     }
 
     #[test]
     fn an_ordinary_response_is_not_an_edge() {
-        assert_eq!(
-            detect_edge("server: nginx\ncontent-type: text/html"),
-            None
-        );
+        assert_eq!(detect_edge("server: nginx\ncontent-type: text/html"), None);
         assert_eq!(detect_edge(""), None);
         assert_eq!(mentions_edge("nginx/1.24.0"), None);
     }
@@ -1922,7 +1920,8 @@ mod tests {
         assert!(cf
             .bypass_directions()
             .iter()
-            .any(|d| d.to_ascii_lowercase().contains("origin") || d.to_ascii_lowercase().contains("dns")));
+            .any(|d| d.to_ascii_lowercase().contains("origin")
+                || d.to_ascii_lowercase().contains("dns")));
     }
 
     #[test]

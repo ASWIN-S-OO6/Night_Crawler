@@ -8,7 +8,11 @@ pub static LAST_TTL: AtomicU32 = AtomicU32::new(0);
 
 pub fn last_ttl() -> Option<u32> {
     let v = LAST_TTL.load(Ordering::Relaxed);
-    if v > 0 { Some(v) } else { None }
+    if v > 0 {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 /// Liveness probe: system ICMP ping first, fallback to TCP connect ping.
@@ -21,7 +25,9 @@ pub async fn check_alive(target: &str, tcp_ports: &[u16]) -> Result<(bool, Optio
     }
     // 2. TCP ping fallback
     for port in tcp_ports {
-        if let Ok(_s) = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((target, *port))).await {
+        if let Ok(_s) =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((target, *port))).await
+        {
             return Ok((true, None, format!("tcp:{}", port)));
         }
     }
@@ -64,6 +70,5 @@ fn extract_ttl(out: &str) -> u32 {
 fn extract_rtt(out: &str) -> Option<f64> {
     // linux: time=23.4 ms   windows: time<1ms / time=1ms
     let re = regex::Regex::new(r"time[=<]\s*([\d.]+)\s*ms").ok()?;
-    re.captures(out)
-        .and_then(|c| c[1].parse::<f64>().ok())
+    re.captures(out).and_then(|c| c[1].parse::<f64>().ok())
 }

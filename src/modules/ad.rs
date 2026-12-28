@@ -61,7 +61,10 @@ pub struct AdCredentials {
 impl AdCredentials {
     /// True when both a bind DN and a password were supplied.
     pub fn is_complete(&self) -> bool {
-        self.bind_dn.as_deref().map(|d| !d.trim().is_empty()).unwrap_or(false)
+        self.bind_dn
+            .as_deref()
+            .map(|d| !d.trim().is_empty())
+            .unwrap_or(false)
             && self
                 .password
                 .as_deref()
@@ -245,8 +248,10 @@ fn paged_cookie(value: &[u8]) -> Option<Vec<u8>> {
 /// `ldap3::SearchEntry::construct` panics on a BER parse error. The
 /// directory is untrusted input, so the construction is contained.
 fn build_entry(entry: ResultEntry) -> Option<SearchEntry> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SearchEntry::construct(entry)))
-        .ok()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        SearchEntry::construct(entry)
+    }))
+    .ok()
 }
 
 /// Perform a paged subtree search and collect the entries.
@@ -270,8 +275,10 @@ async fn paged_search(
         if !sess.admit(&format!("search {}", filter)) {
             break;
         }
-        sess.ldap
-            .with_controls(PagedResults { size: page_size, cookie: cookie.clone() });
+        sess.ldap.with_controls(PagedResults {
+            size: page_size,
+            cookie: cookie.clone(),
+        });
         let sr = sess
             .ldap
             .search(base, scope, filter, attrs.to_vec())
@@ -288,8 +295,10 @@ async fn paged_search(
         let mut truncated = false;
         for e in entries {
             let Some(se) = build_entry(e) else {
-                sess.notes
-                    .push(format!("an entry of '{}' could not be decoded and was skipped", filter));
+                sess.notes.push(format!(
+                    "an entry of '{}' could not be decoded and was skipped",
+                    filter
+                ));
                 continue;
             };
             out.push(se);
@@ -572,7 +581,11 @@ pub async fn ad_enum(
         "subschemaSubentry",
     ];
     if sess.admit("read RootDSE") {
-        match sess.ldap.search("", Scope::Base, "(objectClass=*)", root_attrs).await {
+        match sess
+            .ldap
+            .search("", Scope::Base, "(objectClass=*)", root_attrs)
+            .await
+        {
             Ok(sr) => {
                 for e in sr.0 {
                     let Some(se) = build_entry(e) else {
@@ -763,7 +776,8 @@ pub async fn ad_enum(
             description: text_attr(e, "description"),
         };
         if !user.sam.is_empty() {
-            res.spn_accounts.extend(spns.iter().map(|s| format!("{} :: {}", user.sam, s)));
+            res.spn_accounts
+                .extend(spns.iter().map(|s| format!("{} :: {}", user.sam, s)));
         }
         if user.asrep_roastable && !user.sam.is_empty() {
             res.asrep_roastable.push(user.sam.clone());
@@ -772,11 +786,8 @@ pub async fn ad_enum(
             res.unconstrained_delegation.push(user.sam.clone());
         }
         if !delegate_to.is_empty() && !user.sam.is_empty() {
-            res.constrained_delegation.push(format!(
-                "{} -> {}",
-                user.sam,
-                delegate_to.join(", ")
-            ));
+            res.constrained_delegation
+                .push(format!("{} -> {}", user.sam, delegate_to.join(", ")));
         }
         // A stale password on an account that still works is a takeover
         // candidate. The threshold is the tool's default and is stated in
@@ -898,10 +909,18 @@ pub async fn ad_enum(
         };
         if is_dc {
             if let Some(h) = &c.dns_host_name {
-                if !res.domain_controllers.iter().any(|d| d.eq_ignore_ascii_case(h)) {
+                if !res
+                    .domain_controllers
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(h))
+                {
                     res.domain_controllers.push(h.clone());
                 }
-            } else if !res.domain_controllers.iter().any(|d| d.eq_ignore_ascii_case(&c.name)) {
+            } else if !res
+                .domain_controllers
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&c.name))
+            {
                 res.domain_controllers.push(c.name.clone());
             }
         }
@@ -1077,13 +1096,7 @@ fn read_password_policy(entry: &SearchEntry) -> Option<AdPasswordPolicy> {
     }
     // `pwdMaxAge` is in hours; AD stores `0` for "never expires" and
     // `-1` for "no limit".
-    let max_age_days = max_age.map(|h| {
-        if h == 0 || h == u32::MAX {
-            0
-        } else {
-            h / 24
-        }
-    });
+    let max_age_days = max_age.map(|h| if h == 0 || h == u32::MAX { 0 } else { h / 24 });
     // Complexity is not directly readable as a boolean through LDAP; the
     // measured minimum length is the observable signal, so the policy
     // reports the measured values and leaves the inference to the caller.
@@ -1158,7 +1171,10 @@ fn compute_group_paths(users: &[AdUser], groups: &[AdGroup]) -> Vec<AdGroupPath>
         let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
         for parent_dn in &u.member_of {
             if let Some(name) = dn_to_name.get(parent_dn.as_str()) {
-                queue.push_back(((*name).to_string(), vec![u.sam.clone(), (*name).to_string()]));
+                queue.push_back((
+                    (*name).to_string(),
+                    vec![u.sam.clone(), (*name).to_string()],
+                ));
             }
         }
         let mut seen: HashSet<String> = HashSet::new();
@@ -1416,7 +1432,8 @@ fn collect_acl_paths(
                     confidence: "POSSIBLE".into(),
                     mitre: None,
                     cwe: None,
-                    remediation: "Review the conditional-callback ACEs on this object manually.".into(),
+                    remediation: "Review the conditional-callback ACEs on this object manually."
+                        .into(),
                 });
             }
             continue;
@@ -1720,7 +1737,9 @@ fn delegation_paths(res: &AdResults) -> Vec<AdEscalationPath> {
             confidence: "CONFIRMED".into(),
             mitre: Some("T1558.003".into()),
             cwe: Some("CWE-588".into()),
-            remediation: "Remove the msDS-AllowedToDelegateTo value unless the delegation is required.".into(),
+            remediation:
+                "Remove the msDS-AllowedToDelegateTo value unless the delegation is required."
+                    .into(),
         });
         if u.rbcd_allowed {
             out.push(AdEscalationPath {
@@ -1942,9 +1961,15 @@ mod tests {
     fn paged_cookie_reader_rejects_malformed_input_without_panicking() {
         assert_eq!(paged_cookie(&[]), None);
         assert_eq!(paged_cookie(&[0x31, 0x00]), None);
-        assert_eq!(paged_cookie(&[0x30, 0x06, 0x02, 0x01, 0x02, 0x04, 0x7f]), None);
+        assert_eq!(
+            paged_cookie(&[0x30, 0x06, 0x02, 0x01, 0x02, 0x04, 0x7f]),
+            None
+        );
         // A length that runs past the end of the buffer.
-        assert_eq!(paged_cookie(&[0x30, 0x06, 0x02, 0x01, 0x02, 0x04, 0x40]), None);
+        assert_eq!(
+            paged_cookie(&[0x30, 0x06, 0x02, 0x01, 0x02, 0x04, 0x40]),
+            None
+        );
     }
 
     #[test]
@@ -1956,7 +1981,8 @@ mod tests {
     #[test]
     fn roasting_paths_only_flag_user_accounts() {
         let mut res = AdResults::default();
-        res.spn_accounts.push("alice :: HTTP/alice.corp.local".into());
+        res.spn_accounts
+            .push("alice :: HTTP/alice.corp.local".into());
         res.users.push(AdUser {
             sam: "alice".into(),
             ..Default::default()
@@ -1970,7 +1996,8 @@ mod tests {
     #[test]
     fn roasting_paths_ignore_computer_service_principals() {
         let mut res = AdResults::default();
-        res.spn_accounts.push("WEB01$ :: HTTP/WEB01.corp.local".into());
+        res.spn_accounts
+            .push("WEB01$ :: HTTP/WEB01.corp.local".into());
         assert!(roasting_paths(&res).is_empty());
     }
 
@@ -2045,7 +2072,10 @@ mod tests {
             sacl: None,
         };
         collect_acl_paths(&sd, "corp.local", "domain", &HashMap::new(), &mut paths);
-        assert!(paths.is_empty(), "the Domain Controllers grant must not be reported");
+        assert!(
+            paths.is_empty(),
+            "the Domain Controllers grant must not be reported"
+        );
     }
 
     #[test]

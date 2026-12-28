@@ -135,17 +135,11 @@ pub enum FollowUpAction {
         words: Vec<String>,
     },
     /// HTTP-probe the web roots of discovered hostnames.
-    ProbeWebRoots {
-        hosts: Vec<String>,
-    },
+    ProbeWebRoots { hosts: Vec<String> },
     /// DNS recon + AXFR + dorking on in-scope sibling domains.
-    PivotDomains {
-        domains: Vec<String>,
-    },
+    PivotDomains { domains: Vec<String> },
     /// One extra port pass with a different spec.
-    RescanPorts {
-        spec: String,
-    },
+    RescanPorts { spec: String },
     /// Nothing more to do — write the report.
     Finish,
 }
@@ -420,7 +414,11 @@ mod tests {
         let vulns = vec![test_vuln()];
         let paths = deterministic_attack_paths(&target, &ports, &vulns, &[]);
 
-        assert!(paths.len() >= 2, "expected vuln + service paths, got {}", paths.len());
+        assert!(
+            paths.len() >= 2,
+            "expected vuln + service paths, got {}",
+            paths.len()
+        );
         // The critical vulnerability must produce an existence-proof path.
         let vuln_path = paths
             .iter()
@@ -523,12 +521,8 @@ mod tests {
     fn deterministic_attack_paths_include_web_surface() {
         let target = test_target();
         let ports = vec![test_port(80, "Apache httpd")];
-        let paths = deterministic_attack_paths(
-            &target,
-            &ports,
-            &[],
-            &["http://example.test".to_string()],
-        );
+        let paths =
+            deterministic_attack_paths(&target, &ports, &[], &["http://example.test".to_string()]);
         assert!(
             paths
                 .iter()
@@ -658,7 +652,10 @@ Only include paths that are actually supported by the evidence. If no viable pat
 
     let user = format!(
         "RECON RESULTS SNAPSHOT:\n{}\n\nGenerate attack paths now.",
-        untrusted("recon results snapshot", &serde_json::to_string_pretty(snapshot)?)
+        untrusted(
+            "recon results snapshot",
+            &serde_json::to_string_pretty(snapshot)?
+        )
     );
 
     let json = chat_json(client, task, &user, 0.1, 4000).await?;
@@ -670,23 +667,27 @@ Only include paths that are actually supported by the evidence. If no viable pat
         paths.push(AttackPath {
             name: p.name,
             description: p.description,
-            steps: p.steps.into_iter().map(|s| AttackStep {
-                order: s.order,
-                title: s.title,
-                description: s.description,
-                tool: s.tool,
-                command: s.command,
-                expected_result: s.expected_result,
-                evidence: s.evidence,
-                kind: normalise_step_kind(s.kind.as_deref().unwrap_or("")),
-                severity: match s.severity.as_deref().unwrap_or("Medium") {
-                    "Critical" => Severity::Critical,
-                    "High" => Severity::High,
-                    "Medium" => Severity::Medium,
-                    "Low" => Severity::Low,
-                    _ => Severity::Info,
-                },
-            }).collect(),
+            steps: p
+                .steps
+                .into_iter()
+                .map(|s| AttackStep {
+                    order: s.order,
+                    title: s.title,
+                    description: s.description,
+                    tool: s.tool,
+                    command: s.command,
+                    expected_result: s.expected_result,
+                    evidence: s.evidence,
+                    kind: normalise_step_kind(s.kind.as_deref().unwrap_or("")),
+                    severity: match s.severity.as_deref().unwrap_or("Medium") {
+                        "Critical" => Severity::Critical,
+                        "High" => Severity::High,
+                        "Medium" => Severity::Medium,
+                        "Low" => Severity::Low,
+                        _ => Severity::Info,
+                    },
+                })
+                .collect(),
             severity: match p.severity.as_str() {
                 "Critical" => Severity::Critical,
                 "High" => Severity::High,
@@ -975,7 +976,10 @@ pub fn deterministic_attack_paths(
     // access exposure is much smaller: the service answers, it allows
     // anonymous or unauthenticated access to something, and that access
     // reaches a resource it should not.
-    for port in open_ports.iter().filter(|p| [22u16, 23, 3389, 445, 21].contains(p)) {
+    for port in open_ports
+        .iter()
+        .filter(|p| [22u16, 23, 3389, 445, 21].contains(p))
+    {
         let svc = ports
             .iter()
             .find(|p| p.port == *port)
@@ -1189,7 +1193,10 @@ pub fn deterministic_exploitation_recs(
         });
     }
 
-    for port in open_ports.iter().filter(|p| [22u16, 23, 3389, 445].contains(p)) {
+    for port in open_ports
+        .iter()
+        .filter(|p| [22u16, 23, 3389, 445].contains(p))
+    {
         let svc = ports
             .iter()
             .find(|p| p.port == *port)

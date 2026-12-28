@@ -111,7 +111,8 @@ async fn ssti(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTest>
             continue;
         }
 
-        let Some(base) = super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
+        let Some(base) =
+            super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
         else {
             continue;
         };
@@ -190,8 +191,22 @@ async fn ssti(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTest>
 fn is_plausible_template_param(param: &str) -> bool {
     let p = param.to_ascii_lowercase();
     [
-        "page", "template", "view", "content", "name", "title", "message", "text", "body",
-        "theme", "layout", "preview", "render", "email", "subject", "description",
+        "page",
+        "template",
+        "view",
+        "content",
+        "name",
+        "title",
+        "message",
+        "text",
+        "body",
+        "theme",
+        "layout",
+        "preview",
+        "render",
+        "email",
+        "subject",
+        "description",
     ]
     .iter()
     .any(|m| p.contains(m))
@@ -205,9 +220,32 @@ fn is_plausible_template_param(param: &str) -> bool {
 fn is_url_param(param: &str) -> bool {
     let p = param.to_ascii_lowercase();
     [
-        "url", "uri", "href", "link", "target", "dest", "destination", "redirect", "next",
-        "return", "returnurl", "return_url", "callback", "callbackurl", "webhook", "site",
-        "host", "domain", "proxy", "image", "img", "src", "source", "feed", "rss", "xml",
+        "url",
+        "uri",
+        "href",
+        "link",
+        "target",
+        "dest",
+        "destination",
+        "redirect",
+        "next",
+        "return",
+        "returnurl",
+        "return_url",
+        "callback",
+        "callbackurl",
+        "webhook",
+        "site",
+        "host",
+        "domain",
+        "proxy",
+        "image",
+        "img",
+        "src",
+        "source",
+        "feed",
+        "rss",
+        "xml",
     ]
     .iter()
     .any(|m| p == *m || p.ends_with(m) || p.starts_with(m))
@@ -226,7 +264,8 @@ async fn ssrf(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTest>
         }
 
         // Baseline with a harmless non-URL value.
-        let Some(base) = super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
+        let Some(base) =
+            super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
         else {
             continue;
         };
@@ -255,8 +294,14 @@ async fn ssrf(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<RedTeamTest>
             || r_closed.body.to_ascii_lowercase().contains("127.0.0.1");
         let fetch_error = r_open.status >= 500
             || r_closed.status >= 500
-            || r_open.body.to_ascii_lowercase().contains("connection refused")
-            || r_closed.body.to_ascii_lowercase().contains("connection refused");
+            || r_open
+                .body
+                .to_ascii_lowercase()
+                .contains("connection refused")
+            || r_closed
+                .body
+                .to_ascii_lowercase()
+                .contains("connection refused");
 
         if !(differs && (mentions_loopback || fetch_error)) {
             continue;
@@ -330,7 +375,8 @@ async fn command_injection(ctx: &RedTeamContext, discovered: &Discovered) -> Vec
             continue;
         }
 
-        let Some(base) = super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
+        let Some(base) =
+            super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
         else {
             continue;
         };
@@ -416,9 +462,32 @@ async fn command_injection(ctx: &RedTeamContext, discovered: &Discovered) -> Vec
 fn is_plausible_command_param(param: &str) -> bool {
     let p = param.to_ascii_lowercase();
     [
-        "file", "filename", "path", "dir", "directory", "host", "hostname", "ip", "cmd",
-        "command", "exec", "ping", "nslookup", "diagnostic", "diag", "tool", "utility", "log",
-        "template", "include", "page", "view", "target", "repo", "branch", "domain",
+        "file",
+        "filename",
+        "path",
+        "dir",
+        "directory",
+        "host",
+        "hostname",
+        "ip",
+        "cmd",
+        "command",
+        "exec",
+        "ping",
+        "nslookup",
+        "diagnostic",
+        "diag",
+        "tool",
+        "utility",
+        "log",
+        "template",
+        "include",
+        "page",
+        "view",
+        "target",
+        "repo",
+        "branch",
+        "domain",
     ]
     .iter()
     .any(|m| p.contains(m))
@@ -446,7 +515,10 @@ fn has_numeric_key(lower: &str, key: &str) -> bool {
     let mut from = 0usize;
     while let Some(i) = lower[from..].find(key) {
         let at = from + i + key.len();
-        let digits = lower[at..].chars().take_while(|c| c.is_ascii_digit()).count();
+        let digits = lower[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
         if digits > 0 {
             return true;
         }
@@ -497,7 +569,8 @@ async fn crlf_injection(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<Re
         if !ctx.budget_left() {
             break;
         }
-        let Some(base) = super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
+        let Some(base) =
+            super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
         else {
             continue;
         };
@@ -526,7 +599,11 @@ async fn crlf_injection(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<Re
             .body
             .lines()
             .next()
-            .map(|l| l.trim_start().to_ascii_lowercase().starts_with("x-nc-injected:"))
+            .map(|l| {
+                l.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("x-nc-injected:")
+            })
             .unwrap_or(false);
         if !header_proof && !body_proof {
             continue;
@@ -567,8 +644,18 @@ async fn crlf_injection(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<Re
 fn is_header_param(param: &str) -> bool {
     let p = param.to_ascii_lowercase();
     [
-        "redirect", "location", "host", "referer", "referrer", "origin", "forwarded", "user-agent",
-        "content-type", "set-cookie", "x-forwarded", "header",
+        "redirect",
+        "location",
+        "host",
+        "referer",
+        "referrer",
+        "origin",
+        "forwarded",
+        "user-agent",
+        "content-type",
+        "set-cookie",
+        "x-forwarded",
+        "header",
     ]
     .iter()
     .any(|m| p.contains(m))
@@ -590,8 +677,20 @@ async fn open_redirect(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<Red
         .filter(|t| {
             let p = t.param.to_ascii_lowercase();
             [
-                "redirect", "next", "return", "returnurl", "return_url", "goto", "dest",
-                "destination", "url", "continue", "forward", "target", "continue_url", "checkout_url",
+                "redirect",
+                "next",
+                "return",
+                "returnurl",
+                "return_url",
+                "goto",
+                "dest",
+                "destination",
+                "url",
+                "continue",
+                "forward",
+                "target",
+                "continue_url",
+                "checkout_url",
             ]
             .iter()
             .any(|m| p == *m || p.ends_with(m) || p.starts_with(m))
@@ -604,7 +703,8 @@ async fn open_redirect(ctx: &RedTeamContext, discovered: &Discovered) -> Vec<Red
             break;
         }
 
-        let Some(base) = super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
+        let Some(base) =
+            super::sqli::request(ctx, &set_param(&target.url, &target.param, "1")).await
         else {
             continue;
         };
@@ -670,7 +770,10 @@ mod tests {
         assert!((100..=999).contains(&m));
         let marker = template_markers()[0].payload.replace("%M%", &m.to_string());
         assert_eq!(marker, format!("{{{{7*{}}}}}", m));
-        assert_eq!((7 * m).to_string().len(), 3 + (if 7 * m >= 1000 { 1 } else { 0 }));
+        assert_eq!(
+            (7 * m).to_string().len(),
+            3 + (if 7 * m >= 1000 { 1 } else { 0 })
+        );
     }
 
     #[test]
@@ -682,7 +785,9 @@ mod tests {
 
     #[test]
     fn command_output_fingerprint_detected() {
-        assert!(has_command_output("uid=1000(web) gid=1000(web) groups=1000(web)"));
+        assert!(has_command_output(
+            "uid=1000(web) gid=1000(web) groups=1000(web)"
+        ));
         assert!(!has_command_output("<html>hello</html>"));
     }
 
@@ -696,7 +801,9 @@ mod tests {
 
     #[test]
     fn numeric_uid_and_gid_pair_is_command_output() {
-        assert!(has_command_output("uid=33(www-data) gid=33(www-data) groups=33(www-data)"));
+        assert!(has_command_output(
+            "uid=33(www-data) gid=33(www-data) groups=33(www-data)"
+        ));
         assert!(has_command_output("uid=0 gid=0"));
     }
 

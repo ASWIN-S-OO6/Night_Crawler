@@ -4,7 +4,11 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Write the full report set: report.md, findings.json, link_analysis.mmd, link_analysis.json
-pub fn write_reports(results: &ReconResults, out_root: &Path, shared: Option<&crate::state::SharedState>) -> Result<PathBuf> {
+pub fn write_reports(
+    results: &ReconResults,
+    out_root: &Path,
+    shared: Option<&crate::state::SharedState>,
+) -> Result<PathBuf> {
     let dir = out_root.join(format!(
         "nightcrawler_{}_{}",
         crate::util::safe_dir_name(&results.target.input),
@@ -74,10 +78,7 @@ pub fn write_reports(results: &ReconResults, out_root: &Path, shared: Option<&cr
     match crate::assessment::persist(results, out_root, Some(&dir)) {
         Ok(adir) => {
             if let Some(shared) = shared {
-                shared.log(format!(
-                    "Assessment state persisted to {}",
-                    adir.display()
-                ));
+                shared.log(format!("Assessment state persisted to {}", adir.display()));
             }
         }
         Err(e) => {
@@ -99,8 +100,8 @@ pub fn write_reports(results: &ReconResults, out_root: &Path, shared: Option<&cr
 /// the output directory where it was impossible to tell which engagement
 /// it belonged to.
 pub fn write_findings_csv(results: &ReconResults, path: &Path) -> Result<()> {
-    let mut wtr = csv::Writer::from_path(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut wtr =
+        csv::Writer::from_path(path).with_context(|| format!("creating {}", path.display()))?;
     wtr.write_record(&[
         "severity",
         "category",
@@ -302,7 +303,9 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
     if results.ports.is_empty() {
         m.push_str("_No open TCP ports detected._\n\n");
     } else {
-        m.push_str("| Port | Proto | Service | Product | Version | Banner |\n|---|---|---|---|---|---|\n");
+        m.push_str(
+            "| Port | Proto | Service | Product | Version | Banner |\n|---|---|---|---|---|---|\n",
+        );
         for p in &results.ports {
             m.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} |\n",
@@ -409,10 +412,7 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
     }
 
     // Subdomains
-    m.push_str(&format!(
-        "## Subdomains ({})\n\n",
-        results.subdomains.len()
-    ));
+    m.push_str(&format!("## Subdomains ({})\n\n", results.subdomains.len()));
     if results.subdomains.is_empty() {
         m.push_str("_No subdomains discovered._\n\n");
     } else {
@@ -516,13 +516,34 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
             "- Community string: `{}` ({})\n",
             snmp.community, snmp.version
         ));
-        m.push_str(&format!("- sysDescr: {}\n", snmp.sysdescr.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- sysName: {}\n", snmp.sysname.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- sysLocation: {}\n", snmp.syslocation.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- sysContact: {}\n", snmp.syscontact.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- sysObjectID: {}\n", snmp.sysobjectid.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- Uptime: {}\n", snmp.uptime.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- Vendor guess: {}\n", snmp.vendor_guess.clone().unwrap_or("-".into())));
+        m.push_str(&format!(
+            "- sysDescr: {}\n",
+            snmp.sysdescr.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- sysName: {}\n",
+            snmp.sysname.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- sysLocation: {}\n",
+            snmp.syslocation.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- sysContact: {}\n",
+            snmp.syscontact.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- sysObjectID: {}\n",
+            snmp.sysobjectid.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- Uptime: {}\n",
+            snmp.uptime.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- Vendor guess: {}\n",
+            snmp.vendor_guess.clone().unwrap_or("-".into())
+        ));
         m.push_str(&format!(
             "\nMIB-2 walk collected **{}** varbinds (full data in findings.json). Sample:\n\n",
             snmp.varbind_count
@@ -540,7 +561,11 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
         m.push_str(&format!("- Server: `{}`\n", ldap.server));
         m.push_str(&format!(
             "- Anonymous bind: {}\n",
-            if ldap.anonymous_bind { "ALLOWED" } else { "denied" }
+            if ldap.anonymous_bind {
+                "ALLOWED"
+            } else {
+                "denied"
+            }
         ));
         if !ldap.root_dse.is_empty() {
             m.push_str("\n**RootDSE:**\n\n| Attribute | Value |\n|---|---|\n");
@@ -625,11 +650,26 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
     if let Some(w) = &results.whois {
         m.push_str("## WHOIS\n\n");
         m.push_str(&format!("- Server: {}\n", w.server));
-        m.push_str(&format!("- Registrar: {}\n", w.registrar.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- Created: {}\n", w.created.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- Expires: {}\n", w.expires.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- Organization: {}\n", w.org.clone().unwrap_or("-".into())));
-        m.push_str(&format!("- Abuse contact: {}\n\n", w.abuse_email.clone().unwrap_or("-".into())));
+        m.push_str(&format!(
+            "- Registrar: {}\n",
+            w.registrar.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- Created: {}\n",
+            w.created.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- Expires: {}\n",
+            w.expires.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- Organization: {}\n",
+            w.org.clone().unwrap_or("-".into())
+        ));
+        m.push_str(&format!(
+            "- Abuse contact: {}\n\n",
+            w.abuse_email.clone().unwrap_or("-".into())
+        ));
         m.push_str("<details><summary>Raw WHOIS</summary>\n\n```\n");
         let raw: String = w.raw.chars().take(6000).collect();
         m.push_str(&raw);
@@ -741,7 +781,9 @@ pub fn build_markdown(results: &ReconResults, mermaid: &str) -> String {
     m.push_str("```\n\n");
 
     m.push_str("## Appendix\n\n- Full raw data: `findings.json`\n- Mermaid graph: `link_analysis.mmd`\n- Graph JSON: `link_analysis.json`\n\n");
-    m.push_str("_Generated by Night Crawler. Use only against systems you are authorized to test._\n");
+    m.push_str(
+        "_Generated by Night Crawler. Use only against systems you are authorized to test._\n",
+    );
     m
 }
 
@@ -750,10 +792,26 @@ fn fallback_summary(results: &ReconResults) -> String {
     s.push_str("_AI analysis disabled or unavailable — rule-based intelligence summary._\n\n");
 
     let open: Vec<_> = results.ports.iter().filter(|p| p.open).collect();
-    let crit = results.vulns.iter().filter(|v| v.severity == Severity::Critical).count();
-    let high = results.vulns.iter().filter(|v| v.severity == Severity::High).count();
-    let med = results.vulns.iter().filter(|v| v.severity == Severity::Medium).count();
-    let low = results.vulns.iter().filter(|v| v.severity == Severity::Low).count();
+    let crit = results
+        .vulns
+        .iter()
+        .filter(|v| v.severity == Severity::Critical)
+        .count();
+    let high = results
+        .vulns
+        .iter()
+        .filter(|v| v.severity == Severity::High)
+        .count();
+    let med = results
+        .vulns
+        .iter()
+        .filter(|v| v.severity == Severity::Medium)
+        .count();
+    let low = results
+        .vulns
+        .iter()
+        .filter(|v| v.severity == Severity::Low)
+        .count();
 
     // risk score mirrors the HTML dashboard gauge
     let score: u32 = results
@@ -787,10 +845,7 @@ fn fallback_summary(results: &ReconResults) -> String {
     s.push_str(&format!("| **Risk Score** | {}/100 |\n", score));
     s.push_str(&format!("| **Critical / High** | {} / {} |\n", crit, high));
     s.push_str(&format!("| **Medium / Low** | {} / {} |\n", med, low));
-    s.push_str(&format!(
-        "| **Exposed Services** | {} |\n",
-        open.len()
-    ));
+    s.push_str(&format!("| **Exposed Services** | {} |\n", open.len()));
     s.push_str(&format!(
         "| **Attack Paths** | {} |\n",
         results.attack_paths.len()
@@ -809,7 +864,11 @@ fn fallback_summary(results: &ReconResults) -> String {
     s.push_str(&format!(
         "- Target `{}` is {} ({} open TCP port{}).\n",
         results.target.input,
-        if results.target.alive { "up" } else { "not responding" },
+        if results.target.alive {
+            "up"
+        } else {
+            "not responding"
+        },
         open.len(),
         if open.len() == 1 { "" } else { "s" }
     ));
@@ -880,10 +939,14 @@ fn fallback_summary(results: &ReconResults) -> String {
         .map(|d| d.axfr_success)
         .unwrap_or(false)
     {
-        actions.push("**CRITICAL** — Restrict zone transfers to trusted secondary resolvers".to_string());
+        actions.push(
+            "**CRITICAL** — Restrict zone transfers to trusted secondary resolvers".to_string(),
+        );
     }
     if actions.is_empty() {
-        actions.push("Continue monitoring and re-run reconnaissance after remediation cycles".to_string());
+        actions.push(
+            "Continue monitoring and re-run reconnaissance after remediation cycles".to_string(),
+        );
     }
     for (i, a) in actions.iter().enumerate() {
         s.push_str(&format!("{}. {}\n", i + 1, a));

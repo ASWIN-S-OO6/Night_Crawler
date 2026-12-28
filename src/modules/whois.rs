@@ -109,10 +109,37 @@ async fn legacy_whois_domain(domain: &str) -> Result<WhoisResults> {
     }
 
     let registrar = extract_field(&raw, &["registrar", "sponsoring registrar"]);
-    let created = extract_field(&raw, &["creation date", "created", "created-on", "registered on", "registration time"]);
-    let expires = extract_field(&raw, &["registry expiry date", "expiration date", "expires", "expiry date"]);
-    let org = extract_field(&raw, &["registrant organization", "org", "organization", "org-name"]);
-    let abuse_email = extract_field(&raw, &["registrar abuse contact email", "abuse-mailbox", "abuse email"]);
+    let created = extract_field(
+        &raw,
+        &[
+            "creation date",
+            "created",
+            "created-on",
+            "registered on",
+            "registration time",
+        ],
+    );
+    let expires = extract_field(
+        &raw,
+        &[
+            "registry expiry date",
+            "expiration date",
+            "expires",
+            "expiry date",
+        ],
+    );
+    let org = extract_field(
+        &raw,
+        &["registrant organization", "org", "organization", "org-name"],
+    );
+    let abuse_email = extract_field(
+        &raw,
+        &[
+            "registrar abuse contact email",
+            "abuse-mailbox",
+            "abuse email",
+        ],
+    );
     let registrant_name = extract_field(&raw, &["registrant name", "registrant"]);
     let registrant_email = extract_field(&raw, &["registrant email", "registrant email address"]);
 
@@ -333,7 +360,12 @@ async fn rdap_domain(client: &reqwest::Client, domain: &str) -> Result<WhoisResu
     // Extract registrar from entities with role "registrar"
     if let Some(entities) = &rdap.entities {
         for entity in entities {
-            if entity.roles.as_ref().map(|r| r.contains(&"registrar".to_string())).unwrap_or(false) {
+            if entity
+                .roles
+                .as_ref()
+                .map(|r| r.contains(&"registrar".to_string()))
+                .unwrap_or(false)
+            {
                 if let Some(vcard) = &entity.vcardArray {
                     if vcard.len() > 1 {
                         if let Some(arr) = vcard[1].as_array() {
@@ -341,7 +373,8 @@ async fn rdap_domain(client: &reqwest::Client, domain: &str) -> Result<WhoisResu
                                 if let Some(field) = item.as_array() {
                                     if field.len() >= 4 {
                                         if field[0].as_str() == Some("fn") {
-                                            registrar = Some(field[3].as_str().unwrap_or("").to_string());
+                                            registrar =
+                                                Some(field[3].as_str().unwrap_or("").to_string());
                                         }
                                     }
                                 }
@@ -375,15 +408,22 @@ async fn rdap_domain(client: &reqwest::Client, domain: &str) -> Result<WhoisResu
 
     // Extract DNSSEC status
     if let Some(dns) = &rdap.secureDNS {
-        dnssec = Some(format!("zone_signed: {}, delegation_signed: {}", 
-            dns.zoneSigned.unwrap_or(false), 
-            dns.delegationSigned.unwrap_or(false)));
+        dnssec = Some(format!(
+            "zone_signed: {}, delegation_signed: {}",
+            dns.zoneSigned.unwrap_or(false),
+            dns.delegationSigned.unwrap_or(false)
+        ));
     }
 
     // Extract registrant info from entities with role "registrant"
     if let Some(entities) = &rdap.entities {
         for entity in entities {
-            if entity.roles.as_ref().map(|r| r.contains(&"registrant".to_string())).unwrap_or(false) {
+            if entity
+                .roles
+                .as_ref()
+                .map(|r| r.contains(&"registrant".to_string()))
+                .unwrap_or(false)
+            {
                 if let Some(vcard) = &entity.vcardArray {
                     if vcard.len() > 1 {
                         if let Some(arr) = vcard[1].as_array() {
@@ -391,9 +431,21 @@ async fn rdap_domain(client: &reqwest::Client, domain: &str) -> Result<WhoisResu
                                 if let Some(field) = item.as_array() {
                                     if field.len() >= 4 {
                                         match field[0].as_str() {
-                                            Some("fn") => registrant_name = Some(field[3].as_str().unwrap_or("").to_string()),
-                                            Some("email") => registrant_email = Some(field[3].as_str().unwrap_or("").to_string()),
-                                            Some("org") => org = Some(field[3].as_str().unwrap_or("").to_string()),
+                                            Some("fn") => {
+                                                registrant_name = Some(
+                                                    field[3].as_str().unwrap_or("").to_string(),
+                                                )
+                                            }
+                                            Some("email") => {
+                                                registrant_email = Some(
+                                                    field[3].as_str().unwrap_or("").to_string(),
+                                                )
+                                            }
+                                            Some("org") => {
+                                                org = Some(
+                                                    field[3].as_str().unwrap_or("").to_string(),
+                                                )
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -448,8 +500,17 @@ async fn rdap_ip(client: &reqwest::Client, ip: &str) -> Result<WhoisResults> {
 
     if let Some(entities) = &rdap.entities {
         for entity in entities {
-            if entity.roles.as_ref().map(|r| r.contains(&"registrant".to_string())).unwrap_or(false)
-                || entity.roles.as_ref().map(|r| r.contains(&"abuse".to_string())).unwrap_or(false) {
+            if entity
+                .roles
+                .as_ref()
+                .map(|r| r.contains(&"registrant".to_string()))
+                .unwrap_or(false)
+                || entity
+                    .roles
+                    .as_ref()
+                    .map(|r| r.contains(&"abuse".to_string()))
+                    .unwrap_or(false)
+            {
                 if let Some(vcard) = &entity.vcardArray {
                     if vcard.len() > 1 {
                         if let Some(arr) = vcard[1].as_array() {
@@ -457,8 +518,16 @@ async fn rdap_ip(client: &reqwest::Client, ip: &str) -> Result<WhoisResults> {
                                 if let Some(field) = item.as_array() {
                                     if field.len() >= 4 {
                                         match field[0].as_str() {
-                                            Some("fn") => org = Some(field[3].as_str().unwrap_or("").to_string()),
-                                            Some("email") => abuse_email = Some(field[3].as_str().unwrap_or("").to_string()),
+                                            Some("fn") => {
+                                                org = Some(
+                                                    field[3].as_str().unwrap_or("").to_string(),
+                                                )
+                                            }
+                                            Some("email") => {
+                                                abuse_email = Some(
+                                                    field[3].as_str().unwrap_or("").to_string(),
+                                                )
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -481,14 +550,20 @@ async fn rdap_ip(client: &reqwest::Client, ip: &str) -> Result<WhoisResults> {
         }
         if let Some(entities) = &network.entities {
             for entity in entities {
-                if entity.roles.as_ref().map(|r| r.contains(&"abuse".to_string())).unwrap_or(false) {
+                if entity
+                    .roles
+                    .as_ref()
+                    .map(|r| r.contains(&"abuse".to_string()))
+                    .unwrap_or(false)
+                {
                     if let Some(vcard) = &entity.vcardArray {
                         if vcard.len() > 1 {
                             if let Some(arr) = vcard[1].as_array() {
                                 for item in arr {
                                     if let Some(field) = item.as_array() {
                                         if field.len() >= 4 && field[0].as_str() == Some("email") {
-                                            abuse_email = Some(field[3].as_str().unwrap_or("").to_string());
+                                            abuse_email =
+                                                Some(field[3].as_str().unwrap_or("").to_string());
                                         }
                                     }
                                 }

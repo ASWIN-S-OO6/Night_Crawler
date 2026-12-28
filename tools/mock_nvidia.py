@@ -414,6 +414,22 @@ def parse_state(prompt):
     match = _COMPLETED_RE.search(prompt)
     if match:
         completed = set(_COMPLETED_ITEM_RE.findall(match.group("body")))
+    
+    # Fallback: also search for completed actions anywhere in the prompt
+    # using a simpler pattern, in case the main regex fails.
+    if not completed:
+        # Look for lines like "  - action_name" anywhere after "COMPLETED ACTIONS"
+        idx = prompt.find("COMPLETED ACTIONS")
+        if idx >= 0:
+            after = prompt[idx:]
+            # Find all "  - name" lines
+            for line in after.split('\n'):
+                line = line.strip()
+                if line.startswith('- '):
+                    name = line[2:].strip()
+                    if name and not name.startswith('(') and ':' not in name.split()[0]:
+                        completed.add(name.split()[0])
+    
     return available, completed
 
 
@@ -489,6 +505,13 @@ def next_action(prompt=""):
 
     available, completed = parse_state(prompt)
 
+    # For the repeat scenario test: if MOCK_REPEAT_ACTION is set, always
+    # return that action to simulate a model that ignores the completed list.
+    # This ensures the engine's repeat rejection is exercised.
+    repeat = os.environ.get("MOCK_REPEAT_ACTION", "").strip()
+    if repeat:
+        return repeat, "Re-proposing the action that was already executed (MOCK_REPEAT_ACTION)."
+
     # A model that keeps proposing completed work must be told so, not
     # obeyed. This is the doctrine §7 repro.
     #
@@ -498,7 +521,6 @@ def next_action(prompt=""):
     # The engine's own availability list excludes completed actions, so a
     # mock that only repeated *available* actions would never exercise the
     # veto at all.
-    repeat = os.environ.get("MOCK_REPEAT_ACTION", "").strip()
     if repeat and (repeat in available or repeat in completed):
         return repeat, "Re-proposing the action that was already executed."
 
@@ -762,7 +784,9 @@ class Handler(BaseHTTPRequestHandler):
             # `action_type`. The planning and report prompts use the same
             # endpoint, and consuming a rotation slot for those would
             # silently skip the red-team suite.
-            is_planner = '"intents"' in prompt and '"goal_met"' in prompt
+            # The planner prompt contains the engine-owned sections that are
+            # code-owned and never appear in other agent types.
+            is_planner = ("COMPLETED ACTIONS" in prompt or "GAPS:" in prompt) and "Plan the next route" in prompt
             is_ooda_decision = '"action_type"' in prompt
             is_repair = "not valid JSON" in prompt
 
