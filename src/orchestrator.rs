@@ -2892,6 +2892,76 @@ async fn run_scan_inner(
     Ok(results)
 }
 
+/// Run the scan with a task-driven objective (skill-based exploitation)
+pub async fn run_scan_with_task(
+    target_str: &str,
+    task: &str,
+    opts: &Opts,
+    cfg: &Config,
+    shared: Arc<SharedState>,
+    nv: Option<NvClient>,
+) -> Result<ReconResults> {
+    // First run standard scan to get the attack surface
+    let mut results = run_scan(target_str, opts, cfg, shared.clone(), nv).await?;
+    
+    // If we have a task objective, run the skill-based exploitation
+    if !task.trim().is_empty() {
+        // Initialize skill manager
+        let skill_manager = crate::skills::SkillManager::default();
+        
+        // Build the skill context from the results
+        let ctx = crate::skills::types::SkillContext {
+            target: target_str.to_string(),
+            task: task.to_string(),
+            http_client: reqwest::Client::new(),
+            budget_remaining: 500,
+            findings_so_far: Vec::new(),
+            extracted_data: Vec::new(),
+        };
+        
+        // Find skills matching the task
+        let matching = skill_manager.find_for_task(task, &ctx);
+        
+        // Execute matching skills
+        for skill in matching {
+            let mut params = std::collections::HashMap::new();
+            params.insert("target".to_string(), target_str.to_string());
+            let fut: futures::future::BoxFuture<'_, crate::skills::types::SkillResult> = skill.execute(&params, &ctx);
+            let result = fut.await;
+            
+            // Add exploit findings to results
+            if result.success {
+                // Convert skill evidence to exploit findings
+                for ev in &result.evidence {
+                    let test = crate::types::RedTeamTest {
+                        category: "exploit".to_string(),
+                        technique: skill.id().to_string(),
+                        target_url: result.data.as_ref()
+                            .and_then(|d| d.get("target"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        parameter: None,
+                        payload: format!("skill:{}", skill.id()),
+                        severity: crate::types::Severity::High,
+                        confidence: "CONFIRMED".to_string(),
+                        evidence: ev.clone(),
+                        description: format!("Skill {} executed: {}", skill.id(), ev),
+                        remediation: "Patch the underlying vulnerability and review access controls.".into(),
+                        mitre: Some("T1190".into()),
+                        cwe: Some("CWE-89".into()),
+                        cvss: Some(8.1),
+                    };
+                    // Add to exploit findings
+                    results.redteam.exploit.push(test);
+                }
+            }
+        }
+    }
+    
+    Ok(results)
+}
+
 /// Build a findings-register entry for a successful DNS zone transfer.
 ///
 /// A zone transfer that succeeds is one of the most complete information

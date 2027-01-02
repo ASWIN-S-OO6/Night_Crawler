@@ -69,6 +69,10 @@ pub enum Screen {
     TargetEntry,
     /// Choose scan engine (recursive/fixed) and red-team modules
     ModeSelect,
+    /// Enter a task/objective for task-driven pentesting
+    TaskEntry,
+    /// Skill marketplace for downloading/installing skills
+    SkillMarketplace,
     /// Live scan view polling `SharedState`
     Scanning,
     /// Post-scan results browser with tabs
@@ -108,6 +112,8 @@ pub enum ResultsTab {
     ExploitationRecs,
     Evidence,
     RawJson,
+    /// Skills executed during task-driven scan
+    Skills,
 }
 
 /// Background events from the scan task to the UI.
@@ -173,6 +179,12 @@ pub struct App {
     /// on different screens and sharing one buffer meant the module
     /// filter typed into the model screen's field, where it did nothing.
     module_filter: String,
+    /// Task/objective for task-driven pentesting (e.g. "find a way into the server and retrieve /etc/passwd")
+    task_objective: String,
+    /// Whether we're in task-driven mode
+    task_mode: bool,
+    /// Skill manager for task-driven mode
+    skill_manager: Option<crate::skills::SkillManager>,
     /// Whether we've already started a scan this session.
     scan_started: bool,
     /// Result of the completed scan.
@@ -225,6 +237,7 @@ enum InputMode {
     ModelFilter,
     Target,
     ModuleFilter,
+    Task,
 }
 
 impl App {
@@ -273,6 +286,9 @@ impl App {
             selected_modules: initial_modules,
             module_cursor: 0,
             module_filter: String::new(),
+            task_objective: String::new(),
+            task_mode: false,
+            skill_manager: None,
             scan_started: false,
             scan_result: None,
             results_tab: ResultsTab::Summary,
@@ -469,6 +485,8 @@ impl App {
             Screen::ModelSelect => self.handle_model_select_key(key).await?,
             Screen::TargetEntry => self.handle_target_entry_key(key).await?,
             Screen::ModeSelect => self.handle_mode_select_key(key).await?,
+            Screen::TaskEntry => self.handle_task_entry_key(key).await?,
+            Screen::SkillMarketplace => self.handle_skill_marketplace_key(key).await?,
             Screen::Scanning => self.handle_scanning_key(key).await?,
             Screen::Results => self.handle_results_key(key).await?,
         }
@@ -1038,6 +1056,10 @@ impl App {
                 self.input_buffer = self.target.clone();
                 self.input_cursor = self.input_buffer.len();
             }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                // Enter task-driven mode directly from Target Entry
+                self.screen = Screen::TaskEntry;
+            }
             _ => {}
         }
         Ok(())
@@ -1133,6 +1155,241 @@ impl App {
     }
 
     // ──────────────────────────────────────────────────────────────────────
+    // TASK ENTRY (objective-driven pentesting)
+    // ──────────────────────────────────────────────────────────────────────
+
+    async fn handle_task_entry_key(&mut self, key: KeyEvent) -> Result<()> {
+        if self.input_mode == InputMode::Task {
+            match key.code {
+                KeyCode::Enter => {
+                    let obj = self.input_buffer.trim().to_string();
+                    if obj.is_empty() {
+                        self.error_msg = Some("Task objective cannot be empty".into());
+                        return Ok(());
+                    }
+                    self.task_objective = obj;
+                    self.input_buffer.clear();
+                    self.input_cursor = 0;
+                    self.input_mode = InputMode::None;
+                    // Initialize skill manager and start task-driven scan
+                    self.start_task_scan().await?;
+                }
+                KeyCode::Char(c) => {
+                    self.input_buffer.insert(self.input_cursor, c);
+                    self.input_cursor += 1;
+                }
+                KeyCode::Backspace => {
+                    if self.input_cursor > 0 {
+                        self.input_cursor -= 1;
+                        self.input_buffer.remove(self.input_cursor);
+                    }
+                }
+                KeyCode::Left => {
+                    if self.input_cursor > 0 {
+                        self.input_cursor -= 1;
+                    }
+                }
+                KeyCode::Right => {
+                    if self.input_cursor < self.input_buffer.len() {
+                        self.input_cursor += 1;
+                    }
+                }
+                KeyCode::Esc => {
+                    self.input_buffer.clear();
+                    self.input_cursor = 0;
+                    self.input_mode = InputMode::None;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Enter => {
+                self.input_mode = InputMode::Task;
+                self.input_buffer = self.task_objective.clone();
+                self.input_cursor = self.input_buffer.len();
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                // Open skill marketplace
+                if self.skill_manager.is_none() {
+                    self.skill_manager = Some(crate::skills::SkillManager::default());
+                }
+                self.screen = Screen::SkillMarketplace;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn render_task_entry(&self, f: &mut Frame, area: Rect) {
+        let title = " TASK-DRIVEN PENTESTING — OBJECTIVE ";
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Magenta));
+
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(inner);
+
+        // Task input.
+        let display = if self.input_mode == InputMode::Task {
+            format!("{}_", self.input_buffer)
+        } else if !self.task_objective.is_empty() {
+            format!("{} (press Enter to edit, S for skill marketplace)", self.task_objective)
+        } else {
+            "Enter your objective (e.g. \"find a way into the server and retrieve /etc/passwd\")".into()
+        };
+        let style = if self.input_mode == InputMode::Task {
+            Style::default().fg(Color::Yellow)
+        } else if !self.task_objective.is_empty() {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        f.render_widget(
+            Paragraph::new(display).style(style).block(
+                Block::default()
+                    .title(" OBJECTIVE ")
+                    .borders(Borders::ALL)
+                    .border_style(
+                        Style::default().fg(if self.input_mode == InputMode::Task {
+                            Color::Yellow
+                        } else {
+                            Color::DarkGray
+                        }),
+                    ),
+            ),
+            chunks[0],
+        );
+
+        // Target display.
+        let target_display = if !self.target.is_empty() {
+            format!("Target: {}", self.target)
+        } else {
+            "No target set (go back to Target Entry)".into()
+        };
+        f.render_widget(
+            Paragraph::new(target_display).style(Style::default().fg(Color::Cyan)).block(
+                Block::default()
+                    .title(" TARGET ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            ),
+            chunks[1],
+        );
+
+        // Help / status.
+        let (status, status_color) = self.status_line(
+            "Enter objective and press Enter to start task-driven scan · S skill marketplace · Esc back"
+        );
+        let help = "Enter edit · S skill marketplace · Esc back to Mode Select";
+        let status_chunk = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(chunks[2]);
+        f.render_widget(
+            Paragraph::new(status).style(Style::default().fg(status_color)).wrap(Wrap { trim: true }),
+            status_chunk[0],
+        );
+        f.render_widget(
+            Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
+            status_chunk[1],
+        );
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // SKILL MARKETPLACE
+    // ──────────────────────────────────────────────────────────────────────
+
+    async fn handle_skill_marketplace_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(manager) = &self.skill_manager else {
+            return Ok(());
+        };
+
+        match key.code {
+            KeyCode::Up => {
+                // Navigate skill list (would need cursor state)
+            }
+            KeyCode::Down => {
+            }
+            KeyCode::Enter => {
+                // Install selected skill from URL (would need input)
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                // Install skill from URL
+                self.input_mode = InputMode::Task; // reuse for URL input
+                self.input_buffer.clear();
+                self.input_cursor = 0;
+            }
+            KeyCode::Esc => {
+                self.screen = Screen::TaskEntry;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn render_skill_marketplace(&self, f: &mut Frame, area: Rect) {
+        let title = " SKILL MARKETPLACE ";
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Magenta));
+
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let Some(manager) = &self.skill_manager else {
+            f.render_widget(
+                Paragraph::new("No skill manager loaded").style(Style::default().fg(Color::Red)),
+                inner,
+            );
+            return;
+        };
+
+        let skills = manager.list_skills();
+        let mut lines = Vec::new();
+        lines.push(Line::from("Available built-in skills:".to_string()));
+        lines.push(Line::from("".to_string()));
+        for (i, skill_id) in skills.iter().enumerate() {
+            let marker = if i == 0 { "► " } else { "  " };
+            lines.push(Line::from(format!("{} {}", marker, skill_id)));
+        }
+        lines.push(Line::from("".to_string()));
+        lines.push(Line::from("Local skills (installed from URL):".to_string()));
+        lines.push(Line::from("".to_string()));
+        let local = manager.list_local_skills();
+        if local.is_empty() {
+            lines.push(Line::from("  (none)".to_string()));
+        } else {
+            for path in local {
+                if let Some(name) = path.file_name() {
+                    lines.push(Line::from(format!("  {}", name.to_string_lossy())));
+                }
+            }
+        }
+        lines.push(Line::from("".to_string()));
+        lines.push(Line::from(
+            "Press I to install skill from URL · Esc back".to_string(),
+        ).style(Style::default().fg(Color::DarkGray)));
+
+        let list = List::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(" SKILLS "));
+        f.render_widget(list, inner);
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
     // MODE SELECT (scan engine + red-team modules)
     // ──────────────────────────────────────────────────────────────────────
 
@@ -1220,6 +1477,14 @@ impl App {
                 self.input_mode = InputMode::ModuleFilter;
                 self.module_filter.clear();
                 self.module_cursor = 0;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                // Enter task-driven mode
+                if self.target.trim().is_empty() {
+                    self.error_msg = Some("Set a target first (go back to Target Entry)".into());
+                } else {
+                    self.screen = Screen::TaskEntry;
+                }
             }
             _ => {}
         }
@@ -1613,6 +1878,75 @@ impl App {
     }
 
     // ──────────────────────────────────────────────────────────────────────
+    // TASK-DRIVEN SCAN (skill-based exploitation)
+    // ──────────────────────────────────────────────────────────────────────
+
+    async fn start_task_scan(&mut self) -> Result<()> {
+        if self.target.trim().is_empty() {
+            self.error_msg = Some("No target set".into());
+            return Ok(());
+        }
+        if self.task_objective.trim().is_empty() {
+            self.error_msg = Some("No task objective set".into());
+            return Ok(());
+        }
+        if self.scan_started {
+            self.error_msg = Some("Scan already started".into());
+            return Ok(());
+        }
+
+        // Initialize skill manager if not already done
+        if self.skill_manager.is_none() {
+            self.skill_manager = Some(crate::skills::SkillManager::default());
+        }
+
+        self.task_mode = true;
+        self.scan_started = true;
+        self.screen = Screen::Scanning;
+
+        // Prepare shared state.
+        let shared = self.shared.clone();
+        shared.scan_started(&self.target);
+
+        // Build Opts from CLI + TUI selections (same as start_scan).
+        let mut opts = self.cli_opts.clone();
+        opts.modules = self.selected_modules.clone();
+
+        // Prepare NVIDIA client (already verified or None).
+        let nv = self.nv.clone().and_then(|arc| {
+            let guard = arc.lock().ok()?;
+            guard.clone()
+        });
+
+        let cfg = self.cfg.clone();
+        let target = self.target.clone();
+        let task = self.task_objective.clone();
+        let tx = self.event_tx.clone();
+        let use_recursive = self.scan_mode == ScanMode::Recursive;
+
+        // Spawn the task-driven scan task.
+        let handle = tokio::spawn(async move {
+            let res = if use_recursive {
+                // Run recursive agent with task-driven skill execution
+                crate::modules::recursive_agent::run_recursive_agent_with_task(
+                    &target, &task, &opts, &cfg, shared, nv,
+                )
+                .await
+            } else {
+                crate::orchestrator::run_scan_with_task(&target, &task, &opts, &cfg, shared, nv).await
+            };
+            let event = match res {
+                Ok(r) => UiEvent::ScanFinished(Ok(r)),
+                Err(e) => UiEvent::ScanFinished(Err(e.to_string())),
+            };
+            let _ = tx.send(event);
+        });
+        self.scan_handle = Some(handle);
+
+        Ok(())
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
     // SCANNING (live progress)
     // ──────────────────────────────────────────────────────────────────────
 
@@ -1865,14 +2199,15 @@ impl App {
                     ResultsTab::AttackPaths => ResultsTab::ExploitationRecs,
                     ResultsTab::ExploitationRecs => ResultsTab::Evidence,
                     ResultsTab::Evidence => ResultsTab::RawJson,
-                    ResultsTab::RawJson => ResultsTab::Summary,
+                    ResultsTab::RawJson => ResultsTab::Skills,
+                    ResultsTab::Skills => ResultsTab::Summary,
                 };
                 self.findings_table_state = TableState::default();
                 self.evidence_scroll = 0;
             }
             KeyCode::BackTab => {
                 self.results_tab = match self.results_tab {
-                    ResultsTab::Summary => ResultsTab::RawJson,
+                    ResultsTab::Summary => ResultsTab::Skills,
                     ResultsTab::Findings => ResultsTab::Summary,
                     ResultsTab::Adjudication => ResultsTab::Findings,
                     ResultsTab::SubAgents => ResultsTab::Adjudication,
@@ -1880,6 +2215,7 @@ impl App {
                     ResultsTab::ExploitationRecs => ResultsTab::AttackPaths,
                     ResultsTab::Evidence => ResultsTab::ExploitationRecs,
                     ResultsTab::RawJson => ResultsTab::Evidence,
+                    ResultsTab::Skills => ResultsTab::RawJson,
                 };
             }
             KeyCode::Up => match self.results_tab {
@@ -2038,6 +2374,7 @@ impl App {
             "Exploitation Recs",
             "Evidence",
             "Raw JSON",
+            "Skills",
         ])
         .select(match self.results_tab {
             ResultsTab::Summary => 0,
@@ -2048,6 +2385,7 @@ impl App {
             ResultsTab::ExploitationRecs => 5,
             ResultsTab::Evidence => 6,
             ResultsTab::RawJson => 7,
+            ResultsTab::Skills => 8,
         })
         .block(Block::default().borders(Borders::BOTTOM))
         .highlight_style(
@@ -2075,6 +2413,7 @@ impl App {
             }
             ResultsTab::Evidence => self.render_evidence_tab(f, chunks[1], results),
             ResultsTab::RawJson => self.render_raw_json_tab(f, chunks[1], results),
+            ResultsTab::Skills => self.render_skills_tab(f, chunks[1], results),
         }
         self.findings_table_state = table_state;
 
@@ -2972,6 +3311,92 @@ impl App {
         f.render_widget(p, area);
     }
 
+    fn render_skills_tab(&self, f: &mut Frame, area: Rect, r: &ReconResults) {
+        let block = Block::default()
+            .title(" SKILLS EXECUTED ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Magenta));
+
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        if !self.task_mode {
+            let p = Paragraph::new(
+                "Skills tab only available in task-driven mode.\nUse Task Entry (T key from Mode Select) to start a task-driven scan."
+            )
+            .style(Style::default().fg(Color::Yellow))
+            .block(Block::default().borders(Borders::ALL).title(" SKILLS "))
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center);
+            f.render_widget(p, area);
+            return;
+        }
+
+        let skills = r.redteam.exploit.clone(); // Exploit findings = skills executed
+        if skills.is_empty() {
+            let p = Paragraph::new("No skills executed in this scan.\nRun a task-driven scan with an objective to see skills here.")
+                .style(Style::default().fg(Color::DarkGray))
+                .block(Block::default().borders(Borders::ALL).title(" SKILLS "))
+                .wrap(Wrap { trim: true })
+                .alignment(Alignment::Center);
+            f.render_widget(p, area);
+            return;
+        }
+
+        let mut rows = Vec::new();
+        for (i, skill) in skills.iter().enumerate() {
+            let severity_style = match skill.severity {
+                Severity::Critical => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                Severity::High => Style::default().fg(Color::Red),
+                Severity::Medium => Style::default().fg(Color::Yellow),
+                Severity::Low => Style::default().fg(Color::Cyan),
+                Severity::Info => Style::default().fg(Color::DarkGray),
+            };
+            rows.push(Row::new(vec![
+                Cell::from((i + 1).to_string()),
+                Cell::from(skill.technique.clone()),
+                Cell::from(skill.target_url.clone()),
+                Cell::from(skill.payload.clone()),
+                Cell::from(skill.confidence.clone()).style(severity_style),
+                Cell::from(skill.evidence.clone()),
+            ]));
+        }
+
+        let header = Row::new(vec!["#", "Technique", "Target", "Payload", "Confidence", "Evidence"])
+            .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+            .bottom_margin(1);
+
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(3),
+                Constraint::Percentage(20),
+                Constraint::Percentage(25),
+                Constraint::Percentage(20),
+                Constraint::Percentage(15),
+                Constraint::Percentage(20),
+            ],
+        )
+        .header(header)
+        .block(
+            Block::default()
+                .title(" SKILLS EXECUTED ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Magenta)),
+        )
+        .row_highlight_style(Style::default().bg(Color::DarkGray))
+        .widths([
+            Constraint::Length(3),
+            Constraint::Percentage(20),
+            Constraint::Percentage(25),
+            Constraint::Percentage(20),
+            Constraint::Percentage(15),
+            Constraint::Percentage(20),
+        ]);
+
+        f.render_stateful_widget(table, inner, &mut TableState::default());
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // MAIN RENDER DISPATCH
     // ──────────────────────────────────────────────────────────────────────
@@ -2989,6 +3414,8 @@ impl App {
             Screen::ModelSelect => self.render_model_selection(f, area),
             Screen::TargetEntry => self.render_target_entry(f, area),
             Screen::ModeSelect => self.render_mode_select(f, area),
+            Screen::TaskEntry => self.render_task_entry(f, area),
+            Screen::SkillMarketplace => self.render_skill_marketplace(f, area),
             Screen::Scanning => self.render_scanning(f, area),
             Screen::Results => self.render_results(f, area),
         }

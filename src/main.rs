@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, ValueHint};
 use night_crawler::{
-    ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, skills, state, tui,
-    types,
+    ai, config, modules::recursive_agent::run_recursive_agent, orchestrator, state, tui, types,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -263,23 +262,6 @@ struct Cli {
     /// hides 389 and the directory only answers on its own port.
     #[arg(long = "ad-port", value_name = "PORT")]
     ad_port: Option<u16>,
-
-    /// Task/objective for the agent to execute (task-driven pentesting).
-    ///
-    /// Example: --task "find a way into the server and retrieve /etc/passwd"
-    /// When provided, NightCrawler becomes a task-driven harness: it plans,
-    /// reconnoiters, exploits, extracts data, and reports — automatically
-    /// selecting and running the right skills for the objective.
-    #[arg(long, value_name = "TASK")]
-    task: Option<String>,
-
-    /// List available skills.
-    #[arg(long)]
-    skills_list: bool,
-
-    /// Install a skill from a URL.
-    #[arg(long, value_name = "URL")]
-    skills_install: Option<String>,
 }
 
 /// Resolve the Active Directory bind password.
@@ -450,148 +432,6 @@ async fn list_models_mode(cli: &Cli, cfg: &config::Config) -> Result<()> {
     Ok(())
 }
 
-/// Task-driven pentesting harness.
-///
-/// Takes an objective (task) and a target, then:
-/// 1. Reconnoiters the target (open ports, web surface)
-/// 2. Matches skills to the task
-/// 3. Executes skills to exploit and extract data
-/// 4. Generates a report
-async fn run_task_mode(
-    target: &str,
-    task: &str,
-    cli: &Cli,
-    cfg: &config::Config,
-) -> Result<()> {
-    let http_client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-
-    let manager = skills::SkillManager::default();
-
-    eprintln!();
-    eprintln!("\x1b[1;35m  ╔{}╗\x1b[0m", "═".repeat(62));
-    eprintln!("\x1b[1;35m  ║\x1b[0m  NIGHT CRAWLER — TASK-DRIVEN HARNESS\x1b[1;35m{}║\x1b[0m", " ".repeat(24));
-    eprintln!("\x1b[1;35m  ║\x1b[0m  Target: {}\x1b[1;35m{}║\x1b[0m", target, " ".repeat(52 - target.len()));
-    eprintln!("\x1b[1;35m  ║\x1b[0m  Task: {}\x1b[1;35m{}║\x1b[0m", task, " ".repeat(52 - task.len().min(52)));
-    eprintln!("\x1b[1;35m  ╚{}╝\x1b[0m", "═".repeat(62));
-    eprintln!();
-
-    // Phase 1: Reconnaissance
-    eprintln!("\x1b[1;36m[1/3]\x1b[0m Reconnaissance — probing target surface...");
-    let mut recon_evidence = Vec::new();
-    let mut open_ports = Vec::new();
-    let mut web_surface = Vec::new();
-
-    let ports = [80, 443, 8080, 8443, 3000, 5000, 8000, 8888, 9000, 3306, 5432, 6379, 22, 21, 25, 110, 143, 993, 995, 135, 139, 445, 1433, 1521, 27017, 5984, 50000];
-    for port in ports {
-        let url = format!("http://{}:{}", target, port);
-        if let Ok(resp) = http_client.get(&url).timeout(std::time::Duration::from_secs(3)).send().await {
-            open_ports.push(port);
-            web_surface.push(url.clone());
-            recon_evidence.push(format!("Port {} open (HTTP {})", port, resp.status()));
-        } else if let Ok(resp) = http_client.get(format!("https://{}:{}", target, port)).timeout(std::time::Duration::from_secs(3)).send().await {
-            open_ports.push(port);
-            web_surface.push(format!("https://{}:{}", target, port));
-            recon_evidence.push(format!("Port {} open (HTTPS {})", port, resp.status()));
-        }
-    }
-
-    eprintln!("  Found {} open port(s)", open_ports.len());
-    for p in &open_ports {
-        eprintln!("    └─ port {} open", p);
-    }
-
-    // Phase 2: Skill selection
-    eprintln!("\x1b[1;36m[2/3]\x1b[0m Skill selection — matching skills to task...");
-    let ctx = skills::types::SkillContext {
-        target: target.to_string(),
-        task: task.to_string(),
-        http_client: http_client.clone(),
-        budget_remaining: 500,
-        findings_so_far: recon_evidence.clone(),
-        extracted_data: Vec::new(),
-    };
-    let matching = manager.find_for_task(task, &ctx);
-    eprintln!("  {} skill(s) match this task", matching.len());
-    for s in &matching {
-        eprintln!("    └─ {} ({:?})", s.id(), s.category());
-    }
-
-    // Phase 3: Skill execution
-    eprintln!("\x1b[1;36m[3/3]\x1b[0m Skill execution — exploiting and extracting...");
-    let mut all_results = Vec::new();
-    for skill in &matching {
-        let mut params = std::collections::HashMap::new();
-        params.insert("target".to_string(), target.to_string());
-        let result = skill.execute(&params, &ctx).await;
-        all_results.push(result);
-        eprintln!("    [{}] {} — {}", 
-            if all_results.last().unwrap().success { "✔" } else { "✘" },
-            skill.id(),
-            all_results.last().unwrap().output
-        );
-    }
-
-    // Summarize
-    eprintln!();
-    eprintln!("\x1b[1;32m═══ TASK EXECUTION COMPLETE ═══\x1b[0m");
-    let success_count = all_results.iter().filter(|r| r.success).count();
-    eprintln!("  Skills executed: {} ({} succeeded)", all_results.len(), success_count);
-    eprintln!("  Open ports: {}", open_ports.len());
-
-    // Extract and display data
-    for result in &all_results {
-        if let Some(data) = &result.data {
-            if let Some(content) = data.get("content") {
-                eprintln!("\n\x1b[1;33m━ Extracted file content ━\x1b[0m");
-                eprintln!("{}", content.as_str().unwrap_or(""));
-            }
-            if let Some(extracted) = data.get("extracted") {
-                if let Some(arr) = extracted.as_array() {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            eprintln!("\n\x1b[1;33m━ Extracted data ━\x1b[0m");
-                            eprintln!("{}", &s[..s.len().min(2000)]);
-                        }
-                    }
-                }
-            }
-            if let Some(output) = data.get("output") {
-                eprintln!("\n\x1b[1;33m━ Command output ━\x1b[0m");
-                eprintln!("{}", output.as_str().unwrap_or(""));
-            }
-        }
-    }
-
-    // Save results to report directory
-    let results = serde_json::json!({
-        "target": target,
-        "task": task,
-        "open_ports": open_ports,
-        "recon_evidence": recon_evidence,
-        "skills_executed": all_results.len(),
-        "skills_succeeded": success_count,
-        "results": all_results.iter().map(|r| {
-            serde_json::json!({
-                "skill": r.skill_id,
-                "success": r.success,
-                "output": r.output,
-                "evidence": r.evidence,
-                "error": r.error,
-            })
-        }).collect::<Vec<_>>(),
-    });
-
-    let report_path = cli.output.join(format!("task_{}.json", target.replace('.', "_").replace(':', "_")));
-    std::fs::create_dir_all(&cli.output)?;
-    std::fs::write(&report_path, serde_json::to_string_pretty(&results)?)?;
-    eprintln!("\n\x1b[1;32m[✔]\x1b[0m Results saved to {}", report_path.display());
-
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     // ensure a rustls crypto provider exists process-wide (ring)
@@ -611,41 +451,6 @@ async fn main() -> Result<()> {
     // report is a projection of it.
     if let Some(src) = cli.render_from.clone() {
         return render_from_mode(&src, &cli.output);
-    }
-
-    // --skills-list mode
-    if cli.skills_list {
-        let manager = skills::SkillManager::default();
-        println!("\x1b[1mAvailable skills ({}):\x1b[0m", manager.skill_count());
-        for id in manager.list_skills() {
-            println!("  \x1b[0;36m●\x1b[0m {}", id);
-        }
-        let local = manager.list_local_skills();
-        if !local.is_empty() {
-            println!("\n\x1b[1mLocally installed skills:\x1b[0m");
-            for path in local {
-                if let Some(name) = path.file_name() {
-                    println!("  \x1b[0;33m●\x1b[0m {} (local)", name.to_string_lossy());
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // --skills-install mode
-    if let Some(url) = &cli.skills_install {
-        let manager = skills::SkillManager::default();
-        match manager.install_skill(url).await {
-            Ok(def) => {
-                println!("\x1b[1;32m[✔]\x1b[0m Skill installed: {} (v{})", def.name, def.version);
-                println!("  {}", def.description);
-            }
-            Err(e) => {
-                eprintln!("\x1b[0;31m[!]\x1b[0m Failed to install skill: {}", e);
-                std::process::exit(1);
-            }
-        }
-        return Ok(());
     }
 
     // --tui mode or no target provided → launch interactive TUI
@@ -686,17 +491,6 @@ async fn main() -> Result<()> {
 
     print_banner();
     log_verbose(cli.verbose, &format!("Target: {}", target));
-
-    // ---- task-driven harness mode ------------------------------------------
-    //
-    // When --task is provided, NightCrawler becomes a task-driven pentesting
-    // harness: it takes an objective like "find a way into the server and
-    // retrieve /etc/passwd", plans the attack, reconnoiters the target,
-    // selects and executes the right skills, extracts data, and reports.
-    if let Some(task) = &cli.task {
-        return run_task_mode(&target, task, &cli, &cfg).await;
-    }
-
     let nv = build_cli_ai(&cli, &cfg, cli.verbose).await;
 
     let opts = orchestrator::Opts {

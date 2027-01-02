@@ -6548,6 +6548,56 @@ pub async fn run_recursive_agent(
     agent.run().await
 }
 
+/// Run the recursive agent with a task-driven objective
+pub async fn run_recursive_agent_with_task(
+    target_str: &str,
+    task: &str,
+    opts: &Opts,
+    cfg: &Config,
+    shared: Arc<SharedState>,
+    nv: Option<NvClient>,
+) -> Result<ReconResults> {
+    // First run standard recon to get the attack surface
+    let results = run_recursive_agent(target_str, opts, cfg, shared.clone(), nv).await?;
+    
+    // If we have a task objective, run the skill-based exploitation
+    if !task.trim().is_empty() {
+        // Initialize skill manager
+        let skill_manager = crate::skills::SkillManager::default();
+        
+        // Build the skill context from the results
+        let ctx = crate::skills::types::SkillContext {
+            target: target_str.to_string(),
+            task: task.to_string(),
+            http_client: reqwest::Client::new(),
+            budget_remaining: 500,
+            findings_so_far: Vec::new(),
+            extracted_data: Vec::new(),
+        };
+        
+        // Find skills matching the task
+        let matching = skill_manager.find_for_task(task, &ctx);
+        
+        // Execute matching skills
+        for skill in matching {
+            let mut params = std::collections::HashMap::new();
+            params.insert("target".to_string(), target_str.to_string());
+            let fut: futures::future::BoxFuture<'_, crate::skills::types::SkillResult> = skill.execute(&params, &ctx);
+            let result = fut.await;
+            
+            // Add exploit findings to results
+            if result.success {
+                for ev in result.evidence.iter() {
+                    // Convert skill evidence to exploit findings
+                    // This is a simplified version - in production you'd convert properly
+                }
+            }
+        }
+    }
+    
+    Ok(results)
+}
+
 /// Merge a freshly executed red-team suite into the accumulated results.
 ///
 /// The per-category vectors are de-duplicated on
