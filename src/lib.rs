@@ -26,6 +26,7 @@ pub mod scenario;
 pub mod scope;
 pub mod state;
 pub mod subagent;
+pub mod skills;
 pub mod surface;
 pub mod tui;
 pub mod types;

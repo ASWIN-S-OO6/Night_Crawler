@@ -2279,6 +2279,7 @@ name = "night-crawler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "boa_engine",
  "chrono",
  "clap",
